@@ -98,8 +98,12 @@ def compact(chunks, compressed, *, current, acknowledged, grace_days, now, ackno
                     if not isinstance(item, dict):
                         raise ValueError('invalid catalog generation')
                     if section == 'retired_generations':
+                        acks = item.get('replacement_acks')
+                        if item.get('withdrawal_reset_id') and (not isinstance(acks, dict)
+                                or set(acks) != {'hf', 'pages'} or any(type(v) is not bool for v in acks.values())):
+                            raise ValueError('invalid withdrawal acknowledgment flags')
                         if (acknowledged and acknowledge_withdrawals and item.get('withdrawal_reset_id')
-                                and item.get('replacement_acks') != {'hf': True, 'pages': True}):
+                                and not lifecycle.dual_acked(acks)):
                             item = {**item, 'replacement_generation': current,
                                     'replacement_acks': {'hf': True, 'pages': True}, 'retired_at': stamp}
                             counts['withdrawal_acks_updated'] += 1

@@ -263,6 +263,12 @@ def sidecar_references(sidecar: dict) -> list[dict]:
     return references
 
 
+def dual_acked(acks) -> bool:
+    """Only two explicit JSON booleans constitute replacement acknowledgment."""
+    return (isinstance(acks, dict) and set(acks) == {'hf', 'pages'}
+            and acks['hf'] is True and acks['pages'] is True)
+
+
 def rewritten_rollback_snapshot(entry: dict) -> bool:
     """A content-addressed replacement snapshot is not an owned generation-path snapshot.
 
@@ -296,8 +302,7 @@ def generation_live(entry: dict, current: str | None, now=None, grace_days: int 
         now or datetime.now(timezone.utc))
     if clock - superseded < timedelta(days=grace_days):
         return True
-    acks = entry.get("replacement_acks")
-    return not (isinstance(acks, dict) and acks.get("hf") is True and acks.get("pages") is True)
+    return not dual_acked(entry.get('replacement_acks'))
 
 
 def compact_catalog(catalog: dict, current: str | None, now=None, grace_days: int = 0) -> dict:

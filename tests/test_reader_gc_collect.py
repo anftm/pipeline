@@ -504,6 +504,14 @@ class ReaderGcCollectTests(unittest.TestCase):
         store.put(ASSETS, 'reader-index/pinned.json', {'resources': [{'bucket': ASSETS, 'path': live}]})
         reference = graph.ReferenceGraph(store)
         report = reference.build()
+        # A caller-provided tombstone alone does not authorize this exception.
+        result = collector.collect(store, Mock(), reference, report, catalog, apply=True)
+        self.assertEqual(result['confirmed_deleted_objects'], 0)
+        self.assertIn(old, store.objects[ASSETS])
+        store.put(ASSETS, collector.CATALOG, {**catalog, 'version': 1, 'kind': 'reader-catalog',
+                  'current': {'generation': 'b'*32}, 'generations': {'b'*32: {'status': 'current'}}})
+        reference = graph.ReferenceGraph(store)
+        report = reference.build()
         result = collector.collect(store, Mock(), reference, report, catalog, apply=True)
         self.assertEqual(result['confirmed_deleted_objects'], 1)
         self.assertNotIn(old, store.objects[ASSETS])
@@ -530,6 +538,27 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertEqual(result['confirmed_deleted_bytes'], old_ref['bytes'])
         self.assertIn(live_ref['path'], store.objects[ASSETS])
         self.assertNotIn(old_ref['path'], store.objects[ASSETS])
+
+    def test_numeric_acks_cannot_release_withdrawal_snapshot(self):
+        store = Store(); old, current = 'a' * 32, 'b' * 32
+        def snapshot(g):
+            p = f'reader-index/generations/{g}/reader_assets.json.gz'
+            raw = gzip.compress(b'{"v":1,"f":{}}')
+            store.objects[ASSETS][p] = raw
+            return dict(bucket=ASSETS, path=p, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        old_ref, current_ref = snapshot(old), snapshot(current)
+        catalog = {'version': 1, 'kind': 'reader-catalog', 'current': {'generation': current},
+                   'generations': {current: {'status': 'current', 'snapshot': current_ref}},
+                   'retired_generations': {old: {'withdrawal_reset_id': 'reset', 'snapshot': old_ref,
+                       'replacement_generation': current, 'replacement_acks': {'hf': 1, 'pages': 1}}}}
+        store.put(ASSETS, collector.CATALOG, catalog)
+        reference = graph.ReferenceGraph(store); scan = reference.build()
+        self.assertIn((ASSETS, old_ref['path']), reference.references)
+        self.assertFalse(reference.handoff_resolved(old))
+        for result in (collector.collect(store, Mock(), reference, scan, catalog, apply=True),
+                       collector.collect_retired_snapshots(store, Mock(), catalog, apply=True)):
+            self.assertEqual(result['confirmed_deleted_objects'], 0)
+        self.assertIn(old_ref['path'], store.objects[ASSETS])
 
     def test_snapshot_tier_respects_another_live_root(self):
         store = Store()
@@ -871,7 +900,8 @@ class ReaderGcCollectTests(unittest.TestCase):
             catalog['generations']['a' * 32] = {'generation': 'a' * 32, 'status': 'superseded',
                 'superseded_at': '2000-01-01T00:00:00Z', 'references': []}
         if withdrawal:
-            catalog['retired_generations'] = {'b' * 32: {'withdrawal_reset_id': 'reset', 'replacement_acks': {}}}
+            catalog['retired_generations'] = {'b' * 32: {'withdrawal_reset_id': 'reset',
+                'replacement_acks': {'hf': False, 'pages': False}}}
         raw = json.dumps(catalog, indent=2).encode()
         store.put(ASSETS, collector.CATALOG, gzip.compress(raw) if compressed else raw)
         identity = collector.catalog_identity(store)

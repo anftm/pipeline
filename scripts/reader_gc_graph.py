@@ -222,7 +222,7 @@ class ReferenceGraph:
         self.catalog_ids.update(name for name in payload.get("generations", {}) if isinstance(name, str))
         for name, entry in (payload.get("retired_generations") or {}).items():
             if (isinstance(entry, dict) and entry.get("replacement_generation")
-                    and entry.get("replacement_acks") == ACKED):
+                    and reader_lifecycle.dual_acked(entry.get('replacement_acks'))):
                 self.retired_acked.add(name)
 
     def merge_retirement(self, state: dict):
@@ -481,7 +481,7 @@ class ReferenceGraph:
                         self.walk(generation, bucket, origin, explicit, "generation")
                 for entry in (value.get('retired_generations') or {}).values():
                     if (isinstance(entry, dict) and entry.get('withdrawal_reset_id')
-                            and entry.get('replacement_acks') != ACKED and entry.get('snapshot')):
+                            and not reader_lifecycle.dual_acked(entry.get('replacement_acks')) and entry.get('snapshot')):
                         self.walk(entry['snapshot'], bucket, origin, explicit, 'snapshot')
                 return
             if origin.startswith("reader-index/processing/") and value.get("status") == "released":
@@ -579,7 +579,7 @@ class ReferenceGraph:
             return True
         if is_root(path, bucket):
             if payload.get("kind") == "reader-v3-retirement":
-                if (payload.get("version") != 1 or payload.get("replacement_acks") != {"hf": True, "pages": True}
+                if (payload.get("version") != 1 or not reader_lifecycle.dual_acked(payload.get('replacement_acks'))
                         or not isinstance(payload.get("resources"), list)
                         or not isinstance(payload.get("retired_paths"), list)):
                     self.blockers.add(f"invalid retirement state: {bucket}:{path}")

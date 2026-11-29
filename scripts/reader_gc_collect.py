@@ -332,7 +332,7 @@ def retire_catalog(store, identity, consumers, grace_days, *, apply):
 def retired_snapshots(catalog):
     result = set()
     for generation, entry in catalog.get("retired_generations", {}).items():
-        if entry.get('withdrawal_reset_id') and entry.get('replacement_acks') != {'hf': True, 'pages': True}:
+        if entry.get('withdrawal_reset_id') and not lifecycle.dual_acked(entry.get('replacement_acks')):
             continue
         snapshot = entry.get("snapshot")
         if not snapshot:
@@ -340,7 +340,7 @@ def retired_snapshots(catalog):
         path = f"reader-index/generations/{generation}/reader_assets.json.gz"
         if (not re.fullmatch(r"[0-9a-f]{32}", generation)
                 or snapshot.get("bucket") != ASSETS or snapshot.get("path") != path
-                or entry.get("replacement_acks") != {"hf": True, "pages": True}):
+                or not lifecycle.dual_acked(entry.get('replacement_acks'))):
             raise ValueError("invalid retired catalog snapshot")
         result.add(path)
     return result
@@ -553,7 +553,10 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
     else:
         state, retention = graph.plan_retention(prior_state, report, grace_days, 0)
         eligible = {tuple(key.split(":", 1)) for key in retention["past_grace_paths"]}
-        snapshots = retired_snapshots(catalog)
+        # Only an independently read graph catalog may supply the generation-
+        # snapshot exception to managed paths. The caller may narrow it, never
+        # introduce a target absent from that catalog.
+        snapshots = retired_snapshots(catalog) & retired_snapshots(reference_graph.catalog)
         eligible.update((ASSETS, path) for path in snapshots if path in reference_graph.files.get(ASSETS, set())
                         and (ASSETS, path) not in reference_graph.references)
         # reader_only is retained for saved-plan compatibility, never as permission
