@@ -12,7 +12,7 @@ on:
         default: ''
       operation:
         type: choice
-        options: [inspect, unify, ack, retire, withdraw, reset-documents, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, publish-generation, verify-generation, verify-pages-lane]
+        options: [inspect, unify, ack, retire, withdraw, reset-documents, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, publish-generation, verify-generation, verify-pages-lane]
         default: inspect
       resource_json:
         description: 'Migration requires root identities; optional read-only check_s3=true; apply/resume require external_writers_stopped=true'
@@ -188,9 +188,51 @@ jobs:
             python scripts/publish_reader_v3.py verify-generation --expected-parent "$generation" --wait-seconds 1200 \
               --output output/v3/ebook-verification.json
           fi
+      - name: Check exact CHM and promotion operation boundary
+        if: inputs.operation == 'prepare-single-chm' || inputs.operation == 'acknowledge-exact-promotion'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          APPLY: ${{ inputs.apply }}
+          RECOVERY_PHASE: ${{ inputs.recovery_phase }}
+          READER_PAUSED: ${{ vars.READER_V3_AUTO_PAUSED }}
+          GC_APPLY: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == 'anftm/pipeline/.github/workflows/reader-v3-publish.yml@refs/heads/main' ]]
+          [[ "$(gh api repos/anftm/pipeline/git/ref/heads/main --jq .object.sha)" == "$GITHUB_SHA" ]]
+          [[ "$RECOVERY_PHASE" == inspect && "$READER_PAUSED" == true && "$GC_APPLY" == false ]]
+          [[ "$OPERATION" == acknowledge-exact-promotion || "$APPLY" == false ]]
+      - name: Prepare the exact single CHM addition
+        if: inputs.operation == 'prepare-single-chm'
+        env:
+          RESOURCE_JSON: ${{ inputs.resource_json }}
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p output/v3
+          python -B -m scripts.reader_chm_single_publish --resource-json "$RESOURCE_JSON" --output output/v3/single-chm-review.json
+      - name: Observe both deployed Reader projections and acknowledge only the pinned promotion
+        if: inputs.operation == 'acknowledge-exact-promotion'
+        env:
+          RESOURCE_JSON: ${{ inputs.resource_json }}
+          APPLY: ${{ inputs.apply }}
+          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p output/v3
+          args=()
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          python -B -m scripts.reader_exact_promotion_ack --resource-json "$RESOURCE_JSON" --output output/v3/exact-promotion-ack.json "${args[@]}"
       - name: Verify and execute the central v3 operation
         id: operation
-        if: inputs.operation != 'record-web-retirement-hints' && inputs.operation != 'prepare-exact-ebook' && inputs.operation != 'replace-exact-ebook' && inputs.operation != 'recover-exact-ebook'
+        if: inputs.operation != 'record-web-retirement-hints' && inputs.operation != 'prepare-exact-ebook' && inputs.operation != 'replace-exact-ebook' && inputs.operation != 'recover-exact-ebook' && inputs.operation != 'prepare-single-chm' && inputs.operation != 'acknowledge-exact-promotion'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_INPUT_TOKEN: ${{ secrets.HF_INPUT_TOKEN }}

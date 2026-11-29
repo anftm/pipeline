@@ -7,6 +7,7 @@ permission to retire a generation or delete anything.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 import gzip
@@ -255,10 +256,33 @@ def plan(source, target, *, key: str, webp_path: str, avif_path: str,
                                  max_entry_bytes=max_entry_bytes)
 
 
+@dataclass(frozen=True)
+class _Replacement:
+    removed: frozenset[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _ChmManifestAddition:
+    manifest: tuple[str, str]
+
+
 def plan_route_transition(source, target, *, now, removed, verified_delta, after_sidecar,
                           expected_parent_sha256=None, max_source_bytes=MAX_CATALOG_BYTES,
                           max_target_bytes=MAX_CATALOG_BYTES, max_entry_bytes=MAX_ENTRY_BYTES):
     """Stream the shared legacy catalog after a caller has verified its format-specific delta."""
+    removed = removed if isinstance(removed, frozenset) else frozenset({removed})
+    if not removed or not removed <= verified_delta[2]:
+        raise ValueError('removed route reference is missing from the parent sidecar')
+    return _stream_successor(source, target, change=_Replacement(removed), now=now,
+                             verified_delta=verified_delta, after_sidecar=after_sidecar,
+                             expected_parent_sha256=expected_parent_sha256, max_source_bytes=max_source_bytes,
+                             max_target_bytes=max_target_bytes, max_entry_bytes=max_entry_bytes)
+
+
+def _stream_successor(source, target, *, change: _Replacement | _ChmManifestAddition,
+                      now, verified_delta, after_sidecar, expected_parent_sha256,
+                      max_source_bytes=MAX_CATALOG_BYTES, max_target_bytes=MAX_CATALOG_BYTES,
+                      max_entry_bytes=MAX_ENTRY_BYTES):
     if source is target or any(type(n) is not int or n < 1
                                for n in (max_source_bytes, max_target_bytes, max_entry_bytes)):
         raise ValueError('invalid catalog streams or limits')
@@ -267,9 +291,9 @@ def plan_route_transition(source, target, *, now, removed, verified_delta, after
     if not isinstance(now, str) or datetime.fromisoformat(now.replace('Z', '+00:00')).tzinfo is None:
         raise ValueError('catalog timestamp must have a timezone')
     before_sha, after_sha, before_refs, after_refs = verified_delta
-    removed = removed if isinstance(removed, frozenset) else frozenset({removed})
-    if not removed or not removed <= before_refs:
-        raise ValueError('removed route reference is missing from the parent sidecar')
+    if isinstance(change, _ChmManifestAddition) and (
+            change.manifest in before_refs or after_refs != before_refs | {change.manifest}):
+        raise ValueError('CHM sidecar references must add exactly its bucket-qualified manifest')
 
     reader = _Reader(source, max_source_bytes, max_entry_bytes)
     events = reader.events()
@@ -311,7 +335,12 @@ def plan_route_transition(source, target, *, now, removed, verified_delta, after
                             if isinstance(acks, dict) and any(acks.get(surface) is True for surface in ('hf', 'pages')):
                                 raise ValueError('current catalog generation already has replacement acknowledgments')
                             previous, previous_published = name, value.get('published_at')
-                            refs = sorted((prior_refs - removed) | after_refs)
+                            if isinstance(change, _ChmManifestAddition):
+                                if change.manifest in prior_refs:
+                                    raise ValueError('CHM manifest already referenced by the current catalog')
+                                refs = sorted(prior_refs | {change.manifest})
+                            else:
+                                refs = sorted((prior_refs - change.removed) | after_refs)
                             signature = lifecycle._generation_id({'sidecar_sha256': after_sha, 'references': refs}, None)
                             successor = lifecycle._generation_id({'signature': signature}, name)
                             snapshot = {'bucket': image.BUCKET,
@@ -322,10 +351,11 @@ def plan_route_transition(source, target, *, now, removed, verified_delta, after
                                      'references': [{'bucket': b, 'path': p} for b, p in refs],
                                      'acks': {'hf': False, 'pages': False}, 'snapshot': snapshot}
                             del prior_refs, refs
-                            unreferenced = sorted(removed - after_refs)
-                            if unreferenced:
-                                hint = retirement.record([{'bucket': b, 'path': p} for b, p in unreferenced], [],
-                                                         successor, 'catalog-replacement')
+                            if isinstance(change, _Replacement):
+                                unreferenced = sorted(change.removed - after_refs)
+                                if unreferenced:
+                                    hint = retirement.record([{'bucket': b, 'path': p} for b, p in unreferenced], [],
+                                                             successor, 'catalog-replacement')
                             value.update(status='superseded', superseded_at=now)
                     body.write(comma + _member(name, value, max_entry_bytes))
                     del value
