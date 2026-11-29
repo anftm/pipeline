@@ -266,9 +266,11 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
                                        and SHA.fullmatch(failure['source_sha256']))
                               for failure in failure_rows.get(key, []))
         row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current}
-        if route is None:
+        # A canonical success for this exact source without a projected route
+        # is an inconsistency to investigate, not proof of a first conversion.
+        if route is None and entry is None:
             row['state'] = 'not_mapped'
-        elif (not isinstance(route, dict) or route.get('s') != 2
+        elif (route is None or not isinstance(route, dict) or route.get('s') != 2
               or route.get('m') not in route_modes or not _matches_route(entry, route)):
             row['state'] = 'route_or_index_mismatch'
         elif not isinstance(entry.get('source_revision'), str) or not REV.fullmatch(entry['source_revision']):

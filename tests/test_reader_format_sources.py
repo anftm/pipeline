@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from scripts import reader_format_sources as subject
 from scripts import reader_assets, reader_stream_index, search_publication_pointer
+from scripts import reader_format_daily as daily, pilot_epub_chapters as chapters
 from scripts import pilot_text_stream as text, pilot_web_stream as web
 from scripts import pilot_image_page_stream as image, pilot_media_stream as media
 from scripts import convert_reader_assets as converter
@@ -112,6 +113,142 @@ class SourcesTests(unittest.TestCase):
         return subject.prepare(extension=extension, generation=generation, search_data=self.source,
                                revisions=self.revisions, output=self.output, hub=self.hub,
                                api=self.api, fs=Mock(), client=Mock(), **options)
+
+    def test_missing_chm_route_is_blocked_before_worker_and_new_source_stays_selectable(self):
+        orphan = self.add('orphan', 'chm', 'same', profile=chapters.CHM_PROFILE)
+        original_route = self.routes.pop(orphan)
+        self.write_source()
+        details = {}
+        summary, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(),
+                                     threshold=1, details_out=details)
+        row = details['rows'][orphan]
+        self.assertEqual(row['state'], 'route_or_index_mismatch')
+        self.assertFalse(summary['publication_ready'])
+        self.assertEqual(summary['remote_writes'], 0)
+        self.assertEqual(summary['dispatches'], 0)
+        decision = daily.plan(summary)['formats']['chm']
+        self.assertEqual(decision['state'], 'blocked')
+        self.assertIn('source_identity_unknown', decision['reasons'])
+        self.assertEqual(decision['counts']['definite_backlog'], 0)
+        self.assertEqual(self.prepare('chm')['selected_records'], 0)
+        self.assertEqual(reader_assets.decode_search_payload(json.loads(self.output.read_text())), [])
+
+        # Characterize the actual CHM worker: same profile/revision means no
+        # attempt even if an erroneous first-conversion subset contained it.
+        record = details['records'][orphan]
+        with patch.object(chapters, 'unchanged_sources', return_value=set()):
+            pending, worker_report = chapters.pending_chapter_sources(
+                [record], self.indexes['chapters/ebook/chm/index.json'], 'chm', None)
+        self.assertEqual(pending, [])
+        self.assertEqual(worker_report['pending_total'], 0)
+
+        api = Mock()
+        api.active_children.return_value = []
+        verify = Mock()
+        controller = daily.Controller(api=api, refresh=lambda: summary, verify=verify,
+                                      journal=self.root / 'daily-journal.json', expected_sha=OLD,
+                                      enabled=True, known_writers=True, timeout_seconds=60)
+        result = controller.run(summary)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['batches'], 0)
+        self.assertEqual(result['formats']['chm']['state'], 'blocked')
+        api.dispatch.assert_not_called()
+        verify.assert_not_called()
+
+        fresh = self.add('actually-new', 'chm')
+        self.write_source()
+        details = {}
+        mixed, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(),
+                                   threshold=1, details_out=details)
+        self.assertEqual(details['rows'][fresh]['state'], 'not_mapped')
+        self.assertEqual(daily.plan(mixed)['formats']['chm']['state'], 'blocked')
+        self.output = self.root / 'only-new.json'
+        self.assertEqual(self.prepare('chm')['selected_records'], 1)
+        self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {fresh})
+
+        # A restored fixture route clears the diagnostic; this is not an
+        # implementation of, or authorization for, a production recovery.
+        self.routes[orphan] = original_route
+        restored, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(), threshold=1)
+        self.assertEqual(daily.plan(restored)['formats']['chm']['state'], 'triggered')
+        self.assertFalse(restored['publication_ready'])
+
+    def test_real_classification_to_sources_and_controller_for_all_59_formats(self):
+        self.assertEqual(len(backlog.EXTENSIONS), 59)
+        self.assertEqual(set(backlog.EXTENSIONS), set(daily.FORMATS))
+        configs = {
+            'image': ('pages/image/index-v2.json', 'image-stream-index', 'i', 'path'),
+            'office-chapters': ('chapters/ebook/epub/index.json', 'ebook-chapter-stream-index', 'e', 'manifest'),
+            'text': ('documents/text/index.json', 'text-stream-index', 't', 'object'),
+        }
+        keys = {}
+        for ext, (family, _workflow, _mode) in backlog.EXTENSIONS.items():
+            if family in configs:
+                index_path, kind, mode, field = configs[family]
+            elif family in {'ebook', 'chm'}:
+                index_path, kind, mode, field = (f'chapters/ebook/{ext}/index.json',
+                                                   'ebook-chapter-stream-index', 'e', 'manifest')
+            elif family == 'media':
+                media_kind = reader_assets.bucket_conversion_contract('', '', ext)[1]
+                mode = {'audio': 'a', 'video': 'v', 'swf': 'f'}[media_kind]
+                index_path, kind, field = f'media/{media_kind}/index.json', 'media-stream-index', 'object'
+            elif family in {'web', 'spreadsheet', 'static-pdf'}:
+                prefix, kind, mode = {'web': ('web', 'web-document-stream-index', 'h'),
+                                      'spreadsheet': ('spreadsheet', 'spreadsheet-html-stream-index', 'h'),
+                                      'static-pdf': ('pdf', 'static-pdf-stream-index', 'p')}[family]
+                index_path, field = f'documents/{prefix}/{ext}/index.json', 'object'
+            else:
+                self.fail('unhandled family: ' + family)
+            index = self.indexes.setdefault(index_path, self.index(kind))
+            path, mapped_path = f'shared.{ext}', f'mapped.{ext}'
+            orphan, new, mapped = (f'{REPO}\0{path}', f'{OTHER}\0{path}', f'{REPO}\0{mapped_path}')
+            keys[ext] = orphan, new, mapped
+            self.rows.extend([[0, 'shared', ext, 0, 1, 0], [1, 'shared', ext, 0, 1, 0],
+                              [0, 'mapped', ext, 0, 1, 0]])
+            for repo, revision, source_path in ((REPO, NEW, path), (OTHER, OLD, path), (REPO, NEW, mapped_path)):
+                self.metadata[(repo, revision, source_path)] = SimpleNamespace(
+                    path=source_path, lfs={'sha256': SHA_A}, blob_id=None)
+            # The output path is deliberately shared across formats and keys.
+            # Only exact repo + source path may identify the orphan.
+            def entry(key):
+                return {'key': key, 'source_revision': NEW, 'source_sha256': SHA_A,
+                        'source_extension': ext, 'bucket': backlog.READER_BUCKET,
+                        field: 'shared/output', **({'profile': chapters.CHM_PROFILE} if ext == 'chm' else {})}
+            index['files'].extend([entry(orphan), entry(mapped)])
+            self.routes[mapped] = {'s': 2, 'm': mode, 'b': backlog.READER_BUCKET, 'p': 'shared/output'}
+        self.write_source()
+        details = {}
+        summary, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(),
+                                     threshold=1, details_out=details)
+        decisions = daily.plan(summary)['formats']
+        reports = {row['extension']: row for row in summary['formats']}
+        self.assertFalse(summary['publication_ready'])
+        self.assertEqual((summary['remote_writes'], summary['dispatches']), (0, 0))
+        for ext, (orphan, new, mapped) in keys.items():
+            with self.subTest(extension=ext):
+                self.assertEqual([details['rows'][key]['state'] for key in (orphan, new, mapped)],
+                                 ['route_or_index_mismatch', 'not_mapped', 'same_revision'])
+                report = reports[ext]
+                self.assertEqual((report['sources'], report['not_mapped'], report['source_identity_unknown'],
+                                  report['source_content_unchanged'], report['definite_backlog']), (3, 1, 1, 1, 1))
+                self.assertFalse(report['all_source_identities_checked'])
+                self.assertFalse(report['trigger_ready'])
+                self.assertEqual(decisions[ext]['state'], 'blocked')
+                self.assertIn('source_identity_unknown', decisions[ext]['reasons'])
+                self.output = self.root / (ext + '-filtered.json')
+                self.assertEqual(self.prepare(ext)['selected_records'], 1)
+                self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {new})
+        # With only the synthetic projection restored, each single real new
+        # source independently qualifies for planning, not publication.
+        for ext, (orphan, _new, mapped) in keys.items():
+            self.routes[orphan] = dict(self.routes[mapped])
+        restored, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(), threshold=1)
+        for ext, decision in daily.plan(restored)['formats'].items():
+            with self.subTest(restored_extension=ext):
+                self.assertEqual(decision['state'], 'triggered')
+                self.assertEqual(decision['counts']['definite_backlog'], 1)
+        self.assertFalse(restored['publication_ready'])
+        self.assertTrue(all(not row['trigger_ready'] for row in restored['formats']))
 
     def test_withdrawn_source_is_not_reconverted_even_with_threshold_one(self):
         withdrawn = self.add('intentionally-withdrawn')

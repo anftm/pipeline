@@ -78,6 +78,64 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertEqual(result[item('git-changed')['key']]['previous_git_blob'], '3' * 40)
         self.assertFalse(any(path == 'same.epub' for _repo, _rev, paths in api.calls for path in paths))
 
+    def test_missing_route_with_canonical_source_is_an_inconsistency_not_first_conversion(self):
+        source = item('book', 'chm')
+        key = source['key']
+        for revision in (NEW, OLD, None, 'malformed'):
+            for profile in (reader_chapter_profiles.CHM_PROFILE, 'chm-epub-chapters-v9-source-text', None):
+                with self.subTest(revision=revision, profile=profile):
+                    entry = {'key': key, 'source_revision': revision, 'profile': profile,
+                             'source_extension': 'chm', 'source_sha256': SHA_A,
+                             'bucket': subject.READER_BUCKET, 'manifest': 'shared/chapter-manifest.json'}
+                    index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
+                    api = Metadata({})
+                    rows = subject.classify_indexed({key: source}, {}, index, [], api,
+                        extensions={'chm'}, kind=index['kind'], route_modes={'e'})
+                    self.assertEqual(rows[key]['state'], 'route_or_index_mismatch')
+                    self.assertNotIn('proof', rows[key])
+                    self.assertEqual(api.calls, [])
+                    report = next(r for r in subject.summarize(
+                        {key: source}, {}, rows, threshold=1, checked_extensions={'chm'}) if r['extension'] == 'chm')
+                    self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
+                                      report['definite_backlog']), (0, 1, 0))
+                    self.assertFalse(report['all_source_identities_checked'])
+                    self.assertFalse(report['threshold_exceeded'])
+                    self.assertFalse(report['trigger_ready'])
+
+    def test_missing_route_preserves_pending_and_failure_observations(self):
+        sources = {name: item(name) for name in ('orphan', 'pending', 'failed', 'stale-failure', 'foreign-failure')}
+        entries = [row('orphan', NEW)]
+        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': entries,
+                 'failures': [{'key': sources['orphan']['key'], 'source_revision': NEW},
+                              {'key': sources['stale-failure']['key'], 'source_revision': OLD}]}
+        parts = {}
+        def shard(number):
+            return parts.setdefault(number, {'version': 1, 'kind': index['kind'], 'files': [], 'failures': []})
+        def owner(name):
+            return reader_stream_index.shard_for(sources[name]['key'], 8)
+        shard(owner('orphan'))['files'].append({**entries[0], 'manifest': 'new', 'checkpointed_at': '2026-01-01'})
+        shard(owner('pending'))['files'].append(row('pending', NEW))
+        shard(owner('failed'))['failures'].append({'key': sources['failed']['key'], 'source_revision': NEW})
+        shard((owner('foreign-failure') + 1) % 8)['failures'].append(
+            {'key': sources['foreign-failure']['key'], 'source_revision': NEW})
+        records = {source['key']: source for source in sources.values()}
+        rows = subject.classify_epub(records, {}, index, sorted(parts.items()), Metadata({}))
+        orphan = rows[sources['orphan']['key']]
+        self.assertEqual(orphan['state'], 'route_or_index_mismatch')
+        self.assertTrue(orphan['pending_shard_checkpoint'])
+        self.assertTrue(orphan['recorded_failure'])
+        pending = rows[sources['pending']['key']]
+        self.assertEqual(pending['state'], 'not_mapped')
+        self.assertTrue(pending['pending_shard_checkpoint'])
+        self.assertTrue(rows[sources['failed']['key']]['recorded_failure'])
+        self.assertFalse(rows[sources['stale-failure']['key']]['recorded_failure'])
+        self.assertFalse(rows[sources['foreign-failure']['key']]['recorded_failure'])
+        report = next(r for r in subject.summarize(records, {}, rows, threshold=1) if r['extension'] == 'epub')
+        self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
+                          report['pending_shard_checkpoint'], report['recorded_failure_current']), (4, 1, 2, 2))
+        self.assertFalse(report['all_source_identities_checked'])
+        self.assertFalse(report['trigger_ready'])
+
     def test_same_source_legacy_ebook_profiles_enter_opt_in_rebuild_backlog(self):
         for extension, (target, predecessors) in reader_chapter_profiles.EBOOK_REBUILDS.items():
             for prior in (*predecessors, target, 'future-profile'):

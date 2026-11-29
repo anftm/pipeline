@@ -84,7 +84,8 @@ class WebProfileClassificationTests(unittest.TestCase):
             with self.subTest(route=bad):
                 self.assertEqual(self.classify(source, entry, {**route, **bad})['state'],
                                  'route_or_index_mismatch')
-        self.assertEqual(self.classify(source, entry, None)['state'], 'not_mapped')
+        self.assertEqual(self.classify(source, entry, None)['state'], 'route_or_index_mismatch')
+        self.assertEqual(self.classify(source, None, None)['state'], 'not_mapped')
         self.assertEqual(self.classify(source, None, route)['state'], 'route_or_index_mismatch')
 
     def test_only_equal_current_source_bytes_qualify_for_profile_rebuild(self):
