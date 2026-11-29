@@ -147,6 +147,16 @@ on:
       - scripts/reader_gc_maintenance.py
       - tests/test_reader_gc_activation.py
       - tests/test_reader_gc_collect.py
+      - scripts/publish_reader_v3.py
+      - tests/test_reader_gc_chm_window.py
+      - tests/test_reader_document_reset.py
+      - scripts/reader_catalog_wire.py
+      - scripts/reader_catalog_compaction.py
+      - scripts/reader_gc_stream.py
+      - scripts/reader_lifecycle.py
+      - tests/test_reader_gc_stream.py
+      - tests/test_reader_lifecycle.py
+      - tests/test_reader_legacy_compact.py
       - tests/test_reader_gc_graph.py
       - tests/test_reader_gc_maintenance.py
       - tests/test_sync_auth.py
@@ -184,4 +194,4 @@ jobs:
       - name: Verify pinned source addition and first publication
         run: python -B -m unittest -v tests.test_search_source_additions tests.test_search_source_watch
       - name: Verify Reader maintenance, fences and timed deletion policy
-        run: python -B -m unittest -v tests.test_reader_gc_activation tests.test_reader_gc_maintenance tests.test_reader_gc_graph tests.test_reader_gc_collect tests.test_chm_gc_terminal_guard tests.test_reader_maintenance_queue_contract
+        run: python -B -m unittest -v tests.test_reader_gc_activation tests.test_reader_gc_maintenance tests.test_reader_gc_graph tests.test_reader_gc_collect tests.test_reader_gc_stream tests.test_reader_lifecycle tests.test_reader_legacy_compact tests.test_reader_document_reset tests.test_reader_gc_chm_window tests.test_chm_gc_terminal_guard tests.test_reader_maintenance_queue_contract

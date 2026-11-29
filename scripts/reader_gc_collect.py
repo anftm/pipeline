@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,6 +20,8 @@ try:
     from . import reader_gc_graph as graph, reader_lifecycle as lifecycle, reader_gc_retirement as retirement
     from .reader_bucket_store import HubBucketStore, retry_s3
     from .reader_gc_fence import GitHubProducerFence, assert_collector_context
+    from .reader_gc_stream import HashingReader
+    from . import reader_catalog_wire as catalog_wire
     from . import reader_gc_chm_window
     from .publish_reader_v3 import current, project_sidecar, observe_consumer
 except ImportError:
@@ -26,6 +30,8 @@ except ImportError:
     import reader_gc_retirement as retirement
     from reader_bucket_store import HubBucketStore, retry_s3
     from reader_gc_fence import GitHubProducerFence, assert_collector_context
+    from reader_gc_stream import HashingReader
+    import reader_catalog_wire as catalog_wire
     import reader_gc_chm_window
     from publish_reader_v3 import current, project_sidecar, observe_consumer
 
@@ -34,6 +40,9 @@ ASSETS = graph.READER_ASSETS_BUCKET
 CATALOG = "reader-index/reader_catalog.json"
 SIDECAR = "reader-index/reader_assets.json.gz"
 CONSUMERS = "reader-index/reader_gc_consumers.json"
+# Only the legacy full-object snapshot API needs a whole-document decode.
+MAX_FULL_SNAPSHOT_CATALOG_BYTES = 64 * 1024 * 1024
+MAX_CONTROL_BYTES = 32 * 1024 * 1024  # retained metadata, not total catalog size
 
 
 ACKNOWLEDGMENTS = "reader-index/reader_gc_acknowledgments.json"
@@ -202,8 +211,72 @@ def observe_projections(store, client):
                       "resources": list(refs.values())}
 
 
+class CatalogControlView(dict):
+    """Processing/snapshot metadata, never a reference graph or a publishable catalog."""
+
+    def __init__(self, digest, current, generations, retired):
+        super().__init__(current={'generation': current}, generations=generations, retired_generations=retired)
+        self.wire_digest = digest
+
+
+def catalog_control_view(stream, current, digest):
+    """Skip reference arrays and opaque fields without building their decoded trees."""
+    wire = catalog_wire
+    reader = wire._Reader(stream, 4 * 1024**3, wire.MAX_ENTRY_BYTES)
+    events = reader.events()
+    used = 0
+
+    def skip():
+        depth = 0
+        for event, _ in events:
+            depth += (event in ('start_map', 'start_array')) - (event in ('end_map', 'end_array'))
+            if depth > 64:
+                raise ValueError('catalog control input too deeply nested')
+            if not depth:
+                return
+        raise ValueError('incomplete catalog control input')
+
+    def fields(wanted):
+        nonlocal used
+        result = {}
+        for key in wire._map(events, wire.MAX_ENTRY_BYTES):
+            if key not in wanted:
+                skip()
+                continue
+            # These are small identities/acks, not unbounded catalog entries.
+            value = wire._value(events, next(events), wire.BLOCK)
+            used += len(wire._catalog_json(value)) + len(key)
+            if used > MAX_CONTROL_BYTES:
+                raise ValueError('catalog control metadata exceeds budget')
+            result[key] = value
+        return result
+
+    generations, retired = {}, {}
+    actual = None
+    try:
+        for section in wire._map(events, wire.MAX_ENTRY_BYTES):
+            if section == 'current':
+                actual = fields({'generation'}).get('generation')
+            elif section in ('generations', 'retired_generations'):
+                for name in wire._map(events, wire.MAX_ENTRY_BYTES):
+                    if section == 'retired_generations':
+                        retired[name] = fields({'withdrawal_reset_id', 'replacement_acks', 'snapshot'})
+                    elif name == current:
+                        generations[name] = fields({'sidecar_sha256', 'published_at', 'snapshot'})
+                    else:
+                        skip()
+                        generations[name] = {}
+            else:
+                skip()
+        if next(events, None) is not None or actual != current or current not in generations:
+            raise ValueError('catalog control generation mismatch')
+    except StopIteration as error:
+        raise ValueError('truncated catalog control input') from error
+    return CatalogControlView(digest, current, generations, retired)
+
+
 def retire_catalog(store, identity, consumers, grace_days, *, apply):
-    """Stream the canonical catalog into a compact one; never decode it whole."""
+    """Return only the control view for downstream planning, never a decoded reference tree."""
     if apply:
         reader_gc_chm_window.require_clear(store)
     try:
@@ -217,26 +290,43 @@ def retire_catalog(store, identity, consumers, grace_days, *, apply):
         return compact_catalog_stream(chunks, compressed, current=current_id,
                                       acknowledged=acknowledged, grace_days=grace_days)
 
-    encoded, _source_digest, stats = read_catalog_stream(store, build)
-    result = {"after_bytes": len(encoded),
+    encoded, source_digest, stats = read_catalog_stream(store, build)
+    if source_digest != identity["digest"]:
+        raise RuntimeError("catalog changed during retirement scan")
+    changed = stats["dropped"] > 0 or stats["withdrawal_acks_updated"] > 0
+    planned_digest = hashlib.sha256(encoded).hexdigest() if changed else None
+    digest = planned_digest if apply and acknowledged and changed else source_digest
+    with io.BytesIO(encoded) as stream:
+        view = catalog_control_view(stream, current_id, digest)
+    result = {"apply_requested": apply, "catalog_written": False,
+              "after_bytes": stats["source_bytes"],
+              "dropped": stats["dropped"], "withdrawal_acks_updated": stats["withdrawal_acks_updated"],
               "after_generations": stats["kept"],
               "retired_generations": stats["retired_generations"],
               "current": current_id,
               "acknowledged": acknowledged,
               "acknowledgment_source": reason,
               "bound_sidecar_sha256": identity.get("bound_sidecar_sha256"),
-              "catalog_sha256": hashlib.sha256(encoded).hexdigest(),
-              "source_catalog_sha256": identity["digest"]}
+              "catalog_sha256": source_digest,
+              "source_catalog_sha256": source_digest}
+    if changed:
+        result.update(planned_digest=planned_digest, planned_bytes=len(encoded))
     if apply and acknowledged:
-        if snapshot_digest(store, ASSETS, CATALOG) != identity["digest"]:
-            raise RuntimeError("catalog changed before retirement")
-        reader_gc_chm_window.require_clear(store)
+        def guard_write():
+            if snapshot_digest(store, ASSETS, CATALOG) != source_digest:
+                raise RuntimeError("catalog changed before retirement")
+            if not catalog_acknowledged(store, identity)[0]:
+                raise RuntimeError('acknowledgment changed before retirement')
+            reader_gc_chm_window.require_clear(store)
+        guard_write()
         store.put_bytes(ASSETS, CONSUMERS, encode(consumers))
-        reader_gc_chm_window.require_clear(store)
-        store.put_bytes(ASSETS, CATALOG, encoded)
-        if store.read_bytes(ASSETS, CATALOG) != encoded:
-            raise RuntimeError("retired catalog readback mismatch")
-    return encoded, result
+        if changed:
+            guard_write()
+            store.put_bytes(ASSETS, CATALOG, encoded)
+            if snapshot_digest(store, ASSETS, CATALOG) != digest:
+                raise RuntimeError("retired catalog readback mismatch")
+            result.update(catalog_written=True, catalog_sha256=digest, after_bytes=len(encoded))
+    return view, result
 
 
 def retired_snapshots(catalog):
@@ -260,9 +350,29 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
     """Retire catalog-owned snapshots; this never authorizes content-bundle deletion."""
     if apply:
         reader_gc_chm_window.require_clear(store)
-    expected_catalog = store.read_bytes(ASSETS, CATALOG)
-    if apply and graph.decode(expected_catalog) != catalog:
-        raise RuntimeError("catalog changed before snapshot collection")
+        # The source can still be huge (or gzip-compressed) after a no-op.
+        # Bound the independent semantic readback, then fence by wire digest.
+        def check_catalog(chunks, compressed):
+            source = HashingReader(chunks)
+            with ExitStack() as stack:
+                wire = stack.enter_context(io.BufferedReader(source))
+                decoded = stack.enter_context(gzip.GzipFile(fileobj=wire)) if compressed else wire
+                if isinstance(catalog, CatalogControlView):
+                    actual = catalog_control_view(decoded, catalog['current']['generation'], None)
+                else:
+                    raw = decoded.read(MAX_FULL_SNAPSHOT_CATALOG_BYTES + 1)
+                    if len(raw) > MAX_FULL_SNAPSHOT_CATALOG_BYTES:
+                        raise ValueError('source catalog too large for full snapshot comparison')
+                    actual = json.loads(raw)
+            digest = source.hash.hexdigest()
+            if actual != catalog or (isinstance(catalog, CatalogControlView) and digest != catalog.wire_digest):
+                raise RuntimeError('catalog changed before snapshot collection')
+            return actual, digest
+        # Only the freshly parsed object can authorize a target, never a caller's
+        # projected dict, even if it comes with the correct public wire digest.
+        catalog, expected_digest = read_catalog_stream(store, check_catalog)
+    else:
+        expected_digest = snapshot_digest(store, ASSETS, CATALOG)
     targets = retired_snapshots(catalog)
     reference_graph = graph.ReferenceGraph(store)
     scanned = reference_graph.build()
@@ -298,12 +408,14 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
         return result
     fence.check()
     verify_roots(store, reference_graph)
-    if store.read_bytes(ASSETS, CATALOG) != expected_catalog:
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
         raise RuntimeError("catalog changed before snapshot deletion")
     batch = {"bucket": ASSETS, "paths": present, "status": "submitted"}
     result["batches"].append(batch)
     if checkpoint:
         checkpoint(result)
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
+        raise RuntimeError("catalog changed before snapshot deletion")
     reader_gc_chm_window.require_clear(store)
     if chm_guard:
         chm_guard(store)
@@ -321,7 +433,7 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
         raise RuntimeError("retired snapshot deletion readback still contains object")
     if store.read_bytes(ASSETS, current_snapshot["path"]) != current_raw:
         raise RuntimeError("current snapshot changed during retirement")
-    if store.read_bytes(ASSETS, CATALOG) != expected_catalog:
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
         raise RuntimeError("catalog changed during snapshot retirement")
     batch["status"] = "verified-deleted"
     result.update(confirmed_deleted_objects=len(present), confirmed_deleted_bytes=sum(sizes.values()), complete=True)
@@ -706,9 +818,8 @@ def main():
             report['catalog'] = {**identity, 'retirement_enabled': False}
             catalog, supersessions = {}, {}
         else:
-            catalog_raw, report["catalog"] = retire_catalog(
+            catalog, report["catalog"] = retire_catalog(
                 store, identity, consumers, args.grace_days, apply=args.apply)
-            catalog = graph.decode(catalog_raw)
         save()
         if args.retired_snapshots_only:
             report["collection"] = collect_retired_snapshots(store, fence, catalog,
@@ -732,6 +843,8 @@ def main():
             audit = encode({'version': 1, 'kind': 'reader-processing-supersessions',
                             'records': report['processing_supersessions']})
             audit_path = f'reader-index/gc/{run}/processing-supersessions-{hashlib.sha256(audit).hexdigest()}.json'
+            if snapshot_digest(store, ASSETS, CATALOG) != catalog.wire_digest:
+                raise RuntimeError('catalog changed before processing supersession audit')
             reader_gc_chm_window.require_clear(store)
             store.put_bytes(ASSETS, audit_path, audit)
             if store.read_bytes(ASSETS, audit_path) != audit:
@@ -744,7 +857,8 @@ def main():
         save()
         progress("deletion-preflight", graph_complete=scanned["graph_complete"],
                  blockers=len(scanned["blockers"]))
-        if scheduled and reference_graph.root_hashes.get(graph.CATALOG_REF) != identity['digest']:
+        expected_digest = identity['digest'] if scheduled else catalog.wire_digest
+        if reference_graph.root_hashes.get(graph.CATALOG_REF) != expected_digest:
             raise RuntimeError('catalog changed after consumer acceptance')
         resume = None
         if args.auto_resume and not args.resume_run:

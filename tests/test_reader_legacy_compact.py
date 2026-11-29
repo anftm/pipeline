@@ -96,8 +96,19 @@ class LegacyCompactionTests(unittest.TestCase):
             'path': 'reader-index/snapshots/' + 'a' * 64 + '/reader_assets.json.gz'}
         self.store.objects[audit.ASSETS, migration.CATALOG] = audit.encode(catalog)
         self.store.writes.clear()
-        with self.assertRaisesRegex(ValueError, 'snapshot identity'):
+        # The valid rewritten snapshot is kept, leaving nothing to compact.
+        with self.assertRaisesRegex(ValueError, 'no superseded generation to compact'):
             self.prepare()
+        # Even if handed a legacy plan that tries to drop it, planning's
+        # independent check must still refuse loss of the rollback identity.
+        import copy
+        unsafe = copy.deepcopy(catalog)
+        unsafe['generations'].pop(stale)
+        unsafe.setdefault('retired_generations', {})[stale] = {
+            'replacement_generation': catalog['current']['generation'],
+            'replacement_acks': {'hf': True, 'pages': True}, 'snapshot': None}
+        with self.assertRaisesRegex(ValueError, 'snapshot identity'):
+            compact.check_transition(catalog, unsafe, None, keep_snapshots=True)
         self.assertEqual(self.store.writes, [])
 
     def test_stale_identities_and_unready_catalog_stop_before_any_write(self):

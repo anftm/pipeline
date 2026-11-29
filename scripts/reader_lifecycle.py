@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 import hashlib
 import json
+import re
 import threading
 try:
     from .shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
@@ -262,10 +263,26 @@ def sidecar_references(sidecar: dict) -> list[dict]:
     return references
 
 
+def rewritten_rollback_snapshot(entry: dict) -> bool:
+    """A content-addressed replacement snapshot is not an owned generation-path snapshot.
+
+    Its rollback route and explicit references stay pinned until a dedicated
+    history transition proves a replacement; an ordinary ACK cannot retire it.
+    This predicate grants retention only, never delete or serving authority.
+    """
+    ref = entry.get('snapshot')
+    if not isinstance(ref, dict) or ref.get('bucket') != READER_ASSETS_BUCKET:
+        return False
+    digest = ref.get('sha256')
+    return (isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) is not None
+            and type(ref.get('bytes')) is int and ref['bytes'] > 0
+            and ref.get('path') == f'reader-index/snapshots/{digest}/reader_assets.json.gz')
+
+
 def generation_live(entry: dict, current: str | None, now=None, grace_days: int = 0) -> bool:
     if grace_days < 0:
         raise ValueError("generation grace cannot be negative")
-    if entry.get("generation") == current or entry.get("status") == "current":
+    if entry.get("generation") == current or entry.get("status") == "current" or rewritten_rollback_snapshot(entry):
         return True
     if not isinstance(entry.get("superseded_at"), str):
         return True

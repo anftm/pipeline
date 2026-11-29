@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 from unittest.mock import Mock, patch
 
+from scripts import publish_reader_v3 as publication
 from scripts import reader_gc_collect as collector, reader_gc_graph as graph, reader_lifecycle
 from scripts.reader_gc_fence import GitHubProducerFence, producer_repositories, assert_collector_context
 from scripts.reader_gc_stream import graph_json
@@ -60,7 +61,7 @@ class StreamingStore(Store):
     def read_graph_json(self, bucket, path, parser=None):
         from scripts.reader_gc_stream import graph_json
         raw = self.objects[bucket][path]
-        return (parser or graph_json)([raw], path.endswith('.gz'))
+        return (parser or graph_json)([raw], raw.startswith(b'\x1f\x8b'))
 
     def digest(self, bucket, path):
         return hashlib.sha256(self.objects[bucket][path]).hexdigest()
@@ -366,13 +367,11 @@ class ReaderGcCollectTests(unittest.TestCase):
             self.assertEqual(set(consumers['receipts']), {'hf', 'pages'})
             self.assertEqual(identity['current'], generation)
             self.assertRegex(identity['digest'], r'^[0-9a-f]{64}$')
-            encoded, report = collector.retire_catalog(store, identity, consumers, 0, apply=True)
-            trimmed = json.loads(encoded)
-            # The surviving current generation keeps its complete reference list
-            # so the four-bucket graph can still resolve every live object.
-            self.assertEqual(list(trimmed['generations']), [generation])
-            self.assertEqual(trimmed['generations'][generation]['references'],
-                             catalog['generations'][generation]['references'])
+            view, report = collector.retire_catalog(store, identity, consumers, 0, apply=True)
+            self.assertEqual(list(view['generations']), [generation])
+            self.assertNotIn('references', view['generations'][generation])
+            full = json.loads(store.read_bytes(ASSETS, collector.CATALOG))
+            self.assertEqual(full['generations'][generation]['references'], catalog['generations'][generation]['references'])
             self.assertEqual(report['current'], generation)
             self.assertEqual(report['after_generations'], 1)
             client.get.return_value.content = json.dumps({'v': 1, 'f': {}}).encode()
@@ -524,7 +523,9 @@ class ReaderGcCollectTests(unittest.TestCase):
             'generations': {live: {'snapshot': live_ref}}, 'retired_generations': {
                 old: {'snapshot': old_ref, 'replacement_acks': {'hf': True, 'pages': True}}}}
         store.put(ASSETS, collector.CATALOG, catalog)
-        result = collector.collect_retired_snapshots(store, Mock(), catalog, apply=True)
+        view, _ = collector.retire_catalog(store, collector.catalog_identity(store), {}, 0, apply=False)
+        with patch.object(collector, 'MAX_FULL_SNAPSHOT_CATALOG_BYTES', 1):
+            result = collector.collect_retired_snapshots(store, Mock(), view, apply=True)
         self.assertEqual(result['confirmed_deleted_objects'], 1)
         self.assertEqual(result['confirmed_deleted_bytes'], old_ref['bytes'])
         self.assertIn(live_ref['path'], store.objects[ASSETS])
@@ -856,41 +857,199 @@ class ReaderGcCollectTests(unittest.TestCase):
         # Without the publishing workflow's receipt the canonical catalog is kept
         # byte-identical: an unverified consumer must never lose history.
         self.assertFalse(report['acknowledged'])
+        self.assertFalse(report['catalog_written'])
+        self.assertNotIn(collector.CONSUMERS, store.objects[ASSETS])
         self.assertEqual(report['acknowledgment_source'], 'no-acknowledgment-receipt')
         self.assertEqual(store.read_bytes(ASSETS, collector.CATALOG), before)
 
-    def test_matching_acknowledgment_receipt_allows_compaction(self):
-        store = Store()
+    def acknowledged_catalog(self, *, old=False, withdrawal=False, compressed=False):
+        store = StreamingStore()
         sidecar = {'v': 1, 'f': {}}
         store.put(ASSETS, SIDECAR, sidecar)
         catalog, generation = reader_lifecycle.catalog_generation(sidecar)
-        store.put(ASSETS, collector.CATALOG, catalog)
-        identity = {
-            'current': generation,
-            'bound_sidecar_sha256': catalog['generations'][generation]['sidecar_sha256'],
-            'digest': hashlib.sha256(store.read_bytes(ASSETS, collector.CATALOG)).hexdigest(),
-        }
+        if old:
+            catalog['generations']['a' * 32] = {'generation': 'a' * 32, 'status': 'superseded',
+                'superseded_at': '2000-01-01T00:00:00Z', 'references': []}
+        if withdrawal:
+            catalog['retired_generations'] = {'b' * 32: {'withdrawal_reset_id': 'reset', 'replacement_acks': {}}}
+        raw = json.dumps(catalog, indent=2).encode()
+        store.put(ASSETS, collector.CATALOG, gzip.compress(raw) if compressed else raw)
+        identity = collector.catalog_identity(store)
         store.put(ASSETS, collector.ACKNOWLEDGMENTS, {
             'version': 1, 'kind': 'reader-gc-acknowledgments',
-            'current': {'generation': generation,
+            'current': {'generation': generation, 'catalog_sha256': identity['digest'],
                         'sidecar_sha256': identity['bound_sidecar_sha256'],
-                        'catalog_sha256': identity['digest']}})
-        _, report = collector.retire_catalog(store, identity, {'receipts': {}}, 0, apply=True)
-        self.assertTrue(report['acknowledged'])
-        self.assertEqual(report['acknowledgment_source'], 'workflow-receipt')
-        # A stale receipt (different catalog digest) must not be trusted.
-        store.put(ASSETS, collector.CATALOG, catalog)
-        store.put(ASSETS, collector.ACKNOWLEDGMENTS, {
-            'version': 1, 'kind': 'reader-gc-acknowledgments',
-            'current': {'generation': generation,
-                        'sidecar_sha256': identity['bound_sidecar_sha256'],
-                        'catalog_sha256': '0' * 64}})
-        acknowledged, reason = collector.catalog_acknowledged(store, identity)
-        self.assertFalse(acknowledged)
-        self.assertEqual(reason, 'stale-acknowledgment-receipt')
+                        'projection_sha256': store.digest(ASSETS, SIDECAR)}})
+        return store, identity
+
+    def test_no_drop_keeps_wire_identity_and_refreshes_only_the_consumer_root(self):
+        consumers = {'receipts': {}, 'resources': [{'bucket': PDF, 'path': 'objects/live.pdf'}]}
+        for compressed in (False, True):
+            with self.subTest(compressed=compressed):
+                store, identity = self.acknowledged_catalog(compressed=compressed)
+                raw = store.read_bytes(ASSETS, collector.CATALOG)
+                with patch.object(store, 'put_bytes', wraps=store.put_bytes) as put:
+                    view, report = collector.retire_catalog(store, identity, consumers, 0, apply=True)
+                    self.assertEqual(view.wire_digest, identity['digest'])
+                    publish = publication.compact_legacy_catalog(store, apply=True)
+                put.assert_called_once_with(ASSETS, collector.CONSUMERS, collector.encode(consumers))
+                self.assertEqual(report['catalog_sha256'], identity['digest'])
+                self.assertEqual(publish['after_digest'], identity['digest'])
+                for result in (report, publish):
+                    self.assertTrue(result['apply_requested'])
+                    self.assertFalse(result['catalog_written'])
+                    self.assertEqual(result['after_bytes'], len(raw))
+                self.assertEqual(collector.catalog_acknowledged(store, collector.catalog_identity(store)),
+                                 (True, 'workflow-receipt'))
+
+    def test_withdrawal_only_update_is_written_by_collector_not_publisher(self):
+        store, identity = self.acknowledged_catalog(withdrawal=True)
+        with patch.object(store, 'put_bytes', wraps=store.put_bytes) as put:
+            publish = publication.compact_legacy_catalog(store, apply=True)
+            put.assert_not_called()
+        self.assertFalse(publish['catalog_written'])
+        self.assertEqual(publish['after_digest'], identity['digest'])
+        _, plan = collector.retire_catalog(store, identity, {}, 0, apply=False)
+        self.assertFalse(plan['catalog_written'])
+        self.assertEqual(plan['catalog_sha256'], identity['digest'])
+        self.assertNotEqual(plan['planned_digest'], plan['catalog_sha256'])
+        _, report = collector.retire_catalog(store, identity, {}, 0, apply=True)
+        self.assertEqual(report['dropped'], 0)
+        self.assertEqual(report['withdrawal_acks_updated'], 1)
+        self.assertTrue(report['catalog_written'])
+        self.assertEqual(report['catalog_sha256'], store.digest(ASSETS, collector.CATALOG))
+        catalog = json.loads(store.read_bytes(ASSETS, collector.CATALOG))
+        tombstone = catalog['retired_generations']['b' * 32]
+        self.assertEqual(tombstone['replacement_acks'], {'hf': True, 'pages': True})
+        self.assertEqual(tombstone['replacement_generation'], identity['current'])
+        self.assertEqual(collector.catalog_acknowledged(store, collector.catalog_identity(store)),
+                         (False, 'stale-acknowledgment-receipt'))
+
+    def test_actual_drop_reports_written_digest_only_after_apply(self):
+        store, identity = self.acknowledged_catalog(old=True)
+        with patch.object(publication, 'assert_writer') as writer:
+            plan = publication.compact_legacy_catalog(store, apply=False)
+            result = publication.compact_legacy_catalog(store, apply=True)
+        writer.assert_called_once_with(store)
+        self.assertFalse(plan['catalog_written'])
+        self.assertEqual(plan['after_digest'], identity['digest'])
+        self.assertNotEqual(plan['planned_digest'], identity['digest'])
+        self.assertEqual(result['planned_bytes'], result['after_bytes'])
+        self.assertEqual(result['retired'], 1)
+        self.assertTrue(result['catalog_written'])
+        self.assertNotEqual(result['after_digest'], plan['after_digest'])
+        self.assertEqual(result['after_digest'], store.digest(ASSETS, collector.CATALOG))
+        self.assertEqual(result['after_bytes'], len(store.read_bytes(ASSETS, collector.CATALOG)))
+
+    def test_compaction_scan_must_match_accepted_identity_even_on_no_op(self):
+        store, identity = self.acknowledged_catalog()
+        raw = store.read_bytes(ASSETS, collector.CATALOG)
+        from scripts.reader_gc_stream import catalog_identity
+        def changed_scan(bucket, path, parser):
+            # Digest before/after the compaction pass can agree even though
+            # the parser saw a different wire object (ABA).
+            return parser([raw if parser is catalog_identity else raw + b'\n'], False)
+        with patch.object(store, 'read_graph_json', side_effect=changed_scan), patch.object(store, 'put_bytes') as put:
+            for apply in (False, True):
+                with self.assertRaisesRegex(RuntimeError, 'catalog changed'):
+                    collector.retire_catalog(store, identity, {}, 0, apply=apply)
+                with self.assertRaisesRegex(ValueError, 'catalog changed'):
+                    publication.compact_legacy_catalog(store, apply=apply)
+            put.assert_not_called()
+
+    def test_publish_drop_does_not_acknowledge_an_unrelated_withdrawal(self):
+        store, _ = self.acknowledged_catalog(old=True, withdrawal=True)
+        before = json.loads(store.read_bytes(ASSETS, collector.CATALOG))['retired_generations']['b' * 32]
+        with patch.object(publication, 'assert_writer'):
+            result = publication.compact_legacy_catalog(store, apply=True)
+        self.assertTrue(result['catalog_written'])
+        retired = json.loads(store.read_bytes(ASSETS, collector.CATALOG))['retired_generations']
+        self.assertEqual(retired['b' * 32], before)
+        self.assertEqual(retired['a' * 32]['replacement_acks'], graph.ACKED)
+
+    def test_control_view_keeps_only_processing_and_snapshot_inputs(self):
+        store, identity = self.acknowledged_catalog(old=True, withdrawal=True)
+        current = identity['current']
+        source = json.loads(store.read_bytes(ASSETS, collector.CATALOG))
+        source['generations'][current]['references'] = [{'bucket': PDF, 'path': 'objects/live/document.pdf'}]
+        # Current, a retained sibling, and an opaque field unrelated to GC.
+        source['generations']['a' * 32].pop('superseded_at')
+        store.put(PDF, 'objects/live/document.pdf', b'protected')
+        snap = f'reader-index/generations/{current}/reader_assets.json.gz'
+        store.put(ASSETS, snap, {'v': 1, 'f': {}})
+        source['generations'][current]['snapshot'] = {'bucket': ASSETS, 'path': snap,
+            'bytes': len(store.read_bytes(ASSETS, snap)), 'sha256': store.digest(ASSETS, snap)}
+        source['annotations'] = {'snapshot': {'bucket': ASSETS, 'path': 'wrong'}}
+        store.put(ASSETS, collector.CATALOG, source)
+        identity = collector.catalog_identity(store)
+        with patch.object(collector, 'MAX_FULL_SNAPSHOT_CATALOG_BYTES', 1):
+            view, _ = collector.retire_catalog(store, identity, {}, 0, apply=True)
+        self.assertEqual(view['generations'][current], {k: source['generations'][current][k]
+            for k in ('snapshot', 'sidecar_sha256', 'published_at')})
+        self.assertEqual(view['generations']['a' * 32], {})
+        self.assertEqual(view['retired_generations'], source['retired_generations'])
+        reference = graph.ReferenceGraph(store)
+        scanned = reference.build()
+        self.assertTrue(scanned['graph_complete'], scanned['blockers'])
+        self.assertIn((PDF, 'objects/live/document.pdf'), reference.references)
+        from scripts import reader_processing_history as history
+        root = 'documents/text/txt/' + 'd' * 64
+        consumers = {'version': 1, 'kind': 'reader-gc-consumers', 'receipts': {s: {
+            'projection_verified': True, 'base_sidecar_sha256': identity['bound_sidecar_sha256']}
+            for s in ('hf', 'pages')}}
+        for letter in ('a', 'c'):
+            record = reader_lifecycle.processing_record([{'bucket': ASSETS, 'root': root}], 'upload', {'id': 1})
+            record.update(generation=letter * 32, status='released', created_at='2000-01-01T00:00:00Z',
+                          released_at='2000-01-01T00:00:00Z', updated_at='2000-01-01T00:00:00Z')
+            store.put(ASSETS, f'reader-index/processing/{letter}.json', record)
+        expected = history.reconcile(store, source, consumers)
+        self.assertEqual(set(expected), {(ASSETS, 'reader-index/processing/c.json')})
+        self.assertEqual(history.reconcile(store, view, consumers), expected)
+
+    def test_snapshot_apply_requires_fresh_projection_and_exact_wire_not_just_a_claimed_digest(self):
+        store, identity = self.acknowledged_catalog(compressed=True)
+        view, _ = collector.retire_catalog(store, identity, {}, 0, apply=True)
+        raw = store.read_bytes(ASSETS, collector.CATALOG)
+        with patch.object(store, 'delete') as delete, patch.object(store, 'put_bytes') as put:
+            # Same projection, different wire.
+            store.put(ASSETS, collector.CATALOG, gzip.compress(gzip.decompress(raw) + b' '))
+            with self.assertRaisesRegex(RuntimeError, 'catalog changed before snapshot'):
+                collector.collect_retired_snapshots(store, Mock(), view, apply=True)
+            # Correct digest, invented deletion authority. Both APIs fail closed.
+            store.put(ASSETS, collector.CATALOG, raw)
+            view['retired_generations']['b' * 32] = {'replacement_acks': graph.ACKED, 'snapshot': {
+                'bucket': ASSETS, 'path': 'reader-index/generations/' + 'b' * 32 + '/reader_assets.json.gz'}}
+            for forged in (view, dict(view)):
+                with self.assertRaisesRegex(RuntimeError, 'catalog changed before snapshot'):
+                    collector.collect_retired_snapshots(store, Mock(), forged, apply=True)
+            delete.assert_not_called()
+            put.assert_not_called()
+
+    def test_digest_rechecked_before_each_retirement_write(self):
+        for mutate_before in ('consumers', 'catalog'):
+            store, identity = self.acknowledged_catalog(old=True)
+            parent = store.read_bytes(ASSETS, collector.CATALOG)
+            def mutate():
+                store.put(ASSETS, collector.CATALOG, parent + b' ')
+            real_parse = collector.catalog_control_view
+            def parse(*args):
+                result = real_parse(*args)
+                if mutate_before == 'consumers':
+                    mutate()
+                return result
+            real_put = store.put_bytes
+            def put(bucket, path, payload):
+                self.assertEqual(path, collector.CONSUMERS)
+                real_put(bucket, path, payload)
+                mutate()
+            with patch.object(collector, 'catalog_control_view', side_effect=parse), \
+                 patch.object(store, 'put_bytes', side_effect=put) as writes:
+                with self.assertRaisesRegex(RuntimeError, 'catalog changed before retirement'):
+                    collector.retire_catalog(store, identity, {}, 0, apply=True)
+                self.assertEqual(writes.call_count, int(mutate_before == 'catalog'))
+            self.assertEqual(store.read_bytes(ASSETS, collector.CATALOG), parent + b' ')
 
     def test_pending_sidecar_reconciliation_never_acknowledges_or_compacts(self):
-        from scripts import publish_reader_v3 as publication
         store = StreamingStore()
         sidecar = {'v': 1, 'f': {}}
         store.put(ASSETS, SIDECAR, sidecar)
@@ -908,7 +1067,6 @@ class ReaderGcCollectTests(unittest.TestCase):
         writer.assert_not_called()
 
     def test_acknowledgment_receipt_binds_catalog_sidecar_and_pinned_projection(self):
-        from scripts import publish_reader_v3 as publication
         store = StreamingStore()
         sidecar = {'v': 1, 'f': {}}
         store.put(ASSETS, SIDECAR, sidecar)
@@ -939,7 +1097,6 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertEqual(report['reason'], 'canonical-sidecar-newer-than-catalog')
 
     def test_compaction_refuses_a_receipt_for_a_superseded_sidecar(self):
-        from scripts import publish_reader_v3 as publication
         store = StreamingStore()
         sidecar = {'v': 1, 'f': {}}
         store.put(ASSETS, SIDECAR, sidecar)

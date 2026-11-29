@@ -161,6 +161,7 @@ class ChmGcWindowTests(unittest.TestCase):
                 (inputs, ['inputs', '--apply', '--output', 'ignored.json'], 'scripts.reader_gc_store.CollectionStore')):
             with self.subTest(module=module.__name__), tempfile.TemporaryDirectory(prefix='gc-chm-guard-test-') as tmp:
                 store = Mock()
+                store.read_bytes.side_effect = FileNotFoundError  # no terminal document-reset receipt
                 blocked = RuntimeError('blocked by CHM')
                 actual_argv = [*argv[:-1], str(Path(tmp) / 'output.json')]
                 with patch('sys.argv', actual_argv), patch.object(module, 'assert_collector_context'), \
@@ -235,14 +236,22 @@ class ChmGcWindowTests(unittest.TestCase):
             pass
         store = Mock()
         identity = {'current': 'a' * 32, 'digest': 'b' * 64}
-        with patch.object(collector, 'catalog_acknowledged', return_value=(True, 'test')), \
-             patch.object(collector, 'read_catalog_stream', return_value=(b'{}', 'x' * 64, {
-                 'kept': 1, 'retired_generations': []})), \
-             patch.object(collector, 'snapshot_digest', return_value=identity['digest']), \
-             patch.object(guard, 'require_clear', side_effect=[None, StopCollector('CHM changed')]):
-            with self.assertRaises(StopCollector):
-                collector.retire_catalog(store, identity, {}, 0, apply=True)
-        store.put_bytes.assert_not_called()
+        stats = {'kept': 1, 'retired_generations': 1, 'dropped': 1,
+                 'withdrawal_acks_updated': 0, 'source_bytes': 100}
+        current = identity['current']
+        encoded = collector.encode({'current': {'generation': current}, 'generations': {current: {}}})
+        for checks_passed in (1, 2):
+            with self.subTest(checks_passed=checks_passed), \
+                 patch.object(collector, 'catalog_acknowledged', return_value=(True, 'test')), \
+                 patch.object(collector, 'read_catalog_stream', return_value=(encoded, identity['digest'], stats)), \
+                 patch.object(collector, 'snapshot_digest', return_value=identity['digest']), \
+                 patch.object(guard, 'require_clear', side_effect=[None] * checks_passed + [StopCollector()]):
+                with self.assertRaises(StopCollector):
+                    collector.retire_catalog(store, identity, {}, 0, apply=True)
+                if checks_passed == 1:
+                    store.put_bytes.assert_not_called()
+                else:
+                    store.put_bytes.assert_called_once_with(A, collector.CONSUMERS, collector.encode({}))
 
     def test_generic_collection_rechecks_before_first_state_write(self):
         from tests.test_reader_gc_collect import Store

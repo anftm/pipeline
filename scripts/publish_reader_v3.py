@@ -655,38 +655,44 @@ def compact_legacy_catalog(store, *, apply=False, grace_days=0):
         from reader_gc_stream import catalog_identity, compact_catalog_stream
     path = "reader-index/reader_catalog.json"
     identity, digest = store.read_graph_json(ASSETS, path, parser=catalog_identity)
+    report = {"apply_requested": apply, "applied": False, "catalog_written": False,
+              "before_digest": digest, "after_digest": digest}
     if identity.get('redirect_sidecar_pending'):
-        return {'applied': False, 'reason': 'sidecar-reconciliation-pending'}
+        return {**report, 'reason': 'sidecar-reconciliation-pending'}
     try:
         receipt = json.loads(store.read_bytes(ASSETS, ACKNOWLEDGMENTS))
     except FileNotFoundError:
-        return {"applied": False, "reason": "no-acknowledgment-receipt"}
+        return {**report, "reason": "no-acknowledgment-receipt"}
     current = receipt.get("current") or {}
     if (receipt.get("version") != 1 or receipt.get("kind") != "reader-gc-acknowledgments"
             or current.get("generation") != identity["current"]
             or current.get("sidecar_sha256") != identity["bound_sidecar_sha256"]
             or current.get("catalog_sha256") != digest):
-        return {"applied": False, "reason": "stale-acknowledgment-receipt"}
+        return {**report, "reason": "stale-acknowledgment-receipt"}
     if hashlib.sha256(store.read_bytes(
             ASSETS, "reader-index/reader_assets.json.gz")).hexdigest() != current.get("projection_sha256"):
         # A newer sidecar may reference objects that only older generations
         # list; the receipt no longer describes what is deployed.
-        return {"applied": False, "reason": "stale-acknowledgment-receipt"}
+        return {**report, "reason": "stale-acknowledgment-receipt"}
 
     def build(chunks, compressed):
         return compact_catalog_stream(chunks, compressed, current=identity["current"],
-                                      acknowledged=True, grace_days=grace_days)
+                                      acknowledged=True, grace_days=grace_days, acknowledge_withdrawals=False)
 
-    encoded, _source_digest, stats = store.read_graph_json(ASSETS, path, parser=build)
-    wire = hashlib.sha256(encoded).hexdigest()
-    report = {"applied": apply, "before_digest": digest,
-              "after_digest": wire, "after_bytes": len(encoded),
-              "generations": stats["kept"], "retired": stats["dropped"]}
+    encoded, source_digest, stats = store.read_graph_json(ASSETS, path, parser=build)
+    if source_digest != digest:
+        raise ValueError("catalog changed during compaction scan")
+    report.update(after_bytes=stats["source_bytes"], generations=stats["kept"], retired=stats["dropped"])
+    # Only the collector can acknowledge withdrawals, including during a drop.
     if not stats["dropped"]:
         report["unchanged"] = True
         return report
+    wire = hashlib.sha256(encoded).hexdigest()
+    report.update(planned_digest=wire, planned_bytes=len(encoded))
     if apply:
         assert_writer(store)
+        if json.loads(store.read_bytes(ASSETS, ACKNOWLEDGMENTS)) != receipt:
+            raise ValueError('acknowledgment changed during compaction')
         if store.digest(ASSETS, path) != digest:
             raise ValueError("catalog changed during compaction")
         if hashlib.sha256(store.read_bytes(
@@ -697,6 +703,7 @@ def compact_legacy_catalog(store, *, apply=False, grace_days=0):
         store.put_bytes(ASSETS, path, encoded)
         if store.digest(ASSETS, path) != wire:
             raise ValueError("compacted catalog readback mismatch")
+        report.update(applied=True, catalog_written=True, after_digest=wire, after_bytes=len(encoded))
     return report
 
 

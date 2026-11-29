@@ -133,6 +133,85 @@ class CatalogCompactionStreamTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(again["dropped"], 0)
 
+    def test_rewritten_history_remains_live_even_after_replacement_ack(self):
+        from scripts import reader_lifecycle as life
+        from scripts.reader_gc_collect import retired_snapshots
+        source = catalog()
+        entry = source['generations'][OLD]
+        digest = 'd' * 64
+        entry['snapshot'] = {'bucket': 'vomebook/reader-assets-v2', 'bytes': 10, 'sha256': digest,
+                             'path': f'reader-index/snapshots/{digest}/reader_assets.json.gz'}
+        entry['replacement_acks'] = dict(hf=True, pages=True)
+        self.assertTrue(life.generation_live(entry, NEW, now='2026-11-29T00:00:00Z'))
+        original = json.dumps(source, sort_keys=True).encode()
+        read, _ = catalog_json(chunks(original), deduplicate_references=False)
+        self.assertEqual(read['generations'][OLD], entry)
+        compacted = life.compact_catalog(source, NEW, now='2026-11-29T00:00:00Z')
+        self.assertEqual(compacted['generations'][OLD], entry)
+        self.assertNotIn(entry['snapshot']['path'], retired_snapshots(compacted))
+
+    def test_stream_compactor_cannot_discard_rewritten_rollback(self):
+        source = catalog()
+        entry = source['generations'][OLD]
+        digest = 'd' * 64
+        entry['snapshot'] = {'bucket': 'vomebook/reader-assets-v2', 'bytes': 10, 'sha256': digest,
+                             'path': f'reader-index/snapshots/{digest}/reader_assets.json.gz'}
+        # Keep the rewritten entry (including shared references and opaque
+        # fields), but still retire its eligible generation-owned sibling.
+        entry['references'] += source['generations'][NEW]['references']
+        source['opaque'] = {'flags': [1, False]}
+        source['current']['extra'] = [True, 1]
+        source['generations'][RECENT]['snapshot'] = snapshot(RECENT, 'e' * 64)
+        wire = json.dumps(source, sort_keys=True).encode()
+        for packed in (False, True):
+            body = gzip.compress(wire) if packed else wire
+            encoded, digest, stats = compact_catalog_stream(chunks(body), packed, current=NEW, acknowledged=True,
+                                                           now='2026-11-29T00:00:00Z')
+            result = json.loads(encoded)
+            self.assertEqual(result['generations'], {NEW: source['generations'][NEW], OLD: entry})
+            self.assertEqual(result['current'], source['current'])
+            self.assertEqual(result['opaque'], source['opaque'])
+            self.assertEqual(result['retired_generations'][RECENT]['snapshot'], source['generations'][RECENT]['snapshot'])
+            self.assertEqual(result['retired_generations'][ANCIENT], source['retired_generations'][ANCIENT])
+            self.assertEqual((stats['kept'], stats['dropped'], stats['source_bytes']), (2, 1, len(body)))
+            self.assertEqual(digest, __import__('hashlib').sha256(body).hexdigest())
+            self.assertEqual(catalog_identity(chunks(encoded))[0]['bound_sidecar_sha256'], 'a' * 64)
+            reduced, _ = catalog_json(chunks(encoded))
+            self.assertEqual(reduced['generations'][OLD]['snapshot'], entry['snapshot'])
+            self.assertEqual({r['path'] for g in reduced['generations'].values() for r in g['references']},
+                             {r['path'] for g in result['generations'].values() for r in g['references']})
+
+    def test_malformed_or_ambiguous_parent_must_not_emit_a_target(self):
+        wire = json.dumps(catalog(), sort_keys=True).encode()
+        for bad in (wire[:-12], wire + b' {}', wire.replace(b'"snapshot":', b'"snapshot": null,"snapshot":', 1),
+                    wire.replace(b'"current":', b'"current": {}, "current":', 1),
+                    wire.replace(NEW.encode(), b'5' * 32, 1)):
+            with self.subTest(prefix=bad[:24]), self.assertRaises(ValueError):
+                compact_catalog_stream(chunks(bad), current=NEW, acknowledged=True)
+
+    def test_unknown_protocol_and_dotted_identity_alias_refused(self):
+        for changes in ({'version': True}, {'version': 2}, {'kind': 'future-catalog'},
+                        {'current.generation': RECENT}, {'generations.' + NEW: {}}, {'kind': None}):
+            source = {**changes, **catalog()}
+            source.update(changes)
+            if changes.get('kind', 'present') is None:
+                del source['kind']
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                compact_catalog_stream([json.dumps(source).encode()], current=NEW, acknowledged=True)
+
+    def test_publisher_can_compact_without_confirming_withdrawal(self):
+        source = catalog(); entry = source['retired_generations'][ANCIENT]
+        entry.update(withdrawal_reset_id='old', replacement_acks={'hf': False, 'pages': False})
+        for confirm in (False, True):
+            raw, _, stats = compact_catalog_stream(chunks(json.dumps(source).encode()), current=NEW,
+                              acknowledged=True, acknowledge_withdrawals=confirm, now='2026-11-29T00:00:00Z')
+            self.assertGreater(stats['dropped'], 0)
+            self.assertEqual(stats['withdrawal_acks_updated'], int(confirm))
+            result = json.loads(raw)['retired_generations'][ANCIENT]
+            self.assertEqual(result['replacement_acks'], {'hf': confirm, 'pages': confirm})
+            if not confirm:
+                self.assertEqual(result, entry)
+
     def test_tombstone_never_names_a_foreign_snapshot(self):
         source = catalog()
         source["generations"][OLD]["generation"] = OLD
