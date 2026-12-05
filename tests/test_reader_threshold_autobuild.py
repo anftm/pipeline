@@ -21,7 +21,7 @@ def summary(counts=None):
     rows=[]
     for ext,family in [('epub','ebook'),('jpg','image'),('mp3','media')]:
         n=counts.get(ext,0)
-        rows.append({'extension':ext,'family':family,'not_mapped':n,'source_content_changed':0,'definite_backlog':n,
+        rows.append({'extension':ext,'family':family,'not_mapped':n,'source_content_changed':0,'profile_outdated':0,'definite_backlog':n,
                      'threshold_exceeded':n>=10,'all_source_identities_checked':True,
                      'conversion_dependencies_checked':True,'source_identity_unknown':0,
                      'pending_shard_checkpoint':0,'recorded_failure_current':0})
@@ -135,6 +135,69 @@ class ThresholdBuildTests(unittest.TestCase):
         value['reader_consumers']['pages']['projection_verified']=False
         self.assertEqual(subject.production_formats(value),{})
 
+    def test_production_threshold_flags_and_valid_blockers_fail_closed(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        value=summary({'epub':0,'jpg':0,'mp3':0})
+        value['formats']=full_summary(10,'md')['formats']
+        for row in value['formats']:
+            row['threshold_exceeded']=row['definite_backlog']>=10
+        row=next(r for r in value['formats'] if r['extension']=='md')
+        row['threshold_exceeded']=False
+        self.assertEqual(subject.production_formats(value),{})
+        row['threshold_exceeded']=True
+        row['source_content_unchanged']-=1
+        row['source_identity_unknown']=1
+        self.assertEqual(subject.production_formats(value),{})
+        self.assertEqual(subject.blocked(value),['md'])
+        row['source_identity_unknown']=0
+        row['source_content_unchanged']+=1
+        row['not_mapped']=9;row['source_content_unchanged']+=1;row['definite_backlog']=9
+        self.assertEqual(subject.production_formats(value),{})
+        self.assertEqual(subject.blocked(value),['md'])
+
+    def test_web_profile_reporting_names_the_actual_publisher(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        value=summary({'epub':0,'jpg':0,'mp3':0})
+        value['formats']=full_summary(0,'html',profile_outdated=10,definite_backlog=10)['formats']
+        for row in value['formats']:
+            row['threshold_exceeded']=row['definite_backlog']>=10
+        self.assertEqual(subject.production_formats(value)['html']['workflow'],'reader-v3-publish.yml')
+        self.assertEqual(subject.production_formats(value)['html']['completion_scope'],'source_or_web_profile_upgrade')
+
+    def test_profile_counts_are_required_and_deferred_profiles_remain_distinct(self):
+        value=summary({'epub':10})
+        row=value['formats'][0]
+        for invalid in (None,True,-1):
+            row['profile_outdated']=invalid
+            with self.subTest(value=invalid),self.assertRaisesRegex(ValueError,'threshold identity'):
+                subject.decision(value)
+        del row['profile_outdated']
+        with self.assertRaisesRegex(ValueError,'threshold identity'):subject.decision(value)
+        row['profile_outdated']=0;row['profile_upgrade_deferred']=4
+        self.assertEqual(subject.decision(value),['epub'])
+
+    def test_inspected_epub_with_mixed_profile_and_source_backlog_is_blocked(self):
+        from tests.test_reader_format_backlog import item, row, route, Metadata
+        from scripts import reader_chapter_profiles
+        target, predecessors=reader_chapter_profiles.EBOOK_REBUILDS['epub']
+        self.assertTrue(target and predecessors)
+        changed=[item('new'+str(i)) for i in range(10)]
+        old=item('old');entry=row('old',old['revision'])
+        entry.update(profile=next(iter(predecessors)),repo=old['repo'],path=old['path'],
+                     manifest='chapters/ebook/epub/'+entry['source_sha256']+'/'+('d'*16)+'/chapter-manifest.json')
+        index={'version':1,'kind':'ebook-chapter-stream-index','files':[entry],'failures':[]}
+        records={source['key']:source for source in [*changed,old]}
+        routes={old['key']:route(entry)}
+        classified=subject.backlog.classify_epub(records,routes,index,[],Metadata({}),
+                                                 include_ebook_profile_upgrades=True)
+        self.assertEqual(classified[old['key']]['state'],'profile_outdated')
+        value=summary({'epub':0,'jpg':0,'mp3':0})
+        value['formats']=subject.backlog.summarize(records,routes,classified,threshold=10)
+        epub=next(row for row in value['formats'] if row['extension']=='epub')
+        self.assertEqual((epub['not_mapped'],epub['profile_outdated'],epub['definite_backlog']),(10,1,11))
+        self.assertEqual(subject.decision(value),[])
+        self.assertEqual(subject.blocked(value),['epub'])
+
     def test_epub_profile_upgrades_remain_blocked_from_local_shadow(self):
         from tests.test_reader_format_daily import summary as full_summary
         for count in (9,10,11):
@@ -239,6 +302,8 @@ class ThresholdBuildTests(unittest.TestCase):
         self.assertEqual(flow['concurrency']['group'],'reader-format-daily')
         self.assertEqual(flow['concurrency']['cancel-in-progress'],'false')
         steps=flow['jobs']['inspect']['steps'];names={x.get('name'):x for x in steps}
+        self.assertEqual(names['Inspect published sources and both Reader consumers']['env']
+                         ['READER_EBOOK_PROFILE_INVENTORY_ENABLED'],'true')
         for ext in ('EPUB','JPG','MP3'):
             step=names['Build bounded '+ext+' conversion shadow']
             self.assertIn('reader_threshold_autobuild.py build',step['run'])

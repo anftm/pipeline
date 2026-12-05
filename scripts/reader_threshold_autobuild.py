@@ -70,7 +70,7 @@ def decision(summary):
     for extension in sorted(SUPPORTED):
         row = rows[extension]
         values = (row.get('not_mapped'), row.get('source_content_changed'),
-                  row.get('profile_outdated', 0), row.get('definite_backlog'))
+                  row.get('profile_outdated'), row.get('definite_backlog'))
         if (any(type(v) is not int or v < 0 for v in values)
                 or sum(values[:3]) != values[3]
                 or row.get('threshold_exceeded') is not (values[3] >= PRODUCTION_THRESHOLD)):
@@ -101,16 +101,20 @@ def production_formats(summary):
     # formats that reached the original threshold. Never mutate the input report.
     try:
         decision(summary)
+        rows = daily.validate_summary({**summary, 'threshold': daily.THRESHOLD})
+        if any(type(row.get('threshold_exceeded')) is not bool
+               or row['threshold_exceeded'] != (row['definite_backlog'] >= PRODUCTION_THRESHOLD)
+               for ext, row in rows.items() if ext not in {'pdf', 'djvu'}):
+            raise ValueError('Reader production threshold identity differs')
         plan = daily.plan({**summary, 'threshold': daily.THRESHOLD})
     except (TypeError, ValueError):
         # An incomplete inventory cannot prove production eligibility.
         return {}
-    threshold_formats = {row['extension'] for row in summary['formats']
-                         if row.get('threshold_exceeded') is True}
-    return {ext: {'workflow': row['workflow'], 'completion_scope': row['completion_scope'],
-                  'warnings': row['warnings']}
+    return {ext: {'workflow': (daily.PUBLISH if rows[ext]['family'] == 'web'
+                               and rows[ext]['profile_outdated'] else row['workflow']),
+                  'completion_scope': row['completion_scope'], 'warnings': row['warnings']}
             for ext, row in plan['formats'].items()
-            if ext in threshold_formats and ext not in SUPPORTED and row['state'] == 'triggered'}
+            if ext not in SUPPORTED and rows[ext]['threshold_exceeded'] and row['state'] == 'triggered'}
 
 
 def blocked(summary):
@@ -466,7 +470,8 @@ def main(argv=None):
         token = os.environ.get('HF_TOKEN');hub = HubBucketStore();api = HfApi(token=token);fs = HfFileSystem(token=token)
         with httpx.Client(timeout=90, follow_redirects=True) as client:
             # Never trust a workflow artifact as fresh evidence or authorization.
-            current, _details = backlog.inspect(hub=hub, api=api, fs=fs, client=client)
+            current, _details = backlog.inspect(hub=hub, api=api, fs=fs, client=client,
+                                                include_ebook_profile_upgrades=True)
             if (args.extension not in decision(current) or current['search_generation'] != initial['search_generation']
                     or current['reader_generation'] != initial['reader_generation']):
                 raise ValueError('Reader backlog changed before local conversion')

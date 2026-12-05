@@ -53,7 +53,7 @@ def create(summary, details, corpus, revisions, canonical, shard_indexes, *, sha
             or type(summary.get('threshold')) is not int or summary['threshold'] < 0
             or type(rows[0].get('definite_backlog')) is not int
             or type(rows[0].get('threshold_exceeded')) is not bool
-            or rows[0]['threshold_exceeded'] != (rows[0]['definite_backlog'] > summary['threshold'])
+            or rows[0]['threshold_exceeded'] != (rows[0]['definite_backlog'] >= summary['threshold'])
             or (source_keys is None and not rows[0]['threshold_exceeded'])):
         raise ValueError('EPUB source identities are incomplete')
     if (rows[0].get('recorded_failure_current') != 0 or rows[0].get('pending_shard_checkpoint') != 0):

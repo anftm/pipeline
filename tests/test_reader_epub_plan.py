@@ -128,6 +128,18 @@ class EpubPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid unmapped EPUB LFS proof'):
             self.make(values)
 
+    def test_exact_threshold_admits_checked_sources_without_weakening_proofs(self):
+        values=list(copy.deepcopy(data()))
+        values[0]['threshold']=1
+        self.assertEqual(self.make(values)['sources'][0]['reason'],'content_changed')
+        values[1]['rows'][0]['current_source_sha256']=SHA0
+        with self.assertRaisesRegex(ValueError,'invalid changed EPUB LFS proof'):
+            self.make(values)
+        values[1]['rows'][0]['current_source_sha256']=SHA1
+        values[0]['formats'][0]['threshold_exceeded']=False
+        with self.assertRaisesRegex(ValueError,'source identities are incomplete'):
+            self.make(values)
+
     def test_explicit_source_selection_survives_backlog_below_threshold(self):
         values=list(copy.deepcopy(data()));summary,details,corpus,revisions,canonical,shards,shard=values
         summary['threshold']=100;summary['formats'][0]['threshold_exceeded']=False
