@@ -114,7 +114,7 @@ def production_formats(summary):
                                and rows[ext]['profile_outdated'] else row['workflow']),
                   'completion_scope': row['completion_scope'], 'warnings': row['warnings']}
             for ext, row in plan['formats'].items()
-            if ext not in SUPPORTED and rows[ext]['threshold_exceeded'] and row['state'] == 'triggered'}
+            if ext not in SUPPORTED and row['state'] == 'triggered' and rows[ext]['threshold_exceeded']}
 
 
 def blocked(summary):

@@ -155,6 +155,17 @@ class ThresholdBuildTests(unittest.TestCase):
         self.assertEqual(subject.production_formats(value),{})
         self.assertEqual(subject.blocked(value),['md'])
 
+    def test_dataset_primary_formats_stay_excluded_without_threshold_flag(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        value=summary({'epub':0,'jpg':0,'mp3':0})
+        value['formats']=full_summary(10,'md')['formats']
+        for row in value['formats']:
+            row['threshold_exceeded']=row['definite_backlog']>=10
+        value['formats'].append({'extension':'pdf'})
+        value['formats'].append({'extension':'djvu'})
+        self.assertIn('md',subject.production_formats(value))
+        self.assertEqual(subject.blocked(value),[])
+
     def test_web_profile_reporting_names_the_actual_publisher(self):
         from tests.test_reader_format_daily import summary as full_summary
         value=summary({'epub':0,'jpg':0,'mp3':0})
