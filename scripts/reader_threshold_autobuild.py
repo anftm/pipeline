@@ -69,16 +69,20 @@ def decision(summary):
     result = []
     for extension in sorted(SUPPORTED):
         row = rows[extension]
-        values = (row.get('not_mapped'), row.get('source_content_changed'), row.get('definite_backlog'))
+        values = (row.get('not_mapped'), row.get('source_content_changed'),
+                  row.get('profile_outdated', 0), row.get('definite_backlog'))
         if (any(type(v) is not int or v < 0 for v in values)
-                or values[0] + values[1] != values[2]
-                or row.get('threshold_exceeded') is not (values[2] >= PRODUCTION_THRESHOLD)):
+                or sum(values[:3]) != values[3]
+                or row.get('threshold_exceeded') is not (values[3] >= PRODUCTION_THRESHOLD)):
             raise ValueError('Reader backlog threshold identity differs')
         if row.get('extension') != extension or row.get('family') != {'epub':'ebook','jpg':'image','mp3':'media'}[extension]:
             raise ValueError('Reader format classification differs')
+        if extension != 'epub' and values[2]:
+            raise ValueError('profile upgrades are not supported for this format')
         if not row['threshold_exceeded']:
             continue
-        if (row.get('all_source_identities_checked') is True
+        if (values[2] == 0
+                and row.get('all_source_identities_checked') is True
                 and row.get('conversion_dependencies_checked') is True
                 and row.get('source_identity_unknown') == 0
                 and row.get('pending_shard_checkpoint') == 0
@@ -93,15 +97,20 @@ def production_formats(summary):
         from . import reader_format_daily as daily
     except ImportError:
         import reader_format_daily as daily
+    # The daily controller uses threshold 1; this reporting view only describes
+    # formats that reached the original threshold. Never mutate the input report.
     try:
-        plan = daily.plan(summary)
-    except ValueError:
+        decision(summary)
+        plan = daily.plan({**summary, 'threshold': daily.THRESHOLD})
+    except (TypeError, ValueError):
         # An incomplete inventory cannot prove production eligibility.
         return {}
+    threshold_formats = {row['extension'] for row in summary['formats']
+                         if row.get('threshold_exceeded') is True}
     return {ext: {'workflow': row['workflow'], 'completion_scope': row['completion_scope'],
                   'warnings': row['warnings']}
             for ext, row in plan['formats'].items()
-            if ext not in SUPPORTED and row['state'] == 'triggered'}
+            if ext in threshold_formats and ext not in SUPPORTED and row['state'] == 'triggered'}
 
 
 def blocked(summary):

@@ -103,6 +103,50 @@ class ThresholdBuildTests(unittest.TestCase):
             self.assertEqual(subject.blocked(value),['md'])
             row[field]=0
 
+    def test_daily_reporting_respects_threshold_and_preserves_input(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        for count in (9,10,11):
+            with self.subTest(count=count):
+                value=summary({'epub':0,'jpg':0,'mp3':0})
+                value['formats']=full_summary(count,'md',conversion_dependencies_checked=False)['formats']
+                for row in value['formats']:
+                    row['threshold_exceeded']=row['definite_backlog']>=10
+                before=json.dumps(value,sort_keys=True)
+                result=subject.production_formats(value)
+                self.assertEqual('md' in result,count>=10)
+                self.assertEqual(json.dumps(value,sort_keys=True),before)
+                self.assertEqual(subject.blocked(value),[])
+
+    def test_production_reporting_rejects_malformed_or_incomplete_inventory(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        value=summary({'epub':0,'jpg':0,'mp3':0})
+        value['formats']=full_summary(10,'md')['formats']
+        for row in value['formats']:
+            row['threshold_exceeded']=row['definite_backlog']>=10
+        for mutate in (
+                lambda rows: rows.pop(),
+                lambda rows: rows.append(dict(rows[0])),
+                lambda rows: next(r for r in rows if r['extension']=='md').update(workflow='other.yml'),
+                lambda rows: next(r for r in rows if r['extension']=='md').update(sources=True)):
+            with self.subTest(mutate=mutate):
+                candidate=json.loads(json.dumps(value))
+                mutate(candidate['formats'])
+                self.assertEqual(subject.production_formats(candidate),{})
+        value['reader_consumers']['pages']['projection_verified']=False
+        self.assertEqual(subject.production_formats(value),{})
+
+    def test_epub_profile_upgrades_remain_blocked_from_local_shadow(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        for count in (9,10,11):
+            with self.subTest(count=count):
+                value=summary({'epub':0,'jpg':0,'mp3':0})
+                value['formats']=full_summary(0,'epub',profile_outdated=count,definite_backlog=count)['formats']
+                for row in value['formats']:
+                    row['threshold_exceeded']=row['definite_backlog']>=10
+                self.assertEqual(subject.decision(value),[])
+                self.assertEqual(subject.blocked(value),['epub'] if count>=10 else [])
+                self.assertNotIn('epub',subject.production_formats(value))
+
     def test_threshold_and_generation_cannot_be_forged(self):
         value=summary();value['formats'][0]['definite_backlog']=9
         with self.assertRaisesRegex(ValueError,'threshold identity'):subject.decision(value)
