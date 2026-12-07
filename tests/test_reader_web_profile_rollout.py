@@ -70,6 +70,12 @@ class WebProfileRolloutTests(unittest.TestCase):
                 'publication_ready':False,'items':[dict(request['items'][0],status='hold',reason='missing_image')]}
             (dest/'report.json').write_bytes(encode(ledger))
             self.assertEqual(summarize(d,d)['hold_reasons'],{'missing_image':1})
+            omissions = {'omitted_vml_shapes': 8, 'replaced_text_controls': 2,
+                         'excluded_tracking_images': 1, 'discarded_script_replacements': 16}
+            converted = dict(request['items'][0], status='converted', omissions=omissions)
+            (dest/'report.json').write_bytes(encode({**ledger, 'items': [converted]}))
+            self.assertEqual(summarize(d,d)['omissions'], omissions | {
+                'documents_with_' + key: 1 for key in omissions})
             (dest/'report.json').write_bytes(encode({**ledger,'items':[]}))
             with self.assertRaises(ValueError):summarize(d,d)
 

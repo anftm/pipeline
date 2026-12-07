@@ -67,6 +67,53 @@ class ManagedWebTests(unittest.TestCase):
         with self.assertRaisesRegex(managed.Hold,'unsupported_embedded_content'):
             managed.convert(root,'htm',source_url,managed.Downloads(80000,fetch),50000)
 
+    def test_empty_vml_shapes_keep_fragment_ids_without_rendering_shape_or_alt(self):
+        raw = (DOC + '<v:shape id="_x0000_i1025" alt="fallback text" style="width:1pt">'
+               '</v:shape><a href="#_x0000_i1025">图示</a>').encode()
+        omissions = {}
+        output = managed.convert(raw, 'html', 'https://huggingface.co/', None, 50000, omissions=omissions)
+        body = managed.parse_html(output.decode()).find('body')
+        span = body.find('span')
+        self.assertEqual(span.attrib, {'id': '_x0000_i1025', 'title': 'fallback text'})
+        self.assertEqual(span.text, None)
+        self.assertEqual(body.find('a').get('href'), '#_x0000_i1025')
+        self.assertNotIn(b'<v:shape', output)
+        self.assertEqual(omissions, {'omitted_vml_shapes': 1})
+
+    def test_invalid_legacy_text_controls_are_disclosed_after_sanitizer_projection(self):
+        raw = (DOC + '<h2>left&#16;right</h2><p>literal\x10control</p>').encode()
+        omissions = {}
+        output = managed.convert(raw, 'html', 'https://huggingface.co/', None, 50000, omissions=omissions)
+        body = managed.parse_html(output.decode()).find('body')
+        self.assertEqual(body.find('h2').text, 'left?right')
+        self.assertIn('literal?control', [node.text for node in body.iter('p')])
+        self.assertEqual(omissions, {'replaced_text_controls': 2})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            row = managed.run(request(item(raw)), out, fetch=lambda _: Response(raw))['items'][0]
+            self.assertEqual(row['status'], 'converted')
+            self.assertEqual(row['omissions'], omissions)
+            self.assertEqual((out / row['files']['source.html']['path']).read_bytes(), raw)
+        pre_notes = {}
+        pre = managed.convert(b'<pre>left&#16;right</pre>', 'html', 'https://huggingface.co/', None, 50000, omissions=pre_notes)
+        self.assertEqual(managed.parse_html(pre.decode()).find('body/pre').text, 'left?right')
+        self.assertEqual(pre_notes, {'replaced_text_controls': 1})
+        with self.assertRaisesRegex(managed.Hold, 'missing_content'):
+            managed.convert(b'<p>&#16;</p>', 'html', 'https://huggingface.co/', None, 50000)
+
+    def test_mhtml_rejects_replacements_outside_discarded_script_text(self):
+        mime = (b'Content-Type: multipart/related; boundary=x\r\n\r\n'
+                b'--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n'
+                b'\xef\xbb\xbf<script>\xff</script><p>Readable body</p>\r\n--x--\r\n')
+        omissions = {}
+        output = managed.convert(mime, 'mht', '', None, 50000, omissions=omissions)
+        self.assertIn(b'<p>Readable body</p>', output)
+        self.assertNotIn(b'<script', output)
+        self.assertEqual(omissions, {'discarded_script_replacements': 1})
+        body_damage = mime.replace(b'<script>\xff</script>', b'<p>\xff</p>')
+        with self.assertRaisesRegex(managed.Hold, 'source_decoding'):
+            managed.convert(body_damage, 'mht', '', None, 50000)
+
     def test_form_is_static_container_without_changing_adjacent_text(self):
         raw=b'<a>before</a><form action="https://untrusted.example" onsubmit="run()"><span>after</span><input name="x"></form>'
         cleaned=managed.convert(raw,'html','https://huggingface.co/',None,50000)
@@ -193,6 +240,9 @@ class ManagedWebTests(unittest.TestCase):
         omissions={}
         cleaned=managed.convert(mime(b'<br>').replace(b'piwik.php?idsite=5', b'photo.png'), 'mht', '', None, 50000, omissions=omissions)
         self.assertEqual(omissions,{'missing_images':1})
+        tracked = {}
+        managed.convert(mime(b'<br>'), 'mht', '', None, 50000, omissions=tracked)
+        self.assertEqual(tracked, {'excluded_tracking_images': 1})
         self.assertNotIn(b'photo.png',cleaned)
         self.assertIn(b'alt="illustration"',cleaned)
 
@@ -256,6 +306,25 @@ class ManagedWebTests(unittest.TestCase):
         self.assertEqual(omitted,{'cleaned_embeds':5})
         with self.assertRaisesRegex(managed.Hold,'missing_content'):
             managed.convert(b'<iframe title="video" src="media.html"></iframe>','html','https://huggingface.co/',None,50000)
+
+    def test_mhtml_octet_stream_recovers_only_valid_allowed_raster(self):
+        head = (b'Content-Type: multipart/related; boundary=x\r\n\r\n'
+                b'--x\r\nContent-Type: text/html\r\n\r\n<p>Body</p><img src="cid:part" alt="art">\r\n'
+                b'--x\r\nContent-Type: application/octet-stream\r\nContent-ID: <part>\r\n'
+                b'Content-Transfer-Encoding: base64\r\n\r\n')
+        image = png()
+        for payload, is_raster in ((image, True), (b'<svg></svg>', False), (image[:24], False)):
+            with self.subTest(is_raster=is_raster, size=len(payload)):
+                notes = {}
+                data = managed.convert(head + base64.b64encode(payload) + b'\r\n--x--\r\n',
+                                       'mhtml', '', None, 50000, omissions=notes)
+                if is_raster:
+                    self.assertIn(b'data:image/png;base64,' + base64.b64encode(image), data)
+                    self.assertEqual(notes, {})
+                else:
+                    self.assertIn(b'<span>art</span>', data)
+                    self.assertNotIn(b'<img', data)
+                    self.assertEqual(notes, {'unsupported_images': 1})
 
     def test_mhtml_duplicate_attachment_must_match_bytes(self):
         p = base64.b64encode(png())

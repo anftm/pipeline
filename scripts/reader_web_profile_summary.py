@@ -25,7 +25,8 @@ def summarize(plan,artifacts):
             if row['status']=='hold':reasons[row['reason']]+=1
             report=row.get('omissions',{})
             allowed={'missing_images','unsupported_images','cleaned_embeds','removed_srcsets','missing_stylesheets',
-                     'flattened_frames','frame_child_stylesheets'}
+                     'flattened_frames','frame_child_stylesheets','omitted_vml_shapes','replaced_text_controls',
+                     'excluded_tracking_images','discarded_script_replacements'}
             if not isinstance(report,dict) or report.keys()-allowed or (report and row['status']!='converted'):
                 raise ValueError('invalid web omissions')
             for key,count in report.items():

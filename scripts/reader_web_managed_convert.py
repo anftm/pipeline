@@ -252,6 +252,10 @@ def mhtml_body(raw):
         if len(identities)!=1:
             raise Hold('mhtml_ambiguous_resource')
         mime, payload=next(iter(identities))
+        if mime == 'application/octet-stream' and 'image/png' in allowed:
+            # Some archives label raster attachments as generic binary data.
+            # The caller still requires an allowed, verified raster format.
+            return mime, payload
         if mime not in allowed:
             if 'image/png' in allowed:
                 # The archive contains actual bytes, not an absent image.
@@ -417,6 +421,23 @@ EMBED_TAGS = {'iframe', 'frame', 'object', 'embed', 'video', 'audio', 'canvas',
               '{http://www.w3.org/2000/svg}svg'}
 
 
+def replace_legacy_text_controls(tree):
+    """Match the sanitizer's replacement for the observed invalid U+0010."""
+    count = 0
+    stack = [node for node in (tree.find('head/title'), tree.find('body')) if node is not None]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node.tag, str) or node.tag in {'script', 'style', 'template'}:
+            continue
+        for owner, field in [(node, 'text'), *((child, 'tail') for child in node)]:
+            text = getattr(owner, field)
+            if text and '\x10' in text:
+                count += text.count('\x10')
+                setattr(owner, field, text.replace('\x10', '?'))
+        stack.extend(node)
+    return count
+
+
 def flatten_frameset(tree, url, downloads, limit, omissions):
     """Flatten one frameset of pinned, same-directory HTML into passive sections."""
     from xml.etree.ElementTree import SubElement
@@ -480,14 +501,26 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         text, lookup = mhtml_body(raw)
     else:
         text, lookup = producer.decode_html_bytes(raw), tree_lookup(url, downloads)
-    if '\ufffd' in text or '\x00' in text:
+    if '\x00' in text:
         raise Hold('source_decoding')
-    tree = parse_html(producer.drop_html_scripts(text, web_typography=True))
+    script_replacements = text.count('\ufffd')
+    if script_replacements:
+        # Only recover when every replacement is accounted for in discarded
+        # script text. Parsing can silently discard malformed attributes too.
+        original = parse_html(text)
+        if script_replacements != sum((node.text or '').count('\ufffd') for node in original.iter('script')):
+            raise Hold('source_decoding')
+    text = producer.drop_html_scripts(text, web_typography=True)
+    if '\ufffd' in text:
+        raise Hold('source_decoding')
+    tree = parse_html(text)
     cache = {}
     expansion = 0
     missing_images=0
     unsupported_images=0
     cleaned_embeds=0
+    omitted_vml_shapes = 0
+    excluded_tracking_images = 0
     removed_srcsets=0
     missing_stylesheets=0
     body=tree.find('body')
@@ -497,7 +530,8 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         raise Hold('unsupported_embedded_content')
     # A title/alt label on an omitted embed is useful, but it should not be
     # the only thing standing in for an otherwise media-only document.
-    authored_text=visible_text(body).strip()
+    authored_text = visible_text(body).replace('\x10', '').strip()
+    replaced_text_controls = replace_legacy_text_controls(tree)
 
     def resource(value, allowed):
         value = value.strip()
@@ -517,6 +551,7 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         for node in list(parent):
             if node.tag=='img' and excluded_image(node):
                 detach(parent,node)
+                excluded_tracking_images += 1
             elif node.tag=='font':
                 # Preserve legacy navigation IDs when normalizing a passive tag.
                 node.tag='span'
@@ -539,9 +574,9 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
                     if len(part[1])>2048:
                         raise Hold('unsupported_embedded_content')
                     archive=parse_html(producer.drop_html_scripts(part[1].decode('utf-8'),web_typography=True))
-                    body=archive.find('body')
-                    if (body is None or visible_text(body).strip() or any(
-                            x.tag not in {'body','br'} for x in body.iter() if isinstance(x.tag,str))):
+                    frame_body=archive.find('body')
+                    if (frame_body is None or visible_text(frame_body).strip() or any(
+                            x.tag not in {'body','br'} for x in frame_body.iter() if isinstance(x.tag,str))):
                         raise Hold('unsupported_embedded_content')
                 node.tag='span'; anchor=node.get('id');node.attrib.clear()
                 if anchor:node.set('id',anchor)
@@ -550,7 +585,16 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         if node.tag=='frameset':
             # No primary document body to preserve when the page is a frameset.
             raise Hold('unsupported_embedded_content')
-        if node.tag in EMBED_TAGS or node.tag in {'source','track','param'}:
+        if node.tag == 'v:shape' and not len(node) and not (node.text or '').strip():
+            # Preserve the anchor and fallback label, not the legacy drawing.
+            attrs = {k: node.attrib[k] for k in ('id', 'lang', 'dir', 'title') if node.get(k)}
+            if node.get('alt') and 'title' not in attrs:
+                attrs['title'] = node.get('alt')
+            node.tag = 'span'
+            node.attrib.clear()
+            node.attrib.update(attrs)
+            omitted_vml_shapes += 1
+        elif node.tag in EMBED_TAGS or node.tag in {'source','track','param'}:
             inert_embed(node)
             cleaned_embeds+=1
         if node.tag != 'img':
@@ -589,11 +633,14 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         if not 0 < len(image) <= MAX_RESOURCE:
             raise Hold('resource_byte_limit')
         try:
-            with producer.Image.open(io.BytesIO(image)) as raster:
+            with producer.Image.open(io.BytesIO(image), formats=('GIF', 'JPEG', 'PNG', 'WEBP')) as raster:
                 if raster.width * raster.height > 24_000_000:
                     raise Hold('image_pixel_limit')
-                if producer.Image.MIME.get(raster.format) != mime:
-                    raise Hold('invalid_image')
+                detected = producer.Image.MIME.get(raster.format)
+                if mime == 'application/octet-stream' and detected in IMAGE_TYPES.values():
+                    mime = detected
+                if detected != mime or mime not in IMAGE_TYPES.values():
+                    raise ValueError('invalid image format')
                 raster.verify()
         except producer.Image.DecompressionBombError as exc:
             raise Hold('image_pixel_limit') from exc
@@ -641,9 +688,6 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
             raise Hold('invalid_stylesheet')
         node.attrib.clear()
 
-    if omissions is not None:
-        omissions.update({key:value for key,value in dict(missing_images=missing_images, unsupported_images=unsupported_images,
-            cleaned_embeds=cleaned_embeds, removed_srcsets=removed_srcsets, missing_stylesheets=missing_stylesheets).items() if value})
     expected = parity(tree)
     if not expected['images'] and (not expected['text'][0] or not authored_text):
         raise Hold('missing_content')
@@ -669,6 +713,13 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
     for kind in expected:
         if actual[kind] != expected[kind]:
             raise Hold('parity_' + kind)
+    if omissions is not None:
+        omissions.update({key: value for key, value in dict(
+            missing_images=missing_images, unsupported_images=unsupported_images, cleaned_embeds=cleaned_embeds,
+            omitted_vml_shapes=omitted_vml_shapes, excluded_tracking_images=excluded_tracking_images,
+            replaced_text_controls=replaced_text_controls, discarded_script_replacements=script_replacements,
+            removed_srcsets=removed_srcsets, missing_stylesheets=missing_stylesheets,
+        ).items() if value})
     return encoded
 
 
