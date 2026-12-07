@@ -19,12 +19,46 @@ def digest(raw):
 
 MAX_MANAGED_ROWS = 200
 MAX_PUBLIC_WEB_BYTES = 8 * 1024 * 1024
+# The public readback bound can exceed 8 MiB for this exact successor only.
+REVIEWED_LARGE_HTM_OLD = {
+    'key': 'VoiceOfML/VOMEBOOK\0马列之声ebook小组第二批成果集成赞助部分/jiang/港澳左派斗争史料集成/反英抗暴/六七暴动：港英政府镇压左派工人运动_叙利亚战争吧_百度贴吧.htm',
+    'extension': 'htm',
+    'source_revision': 'fd5bd9bfe8737abe4e2d68306b100bd33330d6be',
+    'source_sha256': '7b96c71f55121b7694e43ccad63d66ae33b562f6d685d12ca222a632199591b8',
+    'object': 'documents/web/htm/e7597ae96cff8e90a7cbcde546ba73c4654886e32482d00009c6c7171c5c924b/document.html',
+    'manifest': 'documents/web/htm/e7597ae96cff8e90a7cbcde546ba73c4654886e32482d00009c6c7171c5c924b/document-manifest.json',
+    'sha256': '41114af695f939fe98eaa18e09db29cb61fc55eb816e0e688515781a903c55be',
+    'bytes': 10296371,
+}
+REVIEWED_LARGE_HTM_NEW = {
+    'source_sha256': '7b96c71f55121b7694e43ccad63d66ae33b562f6d685d12ca222a632199591b8',
+    'sha256': '216956ae15c3c4662af963a5017bf1a4dd9d0e1badbe5f83738ab11a527efac6',
+    'bytes': 10231436,
+    'object': 'documents/web/htm/43b77467bde11b4f14257153af60207b76bdf9f4f764f4a7326b25100562ab07/document.html',
+    'manifest': 'documents/web/htm/43b77467bde11b4f14257153af60207b76bdf9f4f764f4a7326b25100562ab07/document-manifest.json',
+}
+LARGE_HTM_MANIFEST_DIGESTS = {
+    'old_manifest_sha256': '6ac7173dc8225ee7e03c7cfcc8546b97f351e6139e591116a1bf4389d93d5106',
+    'new_manifest_sha256': 'e601325b10034e000edbb82feeb50113eb0822eabb6142eb95d7e1f7db0baffb',
+}
 
 
-def validate_managed_old(row):
+def reviewed_large_htm(old, new):
+    return (isinstance(old, dict) and isinstance(new, dict)
+            and all(old.get(k) == v for k, v in REVIEWED_LARGE_HTM_OLD.items())
+            and all(new.get(k) == old[k] for k in ('key', 'extension', 'source_revision'))
+            and all(new.get(k) == v for k, v in REVIEWED_LARGE_HTM_NEW.items()))
+
+
+def validate_managed_old(row, *, new=None):
     web._web_row(row, old=True)
-    if row['bytes'] > MAX_PUBLIC_WEB_BYTES:
+    if row['bytes'] > MAX_PUBLIC_WEB_BYTES and not reviewed_large_htm(row, new or {}):
         raise ValueError('managed old web document exceeds public readback cap')
+
+
+def validate_large_htm_manifests(row):
+    if any(row.get(name) != expected for name, expected in LARGE_HTM_MANIFEST_DIGESTS.items()):
+        raise ValueError('reviewed large HTM manifest digests differ')
 
 
 def canonical(parents, pairs, operation, *, managed=False):
@@ -37,7 +71,7 @@ def canonical(parents, pairs, operation, *, managed=False):
     old_by_key, new_by_key = {}, {}
     for old, new in pairs:
         if managed:
-            validate_managed_old(old)
+            validate_managed_old(old, new=new if len(pairs) == 1 else None)
         else:
             web._web_row(old, old=True)
         web._web_row(new, old=False)

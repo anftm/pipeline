@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 import httpx
 from . import publish_reader_v3 as v3, reader_web_batch_publish as publish, reader_web_batch_review as review
-from .reader_web_batch_plan import MAX_PUBLIC_WEB_BYTES
+from .reader_web_batch_plan import MAX_PUBLIC_WEB_BYTES, reviewed_large_htm, validate_large_htm_manifests
 from .reader_image_history_publish_s3 import LegacyRoots
 from .reader_image_history_store import S3ClaimStore
 from .reader_page_cas import ConditionalPageStore
@@ -59,7 +59,7 @@ def live(sealed, consumer_report, publication, client, *, sleep=time.sleep, work
             or any(a.get('generation')!=generation or a.get('projection_verified') is not True
                    for a in consumer_report['consumers'].values())):
         raise ValueError('both full deployed web projections must be verified')
-    def check(path,digest,size=None,*,original_object=False):
+    def check(path,digest,size=None,*,original_object=False,max_bytes=MAX_PUBLIC_WEB_BYTES):
         # Retired Web Reader URLs may intentionally resolve to today's asset.
         # The exact old bytes must be checked at the immutable bucket key.
         url=('https://huggingface.co/buckets/vomebook/reader-assets-v2/resolve/'+path
@@ -72,7 +72,7 @@ def live(sealed, consumer_report, publication, client, *, sleep=time.sleep, work
                     response.raise_for_status()
                     for chunk in response.iter_bytes():
                         length+=len(chunk)
-                        if length>MAX_PUBLIC_WEB_BYTES:raise ValueError('public web asset exceeds reviewed cap')
+                        if length>max_bytes:raise ValueError('public web asset exceeds reviewed cap')
                         h.update(chunk)
             except (httpx.HTTPStatusError,httpx.TransportError) as exc:
                 if attempt==2 or (isinstance(exc,httpx.HTTPStatusError) and
@@ -83,13 +83,24 @@ def live(sealed, consumer_report, publication, client, *, sleep=time.sleep, work
             if (size is not None and length!=size) or h.hexdigest()!=digest:
                 raise ValueError('public web asset differs from sealed bytes')
             return
+    from . import reader_web_hold_admission as admission
+    rows=sealed['rows']
+    proof=publication.get('hold_admission')
+    large_htm=(isinstance(proof,dict) and proof.get('scope')==admission.LARGE_HTM_SCOPE)
+    if large_htm:
+        if (len(rows)!=1 or not sealed.get(admission.DIGEST_FIELD)
+                or proof.get(admission.DIGEST_FIELD)!=sealed[admission.DIGEST_FIELD]
+                or not reviewed_large_htm(rows[0]['old'],rows[0]['new'])):
+            raise ValueError('reviewed large HTM readback identity differs')
+        validate_large_htm_manifests(rows[0])
+
     def check_row(r):
         for kind in ('old','new'):
             row=r[kind]
-            check(row['object'],row['sha256'],row['bytes'],original_object=kind=='old')
+            limit=row['bytes'] if large_htm else MAX_PUBLIC_WEB_BYTES
+            check(row['object'],row['sha256'],row['bytes'],original_object=kind=='old',max_bytes=limit)
             check(row['manifest'],r[kind+'_manifest_sha256'])
 
-    rows=sealed['rows']
     bounded_web_reads(check_row,rows,workers)
     return {'generation':generation,'old_and_new_verified':len(rows),'both_projections_verified':True,'deleted_objects':0}
 

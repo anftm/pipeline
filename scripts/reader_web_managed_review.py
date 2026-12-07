@@ -67,14 +67,20 @@ def parse(blob,bundle_sha,review_sha):
         expected={'path':path,'before_sha256':plan.digest(parents[ext]),'after_sha256':plan.digest(targets[ext])}
         if r['canonical']!=expected or targets[ext]!=data['canonical-after.json']:
             raise ValueError('managed canonical successor differs')
+        large_htm = False
         if hold_enabled:
             data[admission.MEMBER]=read(admission.MEMBER,admission.MAX_REGISTRY)
             registry=admission.parse(data[admission.MEMBER],r[admission.DIGEST_FIELD])
             admission.validate_review(registry,r,parents)
+            large_htm = registry['scope'] == admission.LARGE_HTM_SCOPE
+        if n == 1 and plan.reviewed_large_htm(*pairs[0]) and not large_htm:
+            raise ValueError('reviewed large HTM requires its hold registry')
         total=0
         for row in rows:
             new=row['new']; i=row['id'];a=i+'/document.html'; b=i+'/document-manifest.json'
-            html=read(a,MAX_DOC);manifest=read(b,web.MAX_MANIFEST);html.decode('utf-8',errors='strict');total+=len(html)
+            if large_htm:
+                plan.validate_large_htm_manifests(row)
+            html=read(a,new['bytes'] if large_htm else MAX_DOC);manifest=read(b,web.MAX_MANIFEST);html.decode('utf-8',errors='strict');total+=len(html)
             if (total>MAX_CONTENT or len(html)!=new['bytes'] or plan.digest(html)!=new['sha256']
                     or plan.digest(manifest)!=row['new_manifest_sha256'] or not web._json_equal(web._json(manifest,'web manifest'),
                         {'kind':'web-document-stream','version':1,'path':'document.html','source_extension':ext,

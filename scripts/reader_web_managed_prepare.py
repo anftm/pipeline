@@ -55,17 +55,24 @@ def prepare(blob,expected,hub,legacy,client,*, hold_sha=None):
             raise ValueError('approved live Reader parent changed')
         path=f'documents/web/{ext}/index.json'; index=hub.read_bytes(web.BUCKET,path)
         current=web._rows(web._json(index,'canonical index'),'files'); objects={}; reviewed=[]
+        large_htm = hold_enabled and hold_registry['scope'] == admission.LARGE_HTM_SCOPE
         for r in rows:
             if set(r)!={'id','new','expected_old_object'}:raise ValueError('invalid approved row fields')
             i=r['id']; new=r['new'];old=current[new['key']]
-            plan.validate_managed_old(old);web._web_row(new,old=False)
+            plan.validate_managed_old(old,new=new if large_htm else None);web._web_row(new,old=False)
             if old['object']!=r['expected_old_object']:raise ValueError('approved old object moved')
-            html=member(i+'/document.html',schema.MAX_DOC); new_manifest=member(i+'/document-manifest.json',web.MAX_MANIFEST)
+            if large_htm and not plan.reviewed_large_htm(old,new):
+                raise ValueError('managed hold does not match the exact large HTM replacement')
+            html=member(i+'/document.html',new['bytes'] if large_htm else schema.MAX_DOC)
+            new_manifest=member(i+'/document-manifest.json',web.MAX_MANIFEST)
             old_manifest=hub.read_bytes(web.BUCKET,old['manifest']);j=web._json(old_manifest,'old web manifest')
             if (len(old_manifest)>web.MAX_MANIFEST or (j['path'],j['sha256'],j['bytes'])!=('document.html',old['sha256'],old['bytes'])):
                 raise ValueError('old manifest differs from exact old route')
+            row={'id':i,'old':old,'new':new,'old_manifest_sha256':plan.digest(old_manifest),'new_manifest_sha256':plan.digest(new_manifest)}
+            if large_htm:
+                plan.validate_large_htm_manifests(row)
             objects[i+'/document.html']=html;objects[i+'/document-manifest.json']=new_manifest
-            reviewed.append({'id':i,'old':old,'new':new,'old_manifest_sha256':plan.digest(old_manifest),'new_manifest_sha256':plan.digest(new_manifest)})
+            reviewed.append(row)
     pairs=[(x['old'],x['new']) for x in reviewed];op=plan.digest(v3.encode([plan.digest(ptr),plan.digest(index),expected]))[:32]
     target=plan.canonical({ext:index},pairs,op,managed=True)[ext]; parent,successor,packed=plan.project(hub,before,pairs)
     if v3.encode(parent)!=v3.encode(web._json(ptr,'prior pointer')):raise ValueError('current pointer drift')

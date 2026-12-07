@@ -31,7 +31,7 @@ def validate_parent(run, head, approval):
 
 def parse_resource(value):
     if (not isinstance(value,dict) or set(value)!={FIELD,'extension','search_generation','parent_run_id'}
-            or value['extension']!='html' or not web._is_sha(value[FIELD])):
+            or value['extension'] not in ('html','htm','mht') or not web._is_sha(value[FIELD])):
         raise ValueError('invalid exact hold publication resource')
     profile.authority_scope({k:v for k,v in value.items() if k!=FIELD})
     return value
@@ -53,8 +53,12 @@ def load_authority(approval, store):
 
 def existing_apply_inputs(resource, store):
     r=parse_resource(resource); d=load_authority(r[FIELD],store)
-    if d['hold_admission'].get('search_generation')!=r['search_generation']:
-        raise ValueError('hold authority Search pin differs from owner')
+    hold=d['hold_admission']
+    if hold.get('scope') == admission.LARGE_HTM_SCOPE:
+        raise ValueError('reviewed large HTM scope requires the manual managed lane')
+    if (hold.get('search_generation')!=r['search_generation']
+            or admission.scope_extension(hold.get('scope'))!=r['extension']):
+        raise ValueError('hold authority Search pin or extension differs from owner')
     return d
 
 
@@ -80,15 +84,19 @@ def controller(approval, journal, result, *, api, head, parent_id, store):
     run=api.get_run(parent_id); validate_parent(run,head,approval)
     if run.get('id')!=parent_id or run['status']!='in_progress':raise RuntimeError('hold controller no longer active')
     proof=load_authority(approval,store)
-    search=proof['hold_admission'].get('search_generation')
-    r=parse_resource({FIELD:approval,'parent_run_id':parent_id,'search_generation':search,'extension':'html'})
+    hold=proof['hold_admission']
+    if hold.get('scope') == admission.LARGE_HTM_SCOPE:
+        raise ValueError('reviewed large HTM scope requires the manual managed lane')
+    extension=admission.scope_extension(hold.get('scope'))
+    r=parse_resource({FIELD:approval,'parent_run_id':parent_id,'search_generation':hold.get('search_generation'),
+                      'extension':extension})
     ctx=daily.Controller(api=api,refresh=None,verify=None,journal=journal,expected_sha=head,parent_run_id=parent_id)
     ctx.result={'kind':'reader-web-hold-controller','expected_sha':head,'parent_run_id':parent_id,FIELD:approval,
                 'operations':[],'operation_ids':[],'status':'running'}
     daily.save(journal,ctx.result,exclusive=True)
     opid=automation_id(parent_id,approval)
     ctx.dispatch(daily.PUBLISH,{'operation':'upgrade-web-profile','apply':'true','automation_id':opid,
-                                'resource_json':json.dumps(r,separators=(',',':'))},'html','web-hold')
+                                'resource_json':json.dumps(r,separators=(',',':'))},extension,'web-hold')
     op=ctx.result['operations'][0]
     child=api.get_run(op['run_id']); daily.validate_run(child,op,head)
     first=api.request('GET',f"/actions/runs/{op['run_id']}/attempts/1"); daily.validate_run(first,op,head)
@@ -98,7 +106,7 @@ def controller(approval, journal, result, *, api, head, parent_id, store):
     required={'publication.json','format-automation-verification.json','web-batch-object-readback.json','web-hold-cleanup.json'}
     files=daily.read_report_archive(raw,required,optional_root='v3/')
     pub,verify,back,clean=(files[n] for n in ('publication.json','format-automation-verification.json','web-batch-object-readback.json','web-hold-cleanup.json'))
-    hold=proof['hold_admission']; n=hold['selected']; generation=pub['generation']; daily.validate_verification(verify,generation)
+    n=hold['selected']; generation=pub['generation']; daily.validate_verification(verify,generation)
     if (pub.get(FIELD)!=approval or pub.get('hold_admission')!=hold or pub.get('changed_rows')!=n or pub.get('deleted_objects')!=0
             or back.get('generation')!=generation or back.get('old_and_new_verified')!=n or back.get('both_projections_verified') is not True
             or back.get('deleted_objects')!=0 or clean.get('generation')!=generation or clean.get('removed_count')!=n

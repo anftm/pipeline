@@ -95,6 +95,68 @@ class ManagedPathsTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in hub.read_bytes.call_args_list],[prepare.SIDECAR,v3.POINTER,path])
         legacy.observe.assert_not_called()
 
+    def test_exact_large_htm_exception_is_identity_bound(self):
+        old = copy.deepcopy(plan.REVIEWED_LARGE_HTM_OLD)
+        repo, path = old['key'].split('\0', 1)
+        old.update(repo=repo, path=path, mode='document-stream', bucket=web.BUCKET)
+        new = old | plan.REVIEWED_LARGE_HTM_NEW
+        self.assertTrue(plan.reviewed_large_htm(old, new))
+        plan.validate_managed_old(old, new=new)
+        for kind, entry in (('old', old), ('new', new)):
+            for field in ('key', 'source_revision', 'source_sha256', 'object', 'manifest', 'sha256', 'bytes'):
+                value = entry[field]
+                bad = entry | {field: value+1 if isinstance(value, int) else 'x'+value}
+                with self.subTest(kind=kind, field=field):
+                    pair = (bad, new) if kind=='old' else (old, bad)
+                    self.assertFalse(plan.reviewed_large_htm(*pair))
+        with self.assertRaisesRegex(ValueError, 'public readback cap'):
+            plan.validate_managed_old(old, new=new | {'bytes': new['bytes']+1})
+        with self.assertRaisesRegex(ValueError, 'public readback cap'):
+            plan.validate_managed_old(old)
+
+    def test_large_htm_public_readback_uses_separate_exact_lengths(self):
+        from scripts import reader_web_hold_admission as admission
+
+        _, members, fixture_review = fixture(1, 'htm', sizes=[10_231_436])
+        row, = fixture_review['rows']
+        old, new = row['old'], row['new']
+        old['bytes'] = 10_296_371
+        old_raw, new_raw = b'o'*old['bytes'], members['0000/document.html']
+        old['sha256'] = S(old_raw)
+        old_manifest, new_manifest = b'old manifest', members['0000/document-manifest.json']
+        row['old_manifest_sha256'] = S(old_manifest)
+        paths = {old['object']: old_raw, new['object']: new_raw,
+                 old['manifest']: old_manifest, new['manifest']: new_manifest}
+        generation = 'a'*64
+        consumer = {'generation': generation, 'complete': True, 'consumers': {
+            site: {'generation': generation, 'projection_verified': True} for site in ('hf', 'pages')}}
+        pin = {admission.DIGEST_FIELD: 'b'*64}
+        sealed = {'target_pointer': {'generation': generation}, 'rows': [row], **pin}
+        publication = {'generation': generation, 'hold_admission': {'scope': admission.LARGE_HTM_SCOPE, **pin}}
+
+        def serve(req):
+            key = req.url.params.get('path') or req.url.path.split('/resolve/', 1)[1]
+            return httpx.Response(200, content=paths[key])
+
+        manifest_pins = {f'{kind}_manifest_sha256': row[f'{kind}_manifest_sha256'] for kind in ('old', 'new')}
+        with (patch.object(plan, 'REVIEWED_LARGE_HTM_OLD', old),
+              patch.object(plan, 'REVIEWED_LARGE_HTM_NEW', new),
+              patch.object(plan, 'LARGE_HTM_MANIFEST_DIGESTS', manifest_pins),
+              httpx.Client(transport=httpx.MockTransport(serve)) as client):
+            self.assertEqual(live(sealed, consumer, publication, client)['old_and_new_verified'], 1)
+            with self.assertRaisesRegex(ValueError, 'exceeds reviewed cap'):
+                live(sealed, consumer, {'generation': generation}, client)
+            for kind in ('old', 'new'):
+                key = row[kind]['object']
+                valid = paths[key]
+                paths[key] += b'x'
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'exceeds reviewed cap'):
+                    live(sealed, consumer, publication, client)
+                paths[key] = valid
+            altered = row | {'old_manifest_sha256': 'c'*64}
+            with self.assertRaisesRegex(ValueError, 'manifest digests differ'):
+                live(sealed | {'rows': [altered]}, consumer, publication, client)
+
     def test_scope_and_extra_zip_member(self):
         pairs,m,r=fixture(4); bad=copy.deepcopy(r);bad['rows'][0]['new']['source_revision']='f'*40
         with self.assertRaisesRegex(ValueError,'exact same-source'):schema.parse(*packed(m,bad))

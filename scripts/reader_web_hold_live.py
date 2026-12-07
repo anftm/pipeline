@@ -33,7 +33,7 @@ def prove(review,data,parents,hub,pages,*,prior=None):
     records=backlog.source_records(corpus,revisions)
     for row in registry['rows']:
         hold,candidate=row['failure'],row['candidate']; item=records.get(hold['key'])
-        if (not item or item['extension']!='html' or item['revision']!=candidate['source_revision']
+        if (not item or item['extension']!=registry.extension or item['revision']!=candidate['source_revision']
                 or any(item[k]!=hold[k] for k in ('repo','path'))):
             raise ValueError('hold admission source absent or preparation revision changed')
         url=f"https://{convert.HF}/datasets/{item['repo']}/resolve/{item['revision']}/{quote(item['path'])}"

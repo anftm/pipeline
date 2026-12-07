@@ -5,7 +5,7 @@ import json
 import unittest
 
 from scripts import reader_web_hold_admission as admission, reader_web_hold_cleanup as cleanup
-from scripts import reader_web_hold_dispatch as dispatch
+from scripts import reader_web_hold_dispatch as dispatch, reader_web_hold_live as live
 from scripts import reader_web_batch_plan as plan, reader_web_index_guard as index
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -28,7 +28,8 @@ class HoldAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.make_batch('replay_holds', 21)
 
-    def make_batch(self, scope, count):
+    def make_batch(self, scope, count, *, extension='html', reason='reader_replay_mismatch',
+                   first_size=6 * 1024**2):
         self.source = {'version': 1, 'scope': scope, 'search_generation': '9'*64,
                        'pages_commit': '8'*40, 'space_commit': '7'*40,
                        'reader_parent': {'generation': '6'*64, 'catalog_sha256': '5'*64}, 'rows': []}
@@ -42,24 +43,24 @@ class HoldAdmissionTests(unittest.TestCase):
         self.approval = {'version': 1, 'expected_generation': '6'*64, 'rows': [], 'timestamp': '2026-11-23T00:00:00+00:00'}
         self.routes = {}
         for i in range(count):
-            path = f'目录/{i}.html'
+            path = f'目录/{i}.{extension}'
             source, target = digest(path.encode()), digest(f'new:{i}'.encode())
-            identity = {'key': 'example/books\0'+path, 'repo': 'example/books', 'path': path, 'extension': 'html',
+            identity = {'key': 'example/books\0'+path, 'repo': 'example/books', 'path': path, 'extension': extension,
                         'source_sha256': source}
             failure = {**identity, 'source_revision': '1'*40, 'profile': admission.PROFILE,
-                       'error': 'reader_replay_mismatch', 'profile_upgrade_hold': True}
+                       'error': reason, 'profile_upgrade_hold': True}
             # The preparation, canonical, and historical failure revisions are independent.
-            size = 6 * 1024**2 if i == 0 else i + 10
+            size = first_size if i == 0 else i + 10
             candidate = {'source_revision': '2'*40, 'source_sha256': source, 'sha256': target, 'bytes': size}
             require_clean = i < 19
             self.source['rows'].append({'failure': failure, 'candidate': candidate,
                                         'old_source_sha256': source, 'require_clean': require_clean})
-            old_root = 'documents/web/html/'+digest(f'old-root:{i}'.encode())
+            old_root = f'documents/web/{extension}/'+digest(f'old-root:{i}'.encode())
             object_base = {**identity, 'source_revision': '3'*40, 'mode': 'document-stream',
                            'bucket': 'vomebook/reader-assets-v2'}
             old = {**object_base, 'object': old_root+'/document.html', 'manifest': old_root+'/document-manifest.json',
                    'sha256': digest(f'old:{i}'.encode()), 'bytes': 100, 'checkpointed_at': 'old'}
-            new_root = 'documents/web/html/'+digest(f'{source}\0{target}'.encode())
+            new_root = f'documents/web/{extension}/'+digest(f'{source}\0{target}'.encode())
             new = {**object_base, 'object': new_root+'/document.html', 'manifest': new_root+'/document-manifest.json',
                    'sha256': target, 'bytes': size, 'profile': admission.PROFILE}
             r = {'id': f'{i:04}', 'new': new}
@@ -77,13 +78,13 @@ class HoldAdmissionTests(unittest.TestCase):
                 site['documents'][target] = deepcopy(facts)
         self.registry = registry(self.source)
         self.review[admission.DIGEST_FIELD] = self.registry.sha256
-        self.parents = self.seal(self.before, self.review)
+        self.parents = self.seal(self.before, self.review, extension)
 
     @staticmethod
-    def seal(before, review):
+    def seal(before, review, extension='html'):
         raw = encode(before)
-        review['canonical'] = {'path': 'documents/web/html/index.json', 'before_sha256': digest(raw)}
-        return {'html': raw}
+        review['canonical'] = {'path': f'documents/web/{extension}/index.json', 'before_sha256': digest(raw)}
+        return {extension: raw}
 
     def proof(self, **overrides):
         observations = {k: self.source[k] for k in ('search_generation', 'pages_commit', 'space_commit')}
@@ -113,30 +114,65 @@ class HoldAdmissionTests(unittest.TestCase):
         self.make_batch('residual_replay_holds', 17)
         self.check_cleanup()
 
+    def test_cleanup_keeps_each_canonical_extension_and_cas_bound(self):
+        for extension in ('htm', 'mht'):
+            with self.subTest(extension=extension):
+                self.make_batch(f'remaining_{extension}_parity_anchors', 1,
+                                extension=extension, reason='parity_anchors')
+                self.check_cleanup()
+
     def check_cleanup(self):
         count = self.review['selected']
-        self.review['target_pointer']={'generation':'e'*64}
-        pairs=[(r['old'],r['new']) for r in self.review['rows']]
-        raw=plan.canonical(self.parents,pairs,'a'*32,managed=True)['html']
-        data={admission.MEMBER:encode(self.source),'target-html.json':raw}
-        publication={'generation':'e'*64,'failure_notices_retained':True,'hold_admission':self.proof()}
-        rb={'generation':'e'*64,'both_projections_verified':True,'old_and_new_verified':count,'deleted_objects':0}
-        state=[raw]; cps=Mock(); hub=Mock(); journal=Mock(); journal.read.return_value=None; journal.claim.return_value=True
-        cps.read.side_effect=lambda *_:SimpleNamespace(raw=state[0],etag='"etag"')
-        hub.read_bytes.side_effect=lambda *_:state[0]
-        def write(_b,_p,val,_e,**_kw):state[0]=index._encode(val); return 'written'
-        cps.write_once.side_effect=write
-        with patch.object(cleanup.v3,'current',return_value=(self.review['target_pointer'],)):
-            for wrong in ({'both_projections_verified': False}, {'old_and_new_verified': count+1}):
+        extension = self.registry.extension
+        path = f'documents/web/{extension}/index.json'
+        self.review['target_pointer'] = {'generation': 'e'*64}
+        pairs = [(r['old'], r['new']) for r in self.review['rows']]
+        raw = plan.canonical(self.parents, pairs, 'a'*32, managed=True)[extension]
+        self.review['canonical'] = {extension: {'path': path, 'parent_sha256': digest(self.parents[extension]),
+                                               'target_sha256': digest(raw), 'changed_rows': count}}
+        member = f'target-{extension}.json'
+        data = {admission.MEMBER: encode(self.source), member: raw}
+        publication = {'generation': 'e'*64, 'failure_notices_retained': True, 'hold_admission': self.proof()}
+        rb = {'generation': 'e'*64, 'both_projections_verified': True, 'old_and_new_verified': count, 'deleted_objects': 0}
+        state = [raw]
+        cps, hub, journal = Mock(), Mock(), Mock()
+        journal.read.return_value = None
+        journal.claim.return_value = True
+        cps.read.side_effect = lambda *_: SimpleNamespace(raw=state[0], etag='"etag"')
+        hub.read_bytes.side_effect = lambda *_: state[0]
+
+        def write(_bucket, _path, value, _etag, **_kwargs):
+            state[0] = index._encode(value)
+            return 'written'
+
+        cps.write_once.side_effect = write
+        with patch.object(cleanup.v3, 'current', return_value=(self.review['target_pointer'],)):
+            for wrong in ({'both_projections_verified': False}, {'old_and_new_verified': count+1},
+                          {'old_and_new_verified': float(count)}, {'deleted_objects': False}):
                 with self.assertRaisesRegex(ValueError, 'exact sealed hold publication and readback'):
-                    cleanup.cleanup(self.review,data,publication,rb|wrong,cps,hub,journal,guard=lambda:True)
+                    cleanup.cleanup(self.review, data, publication, rb | wrong, cps, hub, journal, guard=lambda: True)
+            with self.assertRaisesRegex(ValueError, 'canonical target differs'):
+                cleanup.cleanup(self.review, data | {member: raw+b' '}, publication, rb, cps, hub, journal, guard=lambda: True)
+            cps.read.assert_not_called()
             journal.claim.assert_not_called()
-            result=cleanup.cleanup(self.review,data,publication,rb,cps,hub,journal,guard=lambda:True)
-        self.assertEqual(result['removed_count'],count)
-        self.assertEqual(json.loads(state[0])['files'],json.loads(raw)['files'])
-        self.assertEqual(json.loads(state[0])['failures'],[self.before['failures'][0]])
-        self.assertEqual(journal.claim.call_count,1)
+            state[0] = raw+b' '
+            with self.assertRaisesRegex(RuntimeError, 'parent changed'):
+                cleanup.cleanup(self.review, data, publication, rb, cps, hub, journal, guard=lambda: True)
+            journal.claim.assert_not_called()
+            state[0] = raw
+            result = cleanup.cleanup(self.review, data, publication, rb, cps, hub, journal, guard=lambda: True)
+            journal.read.return_value = journal.claim.call_args.args[1]
+            self.assertEqual(cleanup.cleanup(self.review, data, publication, rb, cps, hub, journal,
+                                             guard=lambda: True)['outcome'], 'observed')
+        self.assertEqual(result['removed_count'], count)
+        self.assertEqual(json.loads(state[0])['files'], json.loads(raw)['files'])
+        self.assertEqual(json.loads(state[0])['failures'], [self.before['failures'][0]])
+        self.assertEqual(journal.claim.call_count, 1)
+        self.assertEqual(json.loads(journal.claim.call_args.args[1])['path'], path)
         cps.write_once.assert_called_once()
+        self.assertEqual(cps.write_once.call_args.args[0:2], (cleanup.B, path))
+        self.assertEqual(cps.write_once.call_args.args[3], '"etag"')
+        self.assertTrue(all(call.args == (cleanup.B, path) for call in cps.read.call_args_list + hub.read_bytes.call_args_list))
 
     def test_scoped_daily_title_and_call_bind_this_approval(self):
         sha='1'*40; approval='2'*64; title='reader-web-hold/'+approval
@@ -149,8 +185,56 @@ class HoldAdmissionTests(unittest.TestCase):
         base={dispatch.FIELD:approval,'parent_run_id':23,'search_generation':'a'*64,'extension':'html'}
         self.assertEqual(dispatch.parse_resource(base),base)
         self.assertNotEqual(dispatch.automation_id(23,approval),dispatch.automation_id(24,approval))
-        for bad in (base|{'extension':'mht'}, base|{'external_writers_stopped':True},base|{'parent_run_id':True}):
+        for bad in (base|{'extension':'mhtml'}, base|{'external_writers_stopped':True},base|{'parent_run_id':True}):
             with self.assertRaises(ValueError):dispatch.parse_resource(bad)
+        self.make_batch('remaining_mht_source_decoding', 1, extension='mht', reason='source_decoding')
+        proof = {'hold_admission': self.proof()}
+        with patch.object(dispatch, 'load_authority', return_value=proof):
+            resource = base | {'extension': 'mht', 'search_generation': self.source['search_generation']}
+            self.assertEqual(dispatch.existing_apply_inputs(resource, Mock()), proof)
+            for delta in ({'extension':'html'}, {'extension':'htm'}, {'search_generation':'c'*64}):
+                with self.assertRaisesRegex(ValueError, 'differs from owner'):
+                    dispatch.existing_apply_inputs(resource | delta, Mock())
+
+    def test_live_proof_checks_source_extension_and_bytes_before_replay(self):
+        for extension in ('htm', 'mht'):
+            with self.subTest(extension=extension):
+                self.make_batch(f'remaining_{extension}_parity_anchors', 1,
+                                extension=extension, reason='parity_anchors', first_size=len(b'new:0'))
+                row = self.review['rows'][0]
+                key = row['new']['key']
+                original = row['new']['path'].encode()
+                record = {k: row['old'][k] for k in ('repo', 'path', 'extension')}
+                record['revision'] = self.source['rows'][0]['candidate']['source_revision']
+                data = {admission.MEMBER: encode(self.source), row['id']+'/document.html': b'new:0'}
+                rendered = {name: {'code': self.report[site]['sha'], 'documents': self.report[site]['documents']}
+                            for name, site in (('pages', 'search'), ('space', 'hf-search'))}
+                hub = Mock()
+                hub.read_bytes.return_value = b'search-pointer'
+                pages = {'search_generation': self.source['search_generation'], 'code_sha': self.source['pages_commit']}
+                with (patch.object(live.backlog, 'capture_search', return_value=(b'search-pointer', None, {}, {}, None)),
+                      patch.object(live.backlog.search_publication_pointer, 'decode_pointer',
+                                   return_value={'desired': self.source['search_generation']}),
+                      patch.object(live.backlog, 'source_records', return_value={key: record}),
+                      patch.object(live.convert, 'Downloads') as downloads,
+                      patch.object(live.v3, 'current', return_value=(self.pointer, {})),
+                      patch.object(live.v3, 'pinned_base', return_value={}),
+                      patch.object(live.v3, 'project_sidecar', return_value={'f': self.routes}),
+                      patch.object(live.replay, 'verify', return_value=rendered) as verify,
+                      patch.object(live, 'pins')):
+                    record['extension'] = 'html'
+                    with self.assertRaisesRegex(ValueError, 'source absent or preparation revision changed'):
+                        live.prove(self.review, data, self.parents, hub, pages)
+                    downloads.assert_not_called()
+                    record['extension'] = extension
+                    downloads.return_value.get.return_value = b'wrong'
+                    with self.assertRaisesRegex(ValueError, 'source bytes differ'):
+                        live.prove(self.review, data, self.parents, hub, pages)
+                    verify.assert_not_called()
+                    downloads.return_value.get.return_value = original
+                    proof, report = live.prove(self.review, data, self.parents, hub, pages, prior=self.proof())
+                    self.assertEqual((proof, report), (self.proof(), self.report))
+                    verify.assert_called_once_with({row['new']['sha256']: b'new:0'}, pages['code_sha'])
 
     def test_budget_scope_is_separate_and_cannot_admit_combined_batch(self):
         budget = deepcopy(self.source['rows'][0])
@@ -209,6 +293,79 @@ class HoldAdmissionTests(unittest.TestCase):
             bad['rows'][0]['failure'].update(fields)
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, 'invalid exact profile-upgrade hold'):
                 registry(bad)
+
+    def test_reviewed_large_htm_uses_the_exact_identity_and_manual_lane(self):
+        large = {'source_sha256': digest('目录/0.htm'.encode()), 'sha256': digest(b'new:0'),
+                 'bytes': 10_231_436}
+        with patch.object(plan, 'REVIEWED_LARGE_HTM_NEW', large, create=True), \
+             patch.object(plan, 'reviewed_large_htm', create=True, return_value=True) as exact:
+            self.make_batch(admission.LARGE_HTM_SCOPE, 1, extension='htm', reason='old_web_readback_size',
+                            first_size=large['bytes'])
+            row = self.review['rows'][0]
+            row['old']['bytes'] = self.before['files'][1]['bytes'] = 10_296_371
+            self.parents = self.seal(self.before, self.review, 'htm')
+            admission.validate_approval(self.registry, self.approval)
+            proof = self.proof()
+            exact.assert_called_once_with(row['old'], row['new'])
+            exact.return_value = False
+            with self.assertRaisesRegex(ValueError, 'exact large HTM replacement'):
+                self.proof(prior_proof=proof)
+            for field, value in (('sha256', 'f'*64), ('bytes', large['bytes']+1), ('source_sha256', 'f'*64)):
+                bad = deepcopy(self.source)
+                candidate = bad['rows'][0]['candidate']
+                candidate[field] = value
+                if field == 'source_sha256':
+                    bad['rows'][0]['old_source_sha256'] = bad['rows'][0]['failure']['source_sha256'] = value
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'pinned hold candidate'):
+                    registry(bad)
+            bad = deepcopy(self.source)
+            bad['scope'] = 'remaining_htm_reader_replay_mismatch'
+            bad['rows'][0]['failure']['error'] = 'reader_replay_mismatch'
+            with self.assertRaisesRegex(ValueError, 'pinned hold candidate'):
+                registry(bad)
+        resource = {dispatch.FIELD: 'a'*64, 'extension': 'htm', 'parent_run_id': 23,
+                    'search_generation': self.source['search_generation']}
+        with patch.object(dispatch, 'load_authority', return_value={'hold_admission': proof}):
+            with self.assertRaisesRegex(ValueError, 'manual managed lane'):
+                dispatch.existing_apply_inputs(resource, Mock())
+            api = Mock()
+            api.get_run.return_value = {'id': 23, 'status': 'in_progress'}
+            with patch.object(dispatch, 'validate_parent'), patch.object(dispatch.daily, 'Controller') as controller:
+                with self.assertRaisesRegex(ValueError, 'manual managed lane'):
+                    dispatch.controller('a'*64, None, None, api=api, head='1'*40, parent_id=23, store=Mock())
+                controller.assert_not_called()
+
+    def test_remaining_scopes_bind_extension_reason_and_keep_historical_scopes_fixed(self):
+        cases = [
+            ('remaining_html_reader_replay_mismatch', 'html', 'reader_replay_mismatch', 65),
+            ('remaining_html_output_budget', 'html', 'output_budget', 3),
+            ('remaining_html_parity_text', 'html', 'parity_text', 1),
+            ('remaining_htm_parity_anchors', 'htm', 'parity_anchors', 1),
+            ('remaining_htm_parity_text', 'htm', 'parity_text', 1),
+            ('remaining_htm_reader_replay_mismatch', 'htm', 'reader_replay_mismatch', 1),
+            ('remaining_mht_parity_anchors', 'mht', 'parity_anchors', 2),
+            ('remaining_mht_reader_replay_mismatch', 'mht', 'reader_replay_mismatch', 1),
+            ('remaining_mht_source_decoding', 'mht', 'source_decoding', 1),
+        ]
+        for scope, extension, reason, maximum in cases:
+            with self.subTest(scope=scope):
+                self.make_batch(scope, 1, extension=extension, reason=reason)
+                self.assertEqual(self.registry.extension, extension)
+                self.assertEqual(admission.scope_extension(scope), extension)
+                admission.validate_approval(self.registry, self.approval)
+                admission.validate_review(self.registry, self.review, self.parents)
+                bad = deepcopy(self.source)
+                bad['rows'][0]['failure']['error'] = 'output_budget' if reason != 'output_budget' else 'parity_text'
+                with self.assertRaisesRegex(ValueError, 'invalid exact profile-upgrade hold'):
+                    registry(bad)
+                bad = deepcopy(self.source)
+                bad['rows'][0]['failure']['extension'] = 'mht' if extension != 'mht' else 'html'
+                with self.assertRaisesRegex(ValueError, 'invalid exact profile-upgrade hold'):
+                    registry(bad)
+                with self.assertRaisesRegex(ValueError, 'requires .* rows'):
+                    registry(self.source | {'rows': self.source['rows'] * (maximum + 1)})
+                with self.assertRaisesRegex(ValueError, 'requires .* rows'):
+                    registry(self.source | {'rows': []})
 
     def test_residual_approved_identity_cannot_be_substituted(self):
         self.make_batch('residual_replay_holds', 17)

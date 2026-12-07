@@ -1,6 +1,6 @@
-"""Read-only admission for separately approved v1 managed HTML hold batches.
+"""Read-only admission for separately approved v1 managed Web hold batches.
 
-Each registry is one exact scope, not an attestation that all holds are cleared.
+Each registry covers one exact batch of holds.
 The caller supplies a separately approved raw registry SHA, already validated
 managed ZIP metadata and, for a positive proof, fresh trusted observations.
 This module neither fetches evidence nor grants write authority. In particular,
@@ -19,18 +19,29 @@ from . import reader_web_exact_plan as web
 MEMBER = 'hold_admission.json'
 DIGEST_FIELD = 'hold_admission_sha256'
 MAX_REGISTRY = 128 * 1024
-EXTENSION = 'html'
 PROFILE = 'web-utf8-typography-v4'
 MAX_DOCUMENT = 8 * 1024**2
 MAX_CONTENT = 12 * 1024**2
 WIDTH = 390
 MAX_SCROLL = WIDTH + 1
+LARGE_HTM_SCOPE = 'remaining_htm_old_web_readback_size'
 
-# The separately approved registry SHA pins membership; scope pins count and reason.
+# The approved raw registry SHA pins membership. Historical scopes keep their
+# exact counts. The remaining cohort can be split to meet the existing byte cap.
 _SCOPES = {
-    'replay_holds': (21, 'reader_replay_mismatch'),
-    'output_budget': (1, 'output_budget'),
-    'residual_replay_holds': (17, 'reader_replay_mismatch'),
+    'replay_holds': ('html', 'reader_replay_mismatch', 21, 21),
+    'output_budget': ('html', 'output_budget', 1, 1),
+    'residual_replay_holds': ('html', 'reader_replay_mismatch', 17, 17),
+    'remaining_html_reader_replay_mismatch': ('html', 'reader_replay_mismatch', 1, 65),
+    'remaining_html_output_budget': ('html', 'output_budget', 1, 3),
+    'remaining_html_parity_text': ('html', 'parity_text', 1, 1),
+    'remaining_htm_parity_anchors': ('htm', 'parity_anchors', 1, 1),
+    'remaining_htm_parity_text': ('htm', 'parity_text', 1, 1),
+    'remaining_htm_reader_replay_mismatch': ('htm', 'reader_replay_mismatch', 1, 1),
+    LARGE_HTM_SCOPE: ('htm', 'old_web_readback_size', 1, 1),
+    'remaining_mht_parity_anchors': ('mht', 'parity_anchors', 1, 1),
+    'remaining_mht_reader_replay_mismatch': ('mht', 'reader_replay_mismatch', 1, 1),
+    'remaining_mht_source_decoding': ('mht', 'source_decoding', 1, 1),
 }
 _NEW_PROOF = object()
 REGISTRY_FIELDS = {'version', 'scope', 'search_generation', 'pages_commit', 'space_commit', 'reader_parent', 'rows'}
@@ -55,6 +66,10 @@ class Registry(Mapping):
     @property
     def sha256(self):
         return self.__sha256
+
+    @property
+    def extension(self):
+        return scope_extension(self.__value['scope'])
 
     def __getitem__(self, key):
         return deepcopy(self.__value[key])
@@ -110,6 +125,28 @@ def _strict_json(raw):
         raise ValueError('invalid hold admission registry JSON') from None
 
 
+def _scope(scope):
+    if not isinstance(scope, str) or scope not in _SCOPES:
+        raise ValueError('invalid v1 hold admission scope')
+    return _SCOPES[scope]
+
+
+def scope_extension(scope):
+    """Resolve the canonical extension from a v1 registry or proof scope."""
+    return _scope(scope)[0]
+
+
+def _candidate_size_matches(scope, candidate):
+    if type(candidate['bytes']) is not int:
+        return False
+    if scope == LARGE_HTM_SCOPE:
+        from . import reader_web_batch_plan as plan
+
+        return all(candidate[k] == plan.REVIEWED_LARGE_HTM_NEW[k]
+                   for k in ('source_sha256', 'sha256', 'bytes'))
+    return 0 < candidate['bytes'] <= MAX_DOCUMENT
+
+
 def _registry(raw):
     value = _strict_json(raw)
     if (not _fields(value, REGISTRY_FIELDS) or type(value['version']) is not int or value['version'] != 1
@@ -118,11 +155,10 @@ def _registry(raw):
             or not all(web._is_sha(v) for v in value['reader_parent'].values())):
         raise ValueError('invalid v1 hold admission registry envelope')
     scope, rows = value['scope'], value['rows']
-    if not isinstance(scope, str) or scope not in _SCOPES:
-        raise ValueError('invalid v1 hold admission scope')
-    count, reason = _SCOPES[scope]
-    if not isinstance(rows, list) or len(rows) != count:
-        raise ValueError(f'hold admission scope {scope} requires exactly {count} rows')
+    extension, reason, minimum, maximum = _scope(scope)
+    if not isinstance(rows, list) or not minimum <= len(rows) <= maximum:
+        count = f'exactly {minimum}' if minimum == maximum else f'{minimum} to {maximum}'
+        raise ValueError(f'hold admission scope {scope} requires {count} rows')
     keys, hashes = set(), set()
     total = 0
     for row in rows:
@@ -131,7 +167,7 @@ def _registry(raw):
             raise ValueError('invalid hold admission registry row')
         hold, candidate = row['failure'], row['candidate']
         if (not _fields(hold, HOLD_FIELDS) or hold['profile_upgrade_hold'] is not True
-                or hold['profile'] != PROFILE or hold['extension'] != EXTENSION
+                or hold['profile'] != PROFILE or hold['extension'] != extension
                 or hold['error'] != reason
                 or not _commit(hold['source_revision']) or hold['source_sha256'] != row['old_source_sha256']):
             raise ValueError('invalid exact profile-upgrade hold')
@@ -139,11 +175,11 @@ def _registry(raw):
         if (not _matches(repo, r'[A-Za-z0-9_.-]{1,128}/[A-Za-z0-9_.-]{1,128}')
                 or not _matches(path, r'[^\x00-\x1f\\\ud800-\udfff]{1,2048}')
                 or any(p in {'', '.', '..'} for p in (repo + '/' + path).split('/'))
-                or not path.lower().endswith('.' + EXTENSION) or hold['key'] != f'{repo}\0{path}'):
+                or not path.lower().endswith('.' + extension) or hold['key'] != f'{repo}\0{path}'):
             raise ValueError('invalid profile-upgrade hold key')
         if (not _fields(candidate, CANDIDATE_FIELDS) or not _commit(candidate['source_revision'])
                 or candidate['source_sha256'] != row['old_source_sha256'] or not web._is_sha(candidate['sha256'])
-                or type(candidate['bytes']) is not int or not 0 < candidate['bytes'] <= MAX_DOCUMENT):
+                or not _candidate_size_matches(scope, candidate)):
             raise ValueError('invalid pinned hold candidate')
         if hold['key'] in keys or candidate['sha256'] in hashes:
             raise ValueError('duplicate hold key or candidate SHA-256')
@@ -181,7 +217,7 @@ def _match_rows(registered, rows, fields):
         hold = registered[key]
         candidate = hold['candidate']
         # The producer's preparation revision is NOT the canonical watermark.
-        if (new['extension'] != EXTENSION or new.get('profile') != PROFILE
+        if (new['extension'] != hold['failure']['extension'] or new.get('profile') != PROFILE
                 or new['source_sha256'] != hold['old_source_sha256']
                 or (new['sha256'], new['bytes']) != (candidate['sha256'], candidate['bytes'])):
             raise ValueError('managed row differs from the pinned hold candidate')
@@ -203,8 +239,9 @@ def validate_approval(registry, approval):
             raise ValueError
     except ValueError:
         raise ValueError('invalid managed hold approval timestamp') from None
+    extension = registry.extension
     for _, row, _ in _match_rows(registered, approval['rows'], {'id', 'new', 'expected_old_object'}):
-        if (not _matches(row['expected_old_object'], r'documents/web/html/[a-f0-9]{64}/document\.html')
+        if (not _matches(row['expected_old_object'], rf'documents/web/{extension}/[a-f0-9]{{64}}/document\.html')
                 or row['expected_old_object'] == row['new']['object']):
             raise ValueError('invalid managed hold approval old object')
 
@@ -229,14 +266,15 @@ def validate_review(registry, review, parents):
             or review['selected'] != len(registered)
             or _reader_parent(review.get('parent_pointer')) != registry['reader_parent']):
         raise ValueError('managed hold review digest, scope or Reader parent differs')
-    if not _fields(parents, {EXTENSION}):
-        raise ValueError('managed hold canonical parent must be the HTML index only')
-    raw = parents[EXTENSION]
+    extension = registry.extension
+    if not _fields(parents, {extension}):
+        raise ValueError('managed hold canonical parent must match the scope extension')
+    raw = parents[extension]
     if not isinstance(raw, bytes) or not 0 < len(raw) <= web.MAX_CANONICAL:
         raise ValueError('invalid managed hold canonical parent size')
     pin = review.get('canonical')
-    pin, sha_field = (pin[EXTENSION], 'parent_sha256') if _fields(pin, {EXTENSION}) else (pin, 'before_sha256')
-    if (not isinstance(pin, dict) or pin.get('path') != f'documents/web/{EXTENSION}/index.json'
+    pin, sha_field = (pin[extension], 'parent_sha256') if _fields(pin, {extension}) else (pin, 'before_sha256')
+    if (not isinstance(pin, dict) or pin.get('path') != f'documents/web/{extension}/index.json'
             or pin.get(sha_field) != _digest(raw)):
         raise ValueError('managed hold canonical parent pin differs')
     parent = web._json(raw, 'managed hold canonical parent')
@@ -246,14 +284,22 @@ def validate_review(registry, review, parents):
         raise ValueError('invalid managed hold canonical parent schema')
     files, failures = web._rows(parent, 'files'), web._rows(parent, 'failures')
     fields = {'id', 'old', 'new', 'old_manifest_sha256', 'new_manifest_sha256'}
+    exact_large = registry['scope'] == LARGE_HTM_SCOPE
     for key, row, hold in _match_rows(registered, review.get('rows'), fields):
         old, new = row['old'], row['new']
         web._web_row(old, old=True)
-        if (old['key'] != key or old['extension'] != EXTENSION or not web._json_equal(files.get(key), old)
+        if (old['key'] != key or old['extension'] != extension or not web._json_equal(files.get(key), old)
                 or old['source_sha256'] != hold['old_source_sha256'] or new['source_revision'] != old['source_revision']
                 or old['object'] == new['object'] or old['sha256'] == new['sha256']
                 or not all(web._is_sha(row[k]) for k in ('old_manifest_sha256', 'new_manifest_sha256'))):
             raise ValueError('managed hold old route or exact same-source successor differs')
+        if exact_large:
+            from . import reader_web_batch_plan as plan
+
+            if not plan.reviewed_large_htm(old, new):
+                raise ValueError('managed hold does not match the exact large HTM replacement')
+        elif old['bytes'] > MAX_DOCUMENT:
+            raise ValueError('managed hold old document exceeds public readback cap')
         if not web._json_equal(failures.get(key), hold['failure']):
             raise ValueError('actual canonical profile-upgrade failure missing or changed')
 
@@ -315,7 +361,7 @@ def validate_proof(registry, review, parents, *, search_generation, pages_commit
     proof = {'version': 1, 'scope': registry['scope'], 'selected': review['selected'],
              DIGEST_FIELD: registry.sha256, 'search_generation': search_generation,
              'pages_commit': pages_commit, 'space_commit': space_commit,
-             'reader_pointer_sha256': _seal(reader_pointer), 'canonical_parent_sha256': _digest(parents[EXTENSION]),
+             'reader_pointer_sha256': _seal(reader_pointer), 'canonical_parent_sha256': _digest(parents[registry.extension]),
              'review_rows_sha256': _seal(review['rows']), 'replay_sha256': _seal(report)}
     if prior_proof is not _NEW_PROOF and not web._json_equal(prior_proof, proof):
         raise ValueError('hold admission proof differs from prior proof')
