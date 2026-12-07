@@ -33,6 +33,7 @@ from . import convert_reader_assets as producer
 from .reader_web_profile import WEB_PROFILE
 
 EXTENSIONS = frozenset({'htm', 'html', 'mht', 'mhtml'})
+REVIEWED_TOP_LINKS_SHA256 = '9ce10abb7250f6a1534a44bcc7b7ee693d7929c7c7f30d2c01e72f8a4cd6a365'
 MAX_ROWS = 40
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_SOURCE_BYTES = 128 * 1024 * 1024
@@ -325,7 +326,9 @@ def parity(root):
     title = root.find('head/title')
     table_tags = {'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'col', 'colgroup'}
     fragments = fragment_targets(root)
-    non_navigation = {'input','textarea','form','button','select','option','v:shapetype','style','link'}
+    # A base ID is loader metadata unless a fragment points to it. Keep
+    # referenced IDs in the parity check so losing a target still holds.
+    non_navigation = {'input','textarea','form','button','select','option','v:shapetype','style','link','base'}
     tables=[]
     stack=[(body,None)]
     while stack:
@@ -687,6 +690,20 @@ def convert(raw, extension, url, downloads, limit, *, omissions=None, allow_fram
         if '<' in node.text:
             raise Hold('invalid_stylesheet')
         node.attrib.clear()
+
+    # Exact reviewed archive: its two inert back-to-top controls retain the
+    # original labels and position, but javascript: links cannot work offline.
+    # Bind only this pinned source and refuse unexpected anchor structures.
+    if extension == 'htm' and digest(raw) == REVIEWED_TOP_LINKS_SHA256:
+        links = [node for node in body.iter('a') if node.get('href') == 'javascript:scroll(0,0)']
+        labels = [visible_text(node).strip() for node in links]
+        if (labels != ['顶端', 'Top'] or any(
+                (node.get('id', '').casefold() == 'top' or
+                 (node.tag == 'a' and node.get('name', '').casefold() == 'top'))
+                for node in tree.iter())):
+            raise Hold('parity_anchors')
+        for node in links:
+            node.set('href', '#top')
 
     expected = parity(tree)
     if not expected['images'] and (not expected['text'][0] or not authored_text):

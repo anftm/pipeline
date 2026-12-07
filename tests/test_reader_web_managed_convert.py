@@ -355,6 +355,30 @@ class ManagedWebTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe),self.assertRaisesRegex(managed.Hold,'parity_anchors'):
                 managed.convert(unsafe,'html','https://huggingface.co/',None,50000)
 
+    def test_base_id_is_ignored_only_when_unreferenced(self):
+        raw = b'<head><base id="loader" href="https://archive.invalid/"></head><body><p>Body</p>'
+        url = 'https://huggingface.co/'
+        self.assertNotIn(b'<base', managed.convert(raw, 'htm', url, None, 50000))
+        for link in (b'<a href="#%6coader">jump</a>',
+                     b'<a href="#loader">jump</a><p id="loader">duplicate</p>'):
+            with self.subTest(link=link), self.assertRaisesRegex(managed.Hold, '^parity_anchors$'):
+                managed.convert(raw + link, 'htm', url, None, 50000)
+
+    def test_reviewed_archive_restores_only_the_two_back_to_top_links(self):
+        raw = (DOC + '<a href="javascript:scroll(0,0)">顶端</a>'
+               '<a href="javascript:scroll(0,0)">Top</a>').encode()
+        url = 'https://huggingface.co/'
+        with patch.object(managed, 'REVIEWED_TOP_LINKS_SHA256', managed.digest(raw)):
+            output = managed.convert(raw, 'htm', url, None, 50000)
+            self.assertEqual(output.count(b'href="#top"'), 2)
+            self.assertNotIn(b'javascript:', output)
+            self.assertNotIn(b'href="#top"', managed.convert(raw + b' ', 'htm', url, None, 50000))
+            self.assertNotIn(b'href="#top"', managed.convert(raw, 'html', url, None, 50000))
+        for unexpected in (raw.replace(b'>Top<', b'>Other<'), raw + b'<p id="Top">existing</p>'):
+            with patch.object(managed, 'REVIEWED_TOP_LINKS_SHA256', managed.digest(unexpected)):
+                with self.assertRaisesRegex(managed.Hold, '^parity_anchors$'):
+                    managed.convert(unexpected, 'htm', url, None, 50000)
+
     def test_form_label_keeps_navigation_without_restoring_the_control(self):
         raw=(DOC+'<label id="slug" for="checkbox" onclick="f()">说明</label>'
              '<input id="checkbox"><a href="#slug">跳转</a>').encode()
