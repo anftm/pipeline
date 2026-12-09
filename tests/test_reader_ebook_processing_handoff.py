@@ -138,9 +138,14 @@ class ExactEbookHandoffTests(unittest.TestCase):
 
     def test_active_producer_blocks_without_touching_queued_runs(self):
         fence = unittest.mock.Mock()
-        fence.api.side_effect = lambda endpoint: [{'workflow_runs': [
-            {'id': 456, 'status': 'in_progress', 'path': '.github/workflows/reader-image-stream.yml'}]
-            if 'status=in_progress' in endpoint else []}]
+        run = {'id': 456, 'status': 'in_progress', 'path': '.github/workflows/reader-image-stream.yml',
+               'workflow_id': 1, 'run_attempt': 1, 'repository': {'full_name': 'anftm/pipeline'}}
+
+        def api(endpoint):
+            rows = [run] if 'status=in_progress&' in endpoint else []
+            return [{'total_count': len(rows), 'workflow_runs': rows}]
+
+        fence.api.side_effect = api
         with patch.dict('os.environ', {'GITHUB_RUN_ID': '123'}, clear=True), \
              patch.object(handoff, 'producer_inventory', return_value={'anftm/pipeline': {}}), \
              patch.object(handoff, 'GitHubProducerFence', return_value=fence):

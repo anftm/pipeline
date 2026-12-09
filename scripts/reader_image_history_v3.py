@@ -18,12 +18,16 @@ def promote(*, store, client, parent_raw, target_pointer, canonical_sha256, lega
 
 
 def promote_route(*, store, client, parent_raw, target_pointer, canonical_sha256, legacy_seal, guard,
-                  observe_only=False, permit_kind):
+                  observe_only=False, permit_kind, write_guard=None):
     """Verify the reviewed v3 successor or win one durable promotion attempt.
 
-    The caller must check the continuous migration fence and all prior-stage
-    readbacks via guard(). No loaded or ambiguous permit can authorize a PUT.
-    No Pages dispatch or deletion is performed here.
+    guard() verifies the fence and prior-stage evidence, including readback of
+    the reviewed target. Standalone apply can also supply write_guard(), which
+    must return True only for fresh composite writer admission on the exact
+    original parent. It runs immediately before permit creation, not during
+    readback. Pass the same callback to the pointer store for its CAS.
+    No loaded or ambiguous permit can authorize a PUT. No Pages dispatch or
+    deletion is performed here.
     """
     history._hex(canonical_sha256)
     history._hex(legacy_seal)
@@ -82,6 +86,8 @@ def promote_route(*, store, client, parent_raw, target_pointer, canonical_sha256
     options = dict(expected_pointer=parent, expected_canonical=canonical_sha256, conditional_pointer=True)
     if v3.unify(store, apply=False, **options).get('pointer') != target_pointer:
         raise ValueError('v3 successor differs from the reviewed pointer')
+    if write_guard is not None and write_guard() is not True:
+        raise ValueError('Reader v3 write guard missing before permit')
     if not journal._put(claim, permit, maximum=LIMIT, IfNoneMatch='*'):
         raise RuntimeError('v3 permit already claimed; observe the existing attempt')
     fresh, _, _ = check()

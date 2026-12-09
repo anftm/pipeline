@@ -132,7 +132,8 @@ def main():
     bundle,receipt=prepare(val,candidate_sha,hub,legacy,client,hold_sha=hold_sha)
     r,data,parents,_=schema.parse(bundle,receipt['bundle_sha256'],receipt['review_sha256'])
     authority=reader_web_batch_review.authority(r,data,parents,checkpoints=cps,pointers=ConditionalPageStore(hub,s3=store),legacy=legacy,hub=hub,s3=store)
-    authority.update(bundle_sha256=receipt['bundle_sha256'],review_sha256=receipt['review_sha256'],pages=reader_web_managed_pages.current(r['parent_pointer']))
+    authority.update(bundle_sha256=receipt['bundle_sha256'],review_sha256=receipt['review_sha256'],
+                     pages=reader_web_managed_pages.current(r['parent_pointer'],standalone=True))
     a.output.mkdir(exist_ok=True,parents=True)
     if hold_sha:
         from .reader_web_hold_live import prove

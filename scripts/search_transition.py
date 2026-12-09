@@ -835,25 +835,22 @@ class S3TransitionStore:
                 response_checksum_validation="when_required"))
         self.store = store
 
-    def _read(self, key: str) -> bytes | None:
+    def _read(self, key: str) -> tuple[bytes | None, str | None]:
         try:
-            raw = self.store.read_bytes(BUCKET, key)
+            return self.store.read_bounded_bytes(BUCKET, key, max_bytes=MAX_JSON)
         except S3NotFound:
-            return None
-        if not isinstance(raw, bytes) or len(raw) > MAX_JSON:
-            raise ValueError("oversized transition object")
-        return raw
+            return None, None
 
     def read_pointer(self) -> bytes:
-        raw = self._read("published/current.json")
+        raw, _ = self._read("published/current.json")
         if raw is None:
             raise ValueError("search publication pointer is missing")
         decode_pointer(raw)
         return raw
 
     def read_head(self) -> tuple[bytes | None, str | None]:
-        raw = self._read(HEAD_KEY)
-        return (raw, strong_etag(self.store.read_etags.get((BUCKET, HEAD_KEY)))) if raw is not None else (None, None)
+        raw, etag = self._read(HEAD_KEY)
+        return (raw, strong_etag(etag)) if raw is not None else (None, None)
 
     def write_head(self, raw: bytes, etag: str | None) -> None:
         validate_head(raw)
@@ -871,7 +868,8 @@ class S3TransitionStore:
 
     def read_record(self, key: str) -> bytes | None:
         self._check_record(key)
-        return self._read(key)
+        raw, _ = self._read(key)
+        return raw
 
     def _create(self, key: str, raw: bytes) -> None:
         namespace, name = self.store._location(BUCKET)
@@ -894,7 +892,8 @@ class S3TransitionStore:
 
     def read_receipt(self, key: str) -> bytes | None:
         self._check_receipt(key)
-        return self._read(key)
+        raw, _ = self._read(key)
+        return raw
 
     def create_receipt(self, key: str, raw: bytes) -> None:
         self._check_receipt(key)

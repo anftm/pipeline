@@ -69,6 +69,9 @@ on:
       - scripts/reader_web_exact*.py
       - scripts/reader_web_batch*.py
       - scripts/reader_web_managed*.py
+      - scripts/reader_web_pages*.py
+      - scripts/reader_web_live_evidence.py
+      - scripts/reader_web_hold*.py
       - scripts/reader_web_profile*.py
       - scripts/build_reader_web_profile_candidate_index.py
       - scripts/reader_web_retirement_backfill.py
@@ -89,6 +92,9 @@ on:
       - tests/test_reader_web_exact*.py
       - tests/test_reader_web_batch*.py
       - tests/test_reader_web_managed*.py
+      - tests/test_reader_web_pages*.py
+      - tests/test_reader_web_live_evidence.py
+      - tests/test_reader_web_hold_admission.py
       - tests/test_reader_web_profile_rollout.py
       - tests/test_reader_web_profile_classification.py
       - tests/test_reader_web_profile_publish.py
@@ -155,6 +161,7 @@ on:
       - tests/test_reader_gc_activation.py
       - tests/test_reader_gc_collect.py
       - scripts/publish_reader_v3.py
+      - tests/test_publish_reader_v3.py
       - tests/test_reader_gc_chm_window.py
       - tests/test_reader_document_reset.py
       - scripts/reader_catalog_wire.py
@@ -189,7 +196,14 @@ jobs:
       - name: Exercise local Git and LFS, concurrency and source snapshots
         run: python -B -m unittest tests.test_search_directory_sync tests.test_fetch_and_parse tests.test_sync_auth tests.test_text_encoding_retirement tests.test_search_daily_journal tests.test_search_automation_workflows tests.test_search_daily_publish tests.test_search_reader_handoff tests.test_search_gc tests.test_search_gc_s3 tests.test_search_gc_roots tests.test_search_daily_resume_workflow tests.test_reader_format_daily tests.test_reader_format_daily_workflow tests.test_reader_format_workflow_automation tests.test_reader_format_backlog tests.test_reader_format_sources tests.test_reader_text_automation tests.test_pilot_epub_chapters tests.test_epub_toc tests.test_reader_ebook_rebuild tests.test_reader_ebook_rebuild_review tests.test_reader_ebook_rebuild_commit tests.test_reader_ebook_rebuild_archive tests.test_reader_ebook_rebuild_transport tests.test_reader_ebook_workflow_contract tests.test_reader_ebook_release_guard tests.test_reader_ebook_rebuild_recover tests.test_reader_ebook_recovery_inputs tests.test_reader_ebook_recovery_state tests.test_reader_ebook_canonical_guard tests.test_reader_stream_index tests.test_reader_kindle_native tests.test_plan_reader_stream_matrix tests.test_pilot_text_stream tests.test_reader_pages_release -v
       - name: Verify web typography and exact one-row replacement
-        run: python -B -m unittest -v tests.test_web_typography tests.test_reader_web_exact_plan tests.test_reader_web_index_guard tests.test_reader_web_exact_publication tests.test_reader_web_batch_indexes tests.test_reader_web_managed_paths tests.test_reader_web_managed_avatar tests.test_reader_web_hold_admission tests.test_reader_web_managed_convert tests.test_reader_web_profile_rollout tests.test_reader_web_profile_classification tests.test_reader_web_profile_publish tests.test_reader_web_profile_candidates tests.test_reader_web_retirement_backfill tests.test_reader_web_retention_plan
+        run: python -B -m unittest -v tests.test_web_typography tests.test_reader_web_exact_plan tests.test_reader_web_index_guard tests.test_reader_web_exact_publication tests.test_reader_web_batch_indexes tests.test_reader_web_managed_paths tests.test_reader_web_pages_operator tests.test_reader_web_managed_avatar tests.test_reader_web_hold_admission tests.test_reader_web_managed_convert tests.test_reader_web_profile_rollout tests.test_reader_web_profile_classification tests.test_reader_web_profile_publish tests.test_reader_web_profile_candidates tests.test_reader_web_retirement_backfill tests.test_reader_web_retention_plan
+      - name: Verify offline managed Web evidence and publisher compatibility
+        run: >-
+          python -B -m unittest -v
+          tests.test_reader_web_managed_authority tests.test_reader_web_managed_compare
+          tests.test_reader_web_managed_projection tests.test_reader_web_pages_artifact
+          tests.test_reader_web_managed_wire tests.test_reader_web_live_evidence
+          tests.test_publish_reader_v3
       - name: Verify image conversion, AVIF canary handoff and transparent GIF output
         run: python -B -m unittest -v tests.test_pilot_image_page_stream tests.test_reader_image_avif tests.test_chm_single_catalog_plan tests.test_reader_chm_single_publish tests.test_reader_chm_single_workflow tests.test_reader_exact_promotion_ack tests.test_reader_web_history_stage tests.test_reader_web_history_hub tests.test_reader_web_history_index
       - name: Verify single-image migration and non-replay recovery

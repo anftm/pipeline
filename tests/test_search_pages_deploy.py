@@ -15,7 +15,7 @@ def idle_session():
     branch = Mock()
     branch.json.return_value = {"commit": {"sha": SHA}}
     idle = Mock()
-    idle.json.return_value = {"workflow_runs": []}
+    idle.json.return_value = {"total_count": 0, "workflow_runs": []}
     idle.links = {}
     session.get.side_effect = lambda url, **_kwargs: branch if url.endswith("/branches/main") else idle
     return session
@@ -52,6 +52,8 @@ class PagesDeployTests(unittest.TestCase):
         self.assertEqual(session.post.call_count, 1)
         self.assertEqual(session.post.call_args.kwargs["json"]["inputs"],
                          {"search_generation": GEN, "search_transition": OP})
+        self.assertEqual([request.kwargs["params"]["status"] for request in session.get.call_args_list[1:]],
+                         ["in_progress", "queued", "waiting", "pending", "requested"])
         session.reset_mock()
         session.post.side_effect = TimeoutError("lost")
         with self.assertRaises(TimeoutError):
@@ -65,17 +67,35 @@ class PagesDeployTests(unittest.TestCase):
     def test_bounded_run_lookup_rejects_pagination(self):
         response = Mock()
         response.links = {}
-        response.json.return_value = {"workflow_runs": [run()]}
+        response.json.return_value = {"total_count": 1, "workflow_runs": [run()]}
         session = Mock()
         session.get.return_value = response
         self.assertEqual(pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)["id"], 100)
         response.links = {"next": {"url": "other"}}
         with self.assertRaisesRegex(ValueError, "paginated"):
             pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)
+        response.json.return_value = {"total_count": 0, "workflow_runs": []}
+        with self.assertRaisesRegex(ValueError, "paginated"):
+            pages.assert_idle(session)
         response.links = {}
-        response.json.return_value = {"workflow_runs": None}
+        response.json.return_value = {"total_count": 0, "workflow_runs": None}
         with self.assertRaisesRegex(TypeError, "invalid Pages"):
             pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)
+
+    def test_idle_and_run_lookup_require_an_exact_integer_count(self):
+        session = Mock()
+        response = session.get.return_value
+        response.links = {}
+        empty = {"workflow_runs": []}
+        invalid = [empty, *({**empty, "total_count": count} for count in (None, False, 0.0, "0", -1, 1)),
+                   {"workflow_runs": [run()], "total_count": 0}]
+        for body in invalid:
+            response.json.return_value = body
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pages.assert_idle(session)
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)
 
     def test_different_main_or_any_active_deploy_stops_before_dispatch(self):
         session = idle_session()
@@ -87,7 +107,7 @@ class PagesDeployTests(unittest.TestCase):
         session = idle_session()
         branch, active = Mock(), Mock()
         branch.json.return_value = {"commit": {"sha": SHA}}
-        active.json.return_value = {"workflow_runs": [run()]}
+        active.json.return_value = {"total_count": 1, "workflow_runs": [run()]}
         active.links = {}
         session.get.side_effect = [branch, active]
         with self.assertRaisesRegex(ValueError, "active, queued"):

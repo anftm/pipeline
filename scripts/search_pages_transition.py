@@ -126,6 +126,10 @@ def apply_once(store, *, session, api, hub, get, operation_id: str) -> dict:
     if pending['operation'] == 'rollback':
         adoption.validate_generation(hub, target)
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
+    # Refuse drift or a busy/unknown queue before spending an available claim.
+    # Already-spent and legacy intents still go to the journal's refusal below.
+    if pending.get('write_claim', 'missing') is None:
+        deploy.assert_dispatch_ready(session, expected_sha=pending['expected_revision'])
     # A run not yet visible does not prove a prior dispatch was never sent.
     # Persist a unique write claim before issuing the one allowed request.
     current = tx.claim_write(store, current, site='pages', operation=pending['operation'], operation_id=operation_id)

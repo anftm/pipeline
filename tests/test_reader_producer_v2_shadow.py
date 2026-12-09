@@ -9,10 +9,10 @@ class ShadowTests(unittest.TestCase):
         if endpoint == 'repos/anftm/pipeline':
             return [{'id': shadow.CENTRAL_ID, 'full_name': shadow.CENTRAL}]
         if '/actions/workflows?' in endpoint:
-            return [{'workflows': [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml',
-                                    'state': 'disabled_manually'}]}]
+            return [{'total_count': 1, 'workflows': [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml',
+                                                     'state': 'disabled_manually'}]}]
         if '/actions/runs?status=' in endpoint:
-            return [{'workflow_runs': []}]
+            return [{'total_count': 0, 'workflow_runs': []}]
         raise AssertionError(endpoint)
 
     def test_central_identity_and_workflow_state_are_checked(self):
@@ -36,8 +36,9 @@ class ShadowTests(unittest.TestCase):
     def test_active_run_blocks(self):
         def api(endpoint):
             if '/actions/runs?status=in_progress' in endpoint:
-                return [{'workflow_runs': [{'id': 7, 'status': 'in_progress',
-                                            'path': '.github/workflows/reader-chm-repair.yml'}]}]
+                return [{'total_count': 1, 'workflow_runs': [
+                    {'id': 7, 'status': 'in_progress', 'path': '.github/workflows/reader-chm-repair.yml',
+                     'workflow_id': 2, 'run_attempt': 1, 'repository': {'id': shadow.CENTRAL_ID, 'full_name': shadow.CENTRAL}}]}]
             return self.api(endpoint)
         with self.assertRaisesRegex(RuntimeError, 'have not drained'):
             shadow.check_central(api)

@@ -5,6 +5,7 @@ lock, protect against ABA, or make the migration atomic. The caller must still
 isolate independent writers throughout the migration and any recovery.
 """
 import re
+from collections.abc import Callable
 
 try:
     from . import shared
@@ -70,8 +71,12 @@ class ConditionalPageStore:
             if raw != self.primary.read_bytes(bucket, path):
                 raise ValueError('page root differs between S3 and Hub: ' + path)
 
-    def immutable_put(self, bucket, path, raw):
-        """Create only content-addressed v3 snapshots/catalogs, without retries."""
+    def immutable_put(self, bucket, path, raw, *, before_put: Callable[[], None] | None = None):
+        """Create a content-addressed object without retries.
+
+        The optional zero-argument check raises on denial before a create;
+        verifying an existing object does not call it.
+        """
         import hashlib
         import json
         if bucket != shared.READER_ASSETS_BUCKET or not isinstance(raw, bytes):
@@ -121,8 +126,12 @@ class ConditionalPageStore:
         except FileNotFoundError:
             namespace, name = self.s3._location(bucket)
             content_type = 'application/gzip' if snapshot or legacy or journal else 'application/json'
+            client = self.s3._client(namespace)
+            # Admission failures are not ambiguous PUT outcomes.
+            if before_put is not None:
+                before_put()
             try:
-                self.s3._client(namespace).put_object(Bucket=name, Key=path, Body=raw,
+                client.put_object(Bucket=name, Key=path, Body=raw,
                     ContentType=content_type, IfNoneMatch='*')
             except Exception as error:
                 code, status = s3_error_code(error)

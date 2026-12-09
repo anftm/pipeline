@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import httpx
 from . import publish_reader_v3 as v3, reader_web_batch_publish as publish, reader_web_batch_review as review
+from .reader_web_managed_authority import reject_standalone_publication, require_selected_artifact_contract
 from .reader_web_batch_plan import MAX_PUBLIC_WEB_BYTES, reviewed_large_htm, validate_large_htm_manifests
 from .reader_image_history_publish_s3 import LegacyRoots
 from .reader_image_history_store import S3ClaimStore
@@ -43,6 +44,19 @@ def read(store,path,maximum):
     return raw
 
 
+def save_evidence(path, value):
+    """Save exact report bytes before any write that relies on them."""
+    raw=v3.encode(value)
+    with path.open('xb') as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    parent=os.open(path.parent,os.O_RDONLY | os.O_DIRECTORY)
+    try:os.fsync(parent)
+    finally:os.close(parent)
+    return raw
+
+
 def options(raw,mode):
     d=strict_json(raw.encode('utf-8'),'web batch options')
     fields={'bundle_sha256','review_sha256'} if mode in ('preflight','live') else {'bundle_sha256','review_sha256','authority_sha256','phase','external_writers_stopped'}
@@ -53,6 +67,7 @@ def options(raw,mode):
 
 
 def live(sealed, consumer_report, publication, client, *, sleep=time.sleep, workers=1):
+    reject_standalone_publication(publication)
     generation=sealed['target_pointer']['generation']
     if (publication.get('generation')!=generation or consumer_report.get('generation')!=generation
             or consumer_report.get('complete') is not True or set(consumer_report.get('consumers',{}))!={'hf','pages'}
@@ -105,13 +120,37 @@ def live(sealed, consumer_report, publication, client, *, sleep=time.sleep, work
     return {'generation':generation,'old_and_new_verified':len(rows),'both_projections_verified':True,'deleted_objects':0}
 
 
+def managed_live(a,d,sealed,data,cps,client,store):
+    # Older standalone reports and fsynced local files do not authorize any
+    # terminal write. Keep this entry closed before reading files or stores.
+    require_selected_artifact_contract()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('mode',choices=['preflight','apply','live'])
     p.add_argument('--resource-json',required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--consumers',type=Path);p.add_argument('--publication',type=Path);p.add_argument('--managed',action='store_true')
-    p.add_argument('--hold-cleanup',type=Path);a=p.parse_args()
-    if a.hold_cleanup and (a.mode!='live' or not a.managed or a.hold_cleanup.exists()):
-        p.error('hold cleanup requires new output and managed live verification')
+    p.add_argument('--hold-cleanup',type=Path);p.add_argument('--pages-claim',type=Path);p.add_argument('--pages-release',type=Path)
+    a=p.parse_args()
+    managed_apply=a.managed and a.mode=='apply'
+    managed_readback=a.managed and a.mode=='live'
+    if managed_apply or managed_readback:
+        require_selected_artifact_contract()
+    if managed_apply and (not a.pages_claim or a.pages_claim.exists() or a.output.exists()
+                          or a.pages_claim.resolve()==a.output.resolve()):
+        p.error('managed apply requires an exact Pages owner dispatch with new claim and publication outputs')
+    if managed_readback and (a.output.exists() or not all((a.pages_claim,a.pages_release,a.publication,a.consumers))):
+        p.error('managed live verification requires saved claim, publication, acceptance and consumers, and a new output')
+    if (not (managed_apply or managed_readback) and a.pages_claim) or (not managed_readback and a.pages_release):
+        p.error('Pages claim and acceptance are only for standalone managed publication')
+    if a.hold_cleanup and (not managed_readback or a.hold_cleanup.exists() or a.hold_cleanup.resolve()==a.output.resolve()):
+        p.error('hold cleanup requires new outputs and managed live verification')
+    publication = None
+    if a.mode == 'live':
+        if a.publication is None or a.consumers is None:
+            p.error('live verification requires publication and consumers inputs')
+        publication = json.loads(a.publication.read_bytes())
+        reject_standalone_publication(publication)
     if (os.environ.get('GITHUB_REPOSITORY')!='anftm/pipeline' or os.environ.get('GITHUB_EVENT_NAME')!='workflow_dispatch'
             or os.environ.get('GITHUB_REF')!='refs/heads/main' or os.environ.get('GITHUB_RUN_ATTEMPT')!='1'):
         raise RuntimeError('first exact central main dispatch required')
@@ -124,30 +163,31 @@ def main():
     if a.mode=='apply':
         raw=read(store,PROOFS+d['authority_sha256']+'.json',32*1024)
         if sha256(raw).hexdigest()!=d['authority_sha256']:raise ValueError('web authority digest mismatch')
-        result=publish.run(blob,d['bundle_sha256'],d['review_sha256'],json.loads(raw),phase=d['phase'],
-                           external_writers_stopped=d['external_writers_stopped'],managed=a.managed)
+        proof=strict_json(raw,'web authority') if managed_apply else json.loads(raw)
+        args=(blob,d['bundle_sha256'],d['review_sha256'],proof)
+        params={'phase':d['phase'],'external_writers_stopped':d['external_writers_stopped'],'managed':a.managed}
+        if managed_apply:
+            from . import reader_web_pages_operator as owner
+            if d['phase']!='apply':raise ValueError('managed apply requires a fresh phase; unknown outcomes are observation-only')
+            with owner.pages_session() as session:
+                gate=owner.operator(session,v3.CentralHubStore())
+                def authorize(review, authority):
+                    gate.start(review,authority,a.pages_claim)
+                    return gate.check
+                result=publish.run(*args,**params,authorize_pages=authorize)
+                result.update(bundle_sha256=d['bundle_sha256'],review_sha256=d['review_sha256'],
+                              pages_operator_run=gate.run_id,pages_prepare_job=gate.prepare_id,
+                              pages_claim_sha256=sha256(gate.raw).hexdigest(),
+                              pages_maintenance_sha256=sha256(gate.maintenance).hexdigest())
+        else:
+            result=publish.run(*args,**params)
     else:
         sealed,data,parents,pairs=schema.parse(blob,d['bundle_sha256'],d['review_sha256'])
+        if managed_readback:
+            return managed_live(a,d,sealed,data,cps,client,store)
         if a.mode=='live':
-            publication=json.loads(a.publication.read_bytes())
             with httpx.Client(follow_redirects=True,timeout=30) as http:
-                result=live(sealed,json.loads(a.consumers.read_bytes()),publication,http,workers=PUBLIC_WEB_READERS if a.managed else 1)
-            if a.hold_cleanup and publication.get('hold_admission') is not None:
-                from .reader_web_exact_apply import guard_window
-                from .reader_web_hold_cleanup import cleanup
-                from .reader_web_index_guard import S3Journal
-                from .reader_web_profile_readback import record_hint
-                hub=v3.CentralHubStore()
-                def guard():
-                    if v3.current(hub)[0]!=sealed['target_pointer']:
-                        raise RuntimeError('hold receipt Reader target moved')
-                    return guard_window(hub,True)
-                result['retirement_hint']=record_hint(publication,sealed['rows'],guard=guard,hub=hub,claims=store)
-                # Keep the actual readback even if notices cannot be cleared.
-                with a.output.open('xb') as f:f.write(v3.encode(result))
-                outcome=cleanup(sealed,data,publication,result,cps,hub,S3Journal(client),guard=guard)
-                with a.hold_cleanup.open('xb') as f:f.write(v3.encode(outcome))
-                return
+                result=live(sealed,json.loads(a.consumers.read_bytes()),publication,http)
         else:
             hub=v3.CentralHubStore()
             result=review.authority(sealed,data,parents,checkpoints=cps,pointers=ConditionalPageStore(hub,s3=s3),
@@ -160,7 +200,7 @@ def main():
                 p,t,packed=plan.project(hub,data['sidecar-before.gz'],pairs)
                 if p!=sealed['parent_pointer'] or t!=sealed['target_pointer'] or packed!=data['sidecar-after.gz']:
                     raise ValueError('managed route projection differs from review')
-                result['pages']=reader_web_managed_pages.current(p)
+                result['pages']=reader_web_managed_pages.current(p,standalone=True)
                 from . import reader_web_hold_admission as admission
                 if admission.DIGEST_FIELD in sealed:
                     from .reader_web_hold_live import prove

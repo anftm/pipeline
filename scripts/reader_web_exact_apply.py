@@ -73,11 +73,16 @@ def guard_window(primary, external_writers_stopped):
 
 
 class PointerStore(ConditionalPageStore):
-    """Recheck window before the actual pointer CAS, not just at launch."""
-    def __init__(self, primary, s3, guard, parent_raw):
+    """Guard v3 writes and require the exact original parent for pointer CAS.
+
+    Standalone apply can pass the same write_guard as promote_route. This
+    parent-only admission check runs after prerequisites and final parent reads.
+    """
+    def __init__(self, primary, s3, guard, parent_raw, *, write_guard=None):
         super().__init__(primary, s3=s3)
         self.guard = guard
         self.parent_raw = parent_raw
+        self.write_guard = write_guard
 
     def put_bytes(self, bucket, path, raw):
         # Ordinary v3 unification writes only these content-addressed records
@@ -87,7 +92,14 @@ class PointerStore(ConditionalPageStore):
             raise ValueError('exact web v3 writer cannot write an unrelated object')
         if self.guard() is not True:
             raise RuntimeError('web pointer guard missing before immutable v3 staging')
-        return self.immutable_put(bucket,path,raw)
+        if self.write_guard is None:
+            return self.immutable_put(bucket, path, raw)
+
+        def require_parent_admission():
+            if self.write_guard() is not True:
+                raise RuntimeError('web pointer write guard missing before immutable v3 create')
+
+        return self.immutable_put(bucket, path, raw, before_put=require_parent_admission)
 
     def put_if_match(self, bucket, path, raw, etag):
         if (bucket, path) != (B, v3.POINTER):
@@ -98,6 +110,8 @@ class PointerStore(ConditionalPageStore):
         s3_before,fresh=self.read_for_update(bucket,path)
         if fresh!=etag or s3_before!=self.parent_raw or before!=self.parent_raw:
             raise ValueError('same-response pointer parents differ just before CAS')
+        if self.write_guard is not None and self.write_guard() is not True:
+            raise RuntimeError('web pointer write guard missing before CAS')
         return super().put_if_match(bucket, path, raw, etag)
 
 

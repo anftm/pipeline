@@ -9,6 +9,7 @@ from scripts import reader_image_history_fence as window, reader_image_history_r
 
 
 OTHER = 'retired/pipeline'
+CENTRAL_ID = 101
 BHA = '.github/workflows/bha-fork-sync.yml'
 WORKER = '.github/workflows/pdf-account-worker.yml'
 OPERATION = '1' * 32
@@ -18,7 +19,7 @@ HEAD = '3' * 40
 
 class WindowGuardTests(unittest.TestCase):
     def setUp(self):
-        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': window.CENTRAL,
+        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': window.CENTRAL, 'GITHUB_REPOSITORY_ID': str(CENTRAL_ID),
                'GITHUB_WORKFLOW_REF': window.WORKFLOW_REF, 'GITHUB_WORKFLOW': window.WORKFLOW_NAME,
                'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
                'GITHUB_SHA': HEAD, 'GITHUB_WORKFLOW_SHA': HEAD,
@@ -35,8 +36,12 @@ class WindowGuardTests(unittest.TestCase):
                              window.WORKFLOW: 'active'},
             OTHER: {WORKER: 'disabled_manually'},
         }
+        self.workflow_ids = {repo: {path: i for i, path in enumerate(sorted(paths), 1)}
+                             for repo, paths in self.workflows.items()}
         self.owner = {'id': 123, 'run_attempt': 2, 'head_branch': 'main', 'head_sha': HEAD,
-                      'path': window.WORKFLOW, 'status': 'in_progress', 'event': 'workflow_dispatch'}
+                      'path': window.WORKFLOW, 'status': 'in_progress', 'event': 'workflow_dispatch', 'conclusion': None,
+                      'workflow_id': self.workflow_ids[window.CENTRAL][window.WORKFLOW],
+                      'repository': {'id': CENTRAL_ID, 'full_name': window.CENTRAL}}
         self.runs = {window.CENTRAL: [self.owner], OTHER: []}
         self.receipt = {'version': 1, 'kind': window.RECEIPT_KIND, 'key': window.HPNG_KEY,
                         'operation': OPERATION, 'reviewed_sha256': REVIEWED, 'head_sha': HEAD,
@@ -54,12 +59,15 @@ class WindowGuardTests(unittest.TestCase):
         if route == 'actions/runs/123' and repo == window.CENTRAL:
             return [self.owner.copy()]
         if route == 'actions/workflows?per_page=100':
-            return [{'workflows': [{'path': path, 'state': state} for path, state in self.workflows[repo].items()]}]
+            workflows = [{'id': self.workflow_ids[repo][path], 'path': path, 'state': state}
+                         for path, state in sorted(self.workflows[repo].items())]
+            return [{'total_count': len(workflows), 'workflows': workflows}]
         if route == 'actions/permissions' and repo == OTHER:
             return [self.permission]
         if route.startswith('actions/runs?status='):
             status = route.split('=', 1)[1].split('&', 1)[0]
-            return [{'workflow_runs': [run for run in self.runs[repo] if run['status'] == status]}]
+            runs = [run for run in self.runs[repo] if run['status'] == status]
+            return [{'total_count': len(runs), 'workflow_runs': runs}]
         raise AssertionError(endpoint)
 
     def read_bytes(self, bucket, path):
@@ -84,7 +92,8 @@ class WindowGuardTests(unittest.TestCase):
         self.assertIs(guard('prepare'), True)
         self.assertIs(guard(), True)
         self.assertEqual(len(self.reads), 4)
-        self.assertEqual(self.calls.count(f'repos/{window.CENTRAL}/actions/runs/123'), 4)
+        # Each guard keeps its two owner reads and the fence verifies its own listing.
+        self.assertEqual(self.calls.count(f'repos/{window.CENTRAL}/actions/runs/123'), 6)
         self.assertEqual(self.calls.count(f'repos/{OTHER}/actions/permissions'), 2)
         self.workflows[window.CENTRAL][BHA] = 'active'
         with self.assertRaisesRegex(RuntimeError, 'not paused'):
@@ -162,13 +171,15 @@ class WindowGuardTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'missing from paused inventory'):
                     guard()
                 states[path] = 'disabled_manually'
-                self.runs[window.CENTRAL].append({'path': path, 'id': 124, 'status': 'waiting'})
+                self.runs[window.CENTRAL].append({'path': path, 'id': 124, 'status': 'waiting', 'run_attempt': 1,
+                                                  'workflow_id': self.workflow_ids[window.CENTRAL][path],
+                                                  'repository': {'full_name': window.CENTRAL}})
                 with self.assertRaisesRegex(RuntimeError, 'not drained'):
                     guard()
                 self.runs[window.CENTRAL].pop()
 
     def test_neither_second_publisher_nor_disabled_own_workflow_is_allowed(self):
-        self.runs[window.CENTRAL].append({'path': window.WORKFLOW, 'id': 124, 'status': 'queued'})
+        self.runs[window.CENTRAL].append(self.owner | {'id': 124, 'status': 'queued', 'run_attempt': 1})
         with self.assertRaisesRegex(RuntimeError, 'another publisher run'):
             self.guard()()
         self.runs[window.CENTRAL].pop()
@@ -225,7 +236,7 @@ class WindowGuardTests(unittest.TestCase):
 
         for target in ('owner', 'receipt'):
             self.owner['status'] = 'in_progress'
-            with self.subTest(target=target), self.assertRaisesRegex(RuntimeError, 'not active|receipt is missing'):
+            with self.subTest(target=target), self.assertRaisesRegex(RuntimeError, 'not in progress|receipt is missing'):
                 self.guard(api=change)()
 
 

@@ -61,6 +61,11 @@ jobs:
     env:
       READER_V3_WRITE_PROTOCOL: central-reader-sidecar-v3-v1
     steps:
+      - name: Block standalone managed Web writes without authenticated Pages artifact selection
+        if: inputs.operation == 'replace-managed-web'
+        run: |
+          echo 'Standalone managed Web writes blocked: authenticated Pages selected-artifact ID unavailable.' >&2
+          exit 1
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
@@ -102,7 +107,7 @@ jobs:
         run: python -B -m unittest tests.test_reader_web_batch_indexes tests.test_reader_web_index_guard tests.test_reader_web_exact_publication tests.test_reader_image_history_catalog
       - name: Test managed web preparation and release gate
         if: contains(fromJSON('["prepare-managed-web","verify-managed-web","replace-managed-web"]'), inputs.operation)
-        run: python -B -m unittest tests.test_reader_web_managed_paths
+        run: python -B -m unittest tests.test_reader_web_managed_paths tests.test_reader_web_pages_operator tests.test_reader_web_hold_admission tests.test_search_daily_journal
       - name: Test exact Office report preflight
         if: inputs.operation == 'verify-exact-office-report' || inputs.operation == 'replace-exact-office-report'
         run: python -B -m unittest tests.test_reader_exact_office_plan tests.test_reader_image_history_store tests.test_reader_image_history_catalog tests.test_reader_image_history_publish tests.test_reader_image_history_v3
@@ -266,7 +271,7 @@ jobs:
           GC_CENTRAL_TOKEN: ${{ (inputs.operation == 'replace-exact-web' || inputs.operation == 'replace-managed-web' || inputs.operation == 'replace-exact-office-report') && github.token || '' }}
           GC_PRODUCER_TOKENS_JSON: ${{ secrets.GC_PRODUCER_TOKENS_JSON }}
           GC_AMBROSSEE_MAINTENANCE_TOKEN: ${{ secrets.GC_AMBROSSEE_MAINTENANCE_20261102 }}
-          READER_PAGES_DISPATCH_TOKEN: ${{ ((vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","publish-generation","replace-exact-web","replace-managed-web","replace-exact-office-report","upgrade-web-profile"]'), inputs.operation)) || (inputs.operation == 'verify-pages-lane' && !inputs.apply)) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
+          READER_PAGES_DISPATCH_TOKEN: ${{ ((vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","publish-generation","replace-exact-web","replace-exact-office-report","upgrade-web-profile"]'), inputs.operation)) || (inputs.operation == 'verify-pages-lane' && !inputs.apply)) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
           READER_V3_PREVIEW_FIRST: ${{ vars.READER_V3_PREVIEW_FIRST || 'false' }}
           READER_V3_DJVU_MIGRATION: ${{ vars.READER_V3_DJVU_MIGRATION || 'false' }}
           READER_DATASET_PRIMARY_ENABLED: ${{ vars.READER_DATASET_PRIMARY_ENABLED || 'false' }}
@@ -283,8 +288,9 @@ jobs:
           WEB_PROFILE_AUTOMATION_ID: ${{ inputs.automation_id }}
           READER_WEB_PROFILE_PAGES_SCOPE_REVIEWED: ${{ vars.READER_WEB_PROFILE_PAGES_SCOPE_REVIEWED }}
           READER_PROFILE_PAUSED: ${{ vars.READER_V3_AUTO_PAUSED }}
-          READER_WEB_PAGES_PROOF_TOKEN: ${{ ((inputs.operation == 'verify-managed-web' || inputs.operation == 'prepare-managed-web') || ((inputs.operation == 'replace-managed-web' || inputs.operation == 'upgrade-web-profile') && inputs.apply)) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
-          READER_WEB_PAGES_DISPATCH_SCOPE_REVIEWED: ${{ (inputs.operation == 'replace-exact-web' || inputs.operation == 'replace-managed-web' || inputs.operation == 'replace-exact-office-report') && vars.READER_WEB_PAGES_DISPATCH_SCOPE_REVIEWED || '' }}
+          READER_WEB_PAGES_READ_TOKEN: ${{ (((inputs.operation == 'verify-managed-web' || inputs.operation == 'prepare-managed-web') && !inputs.apply) || (inputs.operation == 'replace-managed-web' && inputs.apply)) && secrets.READER_WEB_PAGES_READ_TOKEN || '' }}
+          READER_WEB_PAGES_PROOF_TOKEN: ${{ (inputs.operation == 'upgrade-web-profile' && inputs.apply) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
+          READER_WEB_PAGES_DISPATCH_SCOPE_REVIEWED: ${{ (inputs.operation == 'replace-exact-web' || inputs.operation == 'replace-exact-office-report') && vars.READER_WEB_PAGES_DISPATCH_SCOPE_REVIEWED || '' }}
         run: |
           # Old scheduled or queued runs must not resume retirement after the
           # publisher is re-enabled. Manual dispatch is the only live entry.
@@ -357,10 +363,10 @@ jobs:
               [[ "$APPLY" == false ]]
               python -B -m scripts.reader_web_batch_cli preflight --managed --resource-json "$RESOURCE_JSON" --output output/v3/web-batch-authority.json
             else
-              [[ "$APPLY" == true && "$READER_PAGES_EXACT_ENABLED" == true && "$READER_WEB_PAGES_DISPATCH_SCOPE_REVIEWED" == true ]]
-              [[ -n "$GC_CENTRAL_TOKEN" ]]
-              python -B -m scripts.reader_pages_release --preflight
-              python -B -m scripts.reader_web_batch_cli apply --managed --resource-json "$RESOURCE_JSON" --output output/v3/publication.json
+              [[ "$APPLY" == true && "$READER_PAGES_EXACT_ENABLED" == true ]]
+              [[ -n "$GC_CENTRAL_TOKEN" && -z "$WEB_PROFILE_AUTOMATION_ID" ]]
+              python -B -m scripts.reader_web_batch_cli apply --managed --resource-json "$RESOURCE_JSON" \
+                --pages-claim output/v3/pages-operator-claim.json --output output/v3/publication.json
               echo "changed=true" >> "$GITHUB_OUTPUT"
             fi
             exit 0
@@ -428,16 +434,16 @@ jobs:
           HF_INPUT_TOKEN: ${{ secrets.HF_INPUT_TOKEN }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
-          READER_PAGES_DISPATCH_TOKEN: ${{ secrets.READER_PAGES_DISPATCH_TOKEN }}
+          READER_WEB_PAGES_READ_TOKEN: ${{ secrets.READER_WEB_PAGES_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python -B -m scripts.reader_pages_release --publication output/v3/publication.json --output output/v3/pages-release.json
-          generation=$(jq -er '.generation' output/v3/publication.json)
-          python scripts/publish_reader_v3.py verify-generation --expected-parent "$generation" \
-            --wait-seconds 1200 --output output/v3/web-verification.json
+          python -B -m scripts.reader_web_pages_operator --claim output/v3/pages-operator-claim.json \
+            --publication output/v3/publication.json --output output/v3/pages-release.json \
+            --consumers-output output/v3/web-verification.json
           review=$(jq -ce '{bundle_sha256,review_sha256}' <<< "$RESOURCE_JSON")
           python -B -m scripts.reader_web_batch_cli live --managed --resource-json "$review" \
+            --pages-claim output/v3/pages-operator-claim.json --pages-release output/v3/pages-release.json \
             --publication output/v3/publication.json --consumers output/v3/web-verification.json \
             --output output/v3/web-batch-object-readback.json --hold-cleanup output/v3/web-hold-cleanup.json
       - name: Publish and verify automatic web profile on both sites

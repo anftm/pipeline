@@ -16,10 +16,13 @@ from . import reader_stream_checkpoint_cas as cas
 from . import reader_web_exact_plan as web
 from .reader_bucket_store import S3NotFound
 from .reader_image_history_store import LOCATION, S3ClaimStore
+from .reader_web_managed_authority import PUBLICATION_MARKERS, require_selected_artifact_contract
 
 PREFIX = 'reader-index/gc/web-exact-index/v1/'
 MAX_PERMIT = 8192
 ROOT = re.compile(r'documents/web/(html|htm|mht|mhtml)/index\.json')
+# The saved Pages consumer proof can carry a release digest on its own.
+_STANDALONE_PINS = PUBLICATION_MARKERS | {'pages_release', 'pages_release_sha256', 'managed_live_evidence'}
 
 
 def _extension(path):
@@ -48,12 +51,19 @@ def _permit(path, parent_sha256, target_sha256, prerequisites):
     if not isinstance(prerequisites, Mapping) or not 0 < len(prerequisites) <= 32:
         raise ValueError('required prerequisite SHA-256 pins must be supplied by the caller')
     pins = dict(prerequisites)
+    if not pins or len(pins) > 32:
+        raise ValueError('required prerequisite SHA-256 pins must be supplied by the caller')
     if any(not isinstance(k, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', k)
            or not web._is_sha(v) for k, v in pins.items()):
         raise ValueError('invalid named prerequisite SHA-256 pin')
     return _encode({'version': 1, 'kind': 'reader-web-exact-index-permit', 'state': 'spent',
                     'bucket': web.BUCKET, 'path': path, 'parent_sha256': parent_sha256,
                     'target_sha256': target_sha256, 'prerequisites': pins})
+
+
+def _check_permit_lane(prerequisites):
+    if not _STANDALONE_PINS.isdisjoint(prerequisites):
+        require_selected_artifact_contract()
 
 
 def _check_window(guard, phase):
@@ -110,6 +120,7 @@ class S3Journal:
         if not isinstance(record, dict) or seal != _permit(
                 record.get('path'), parent_sha256, record.get('target_sha256'), record.get('prerequisites')):
             raise ValueError('invalid exact web index spent permit')
+        _check_permit_lane(record['prerequisites'])
         io = _ScopedIO(self._client, path, MAX_PERMIT, guard, 'claim-readback')
         return io._put(path, seal, maximum=MAX_PERMIT, IfNoneMatch='*')
 
@@ -185,8 +196,12 @@ def apply(store, journal, *, path, parent_sha256, target_raw, prerequisites, gua
     Supply exact CAS-encoded target bytes with a unique checkpoint_operation and
     named SHA-256 pins for every caller-required prerequisite. guard(phase) must
     freshly verify those prerequisites as well as the window and return True.
+    The journal must invoke the 'claim' guard before its conditional PUT;
+    the 'put' guard runs after checkpoint validation just before the root CAS.
     Returns the CAS result ('written' or 'written-response-unknown'), or
     'observed' for a read-only resume that finds the exact sealed target.
+    Standalone pins are accepted only for observation, still bound by the
+    full persisted permit and the same guarded reads.
     """
     if type(resume) is not bool:
         raise ValueError('resume must be explicitly boolean')
@@ -197,6 +212,9 @@ def apply(store, journal, *, path, parent_sha256, target_raw, prerequisites, gua
             or _encode(target) != target_raw):
         raise ValueError('target must use exact CAS encoding and a unique checkpoint operation')
     seal = _permit(path, parent_sha256, sha256(target_raw).hexdigest(), prerequisites)
+    if not resume:
+        # Check the pins actually sealed, not another view of the caller's mapping.
+        _check_permit_lane(web._json(seal, 'spent permit')['prerequisites'])
     persisted = journal.read(parent_sha256, guard=guard)
     if resume:
         if persisted != seal:
@@ -225,6 +243,6 @@ def apply(store, journal, *, path, parent_sha256, target_raw, prerequisites, gua
     observed = checkpoints.read(web.BUCKET, path)
     if (observed.raw_sha256, observed.etag) != (parent_sha256, parent.etag):
         raise RuntimeError('exact web parent drifted after the permit was spent; do not retry')
-    _check_window(guard, 'put')
     bucket.io.read_phase = 'readback'
-    return checkpoints.write_once(web.BUCKET, path, target, parent.etag, operation_id=operation)
+    return checkpoints.write_once(web.BUCKET, path, target, parent.etag, operation_id=operation,
+                                  before_put=lambda: _check_window(guard, 'put'))

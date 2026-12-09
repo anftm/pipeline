@@ -57,9 +57,15 @@ class BatchIndexesTest(unittest.TestCase):
     def put_paths(self):return [x[1] for x in self.events if x[0]=='put']
 
     def test_exact_three_roots_once_and_observe(self):
-        self.assertEqual(self.execute(),dict.fromkeys(self.paths,'written'))
+        write_guard = lambda: self.events.append(('write-guard',))
+        self.assertEqual(self.execute(write_guard=write_guard),dict.fromkeys(self.paths,'written'))
         self.assertEqual([x for x in self.put_paths() if x in self.paths.values()], [self.paths[e] for e in sorted(self.paths)])
-        self.assertEqual(self.execute(recover=True),dict.fromkeys(self.paths,'observed'))
+        self.assertEqual([before for before, after in zip(self.events, self.events[1:]) if after[0]=='put'],
+                         [('write-guard',)]*6)
+        self.assertEqual(self.events.count(('write-guard',)),6)
+        denied = Mock(side_effect=RuntimeError('standalone admission lost'))
+        self.assertEqual(self.execute(recover=True, write_guard=denied),dict.fromkeys(self.paths,'observed'))
+        denied.assert_not_called()
         self.assertEqual(len(self.put_paths()),6)
         with self.assertRaises(RuntimeError):self.execute()
         self.assertEqual(len(self.put_paths()),6)
@@ -68,6 +74,53 @@ class BatchIndexesTest(unittest.TestCase):
         self.remote.objects[self.paths['mht']]=(self.parents['mht'],'"foreign"')
         with self.assertRaisesRegex(RuntimeError,'mht'):self.execute()
         self.assertEqual(self.put_paths(),[])
+
+    def test_admission_drift_during_last_sibling_read_blocks_claim(self):
+        admitted = True
+        read_hub = self.hub.read_bytes
+
+        def read_and_revoke(bucket, path):
+            nonlocal admitted
+            raw = read_hub(bucket, path)
+            if claim.called and path == self.paths['mht']:
+                admitted = False
+            return raw
+
+        def admit():
+            if not admitted:
+                raise RuntimeError('standalone admission lost during claim reads')
+
+        with (patch.object(self.j, 'claim', wraps=self.j.claim) as claim,
+              patch.object(self.hub, 'read_bytes', side_effect=read_and_revoke)):
+            with self.assertRaisesRegex(RuntimeError, 'admission lost during claim reads'):
+                self.execute(write_guard=admit)
+        self.assertEqual(self.put_paths(), [])
+
+    def test_admission_drift_during_parent_read_after_claim_blocks_cas_and_replay(self):
+        path = self.paths['htm']
+        permit = guard._claim_path(plan.digest(self.parents['htm']))
+        admitted = True
+        get = self.remote.get_object
+
+        def get_and_revoke(**kwargs):
+            nonlocal admitted
+            response = get(**kwargs)
+            if kwargs['Key'] == path and permit in self.remote.objects:
+                admitted = False
+            return response
+
+        def admit():
+            if not admitted:
+                raise RuntimeError('standalone admission lost after claim')
+
+        with patch.object(self.remote, 'get_object', side_effect=get_and_revoke):
+            with self.assertRaisesRegex(RuntimeError, 'admission lost after claim'):
+                self.execute(write_guard=admit)
+        self.assertEqual(self.remote.objects[path], (self.parents['htm'], self.etags['htm']))
+        for recover in (False, True):
+            with self.assertRaisesRegex(RuntimeError, 'spent-but-unconfirmed'):
+                self.execute(recover=recover)
+        self.assertEqual(self.put_paths(), [permit])
 
     def test_only_unspent_tail_can_continue(self):
         def stopped(**opts):
@@ -82,10 +135,13 @@ class BatchIndexesTest(unittest.TestCase):
         self.assertEqual(len(self.put_paths()),6)
 
     def test_spent_but_failed_index_blocks_other_pending_writes(self):
+        write_guard = Mock(return_value=None)
         self.remote.faults[self.paths['html']]='before'
-        with self.assertRaisesRegex(RuntimeError,'unconfirmed'):self.execute()
+        with self.assertRaisesRegex(RuntimeError,'unconfirmed'):self.execute(write_guard=write_guard)
         first=self.put_paths()
-        with self.assertRaisesRegex(RuntimeError,'spent-but-unconfirmed'):self.execute(recover=True)
+        with self.assertRaisesRegex(RuntimeError,'spent-but-unconfirmed'):
+            self.execute(recover=True, write_guard=write_guard)
+        self.assertEqual(write_guard.call_count,4)
         self.assertEqual(self.put_paths(),first)
         self.assertNotIn(self.paths['mht'],first)
 

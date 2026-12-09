@@ -4,16 +4,22 @@ The indexes are not a transaction on the object store. The caller holds a
 verified writer window until the legacy catalog/v3 bundle advances or a safe
 state is established. The shared route roots are not changed by this module.
 """
+from collections.abc import Callable
+
 from . import reader_web_batch_plan as plan, reader_web_exact_plan as web, reader_web_index_guard as index
 from .reader_stream_checkpoint_cas import strong_etag
 
 
 def canonical_set(*, checkpoints, journal, hub, parents, pairs, operation, etags,
-                  prerequisites, guard, recover=False, managed=False):
+                  prerequisites, guard, recover=False, managed=False,
+                  write_guard: Callable[[], None] | None = None):
     """A fresh batch or explicit continuation of an observed exact prefix.
 
     Recover never writes a root if that root has a spent permit and old bytes.
     All pending roots are preflighted before any per-index permit is spent.
+    Optional standalone admission must raise on denial. It is checked afresh
+    after prerequisite and sibling reads at each claim and CAS, never during
+    readback or observation. Denial after a claim leaves the permit spent.
     """
     targets=plan.canonical(parents,pairs,operation,managed=managed)
     order=tuple(sorted(targets))
@@ -63,6 +69,8 @@ def canonical_set(*, checkpoints, journal, hub, parents, pairs, operation, etags
                 raw,etag=read(other)
                 if raw!=expected[other] or (raw==parents[other] and etag!=etags[other]):
                     raise RuntimeError('noncurrent web index drifted during batch CAS: '+other)
+            if write_guard is not None and phase in ('claim', 'put'):
+                write_guard()
             return True
         out[ext]=index.apply(checkpoints,journal,path=paths[ext],parent_sha256=plan.digest(parents[ext]),
                            target_raw=targets[ext],prerequisites=prerequisites,guard=check,

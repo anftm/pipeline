@@ -168,7 +168,12 @@ class HoldAdmissionTests(unittest.TestCase):
         self.assertEqual(json.loads(state[0])['files'], json.loads(raw)['files'])
         self.assertEqual(json.loads(state[0])['failures'], [self.before['failures'][0]])
         self.assertEqual(journal.claim.call_count, 1)
-        self.assertEqual(json.loads(journal.claim.call_args.args[1])['path'], path)
+        permit = json.loads(journal.claim.call_args.args[1])
+        self.assertEqual(permit['path'], path)
+        # The daily-controller call retains its existing permit and operation ID.
+        pins = {'hold_admission': self.registry.sha256, 'public_readback': digest(cleanup.v3.encode(rb))}
+        self.assertEqual(permit['prerequisites'], pins)
+        self.assertEqual(cps.write_once.call_args.kwargs['operation_id'], digest(cleanup.v3.encode(pins))[:32])
         cps.write_once.assert_called_once()
         self.assertEqual(cps.write_once.call_args.args[0:2], (cleanup.B, path))
         self.assertEqual(cps.write_once.call_args.args[3], '"etag"')

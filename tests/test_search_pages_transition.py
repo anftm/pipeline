@@ -23,14 +23,25 @@ class PagesTransitionTests(unittest.TestCase):
                                         config_before={'generation': A, 'updated_at': TIME})
         subject.tx.observe_site(self.s, current, site='space', generation=B, receipt=receipt('space', B))
         self.session, self.api, self.hub = Mock(), Mock(), Mock()
-        self.patches = [patch.object(subject, '_main', return_value=REV),
-                        patch.object(subject, '_space_loaded', return_value={'runtime_revision':REV,'receipt':{'generation':B}}), patch.object(subject, '_verify_candidate_sources'),
-                        patch.object(subject.deploy, 'assert_idle'),
+        self.session.get.side_effect = self.pages_get
+        self.session.post.return_value.status_code = 204
+        self.patches = [patch.object(subject, '_space_loaded', return_value={'runtime_revision':REV,'receipt':{'generation':B}}),
+                        patch.object(subject, '_verify_candidate_sources'),
                         patch.object(subject.deploy, 'failed_before_deploy'),
                         patch.object(subject.defaults, 'observe_pages', return_value=default_receipt('pages', A)),
                         patch.object(subject.adoption, 'validate_generation', return_value={}),
                         patch.object(subject.receipts, 'observe', side_effect=lambda site, generation, *_a, **_k: receipt(site, generation))]
         for item in self.patches: item.start(); self.addCleanup(item.stop)
+
+    def pages_get(self, url, *, timeout, params=None):
+        response = Mock(links={})
+        if url == f'{subject.deploy.BASE}/branches/main':
+            response.json.return_value = {'commit': {'sha': REV}}
+        elif url == f'{subject.deploy.BASE}/actions/workflows/{subject.deploy.WORKFLOW}/runs':
+            response.json.return_value = {'total_count': 0, 'workflow_runs': []}
+        else:
+            raise AssertionError(url)
+        return response
 
     def prepare_pages(self):
         return subject.prepare(self.s, session=self.session, api=self.api, hub=self.hub, get=lambda *_: b'',
@@ -52,7 +63,8 @@ class PagesTransitionTests(unittest.TestCase):
                     'status':'completed','conclusion':'success','steps':[{'name':'Deploy to GitHub Pages',
                     'conclusion':'success','started_at':TIME if old else '2026-11-08T01:00:00Z',
                     'completed_at':'2026-11-08T00:10:00Z' if old else '2026-11-08T01:10:00Z'}]}]}
-            else: response.json.return_value=successor
+            elif url.endswith('/actions/runs/11'): response.json.return_value=successor
+            else: return self.pages_get(url,**kwargs)
             return response
         self.session.get.side_effect=get_response
         kwargs=dict(session=self.session,api=self.api,hub=self.hub,get=lambda *_:b'', operation_id=OP,
@@ -92,6 +104,7 @@ class PagesTransitionTests(unittest.TestCase):
         current=self.prepare_pages()
         subject.tx.claim_write(self.s,current,site='pages',operation='apply',operation_id=OP)
         original={'id':10,'head_sha':REV,'status':'completed','conclusion':'success','run_attempt':1,'created_at':TIME}
+        self.session.get.side_effect = None
         for changes in ({'conclusion':'failure'},{'run_attempt':2},{'event':'workflow_dispatch'},{'head_sha':'f'*40}):
             successor={'id':11,'head_sha':'e'*40,'head_branch':'main','event':'push','run_attempt':1,
                        'path':'.github/workflows/static.yml','status':'completed','conclusion':'success',
@@ -106,16 +119,66 @@ class PagesTransitionTests(unittest.TestCase):
     def test_prepare_and_dispatch_require_exact_durable_intent(self):
         current = self.prepare_pages()
         self.assertEqual(current.record['pending']['operation_id'], OP)
-        with patch.object(subject.deploy, 'inspect_runs', return_value=None), patch.object(subject.deploy, 'dispatch') as send:
-            result = subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
-                                        get=lambda *_: b'', operation_id=OP)
+        parent = self.s.read_pointer()
+        result = subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                                    get=lambda *_: b'', operation_id=OP)
         self.assertTrue(result['dispatch_confirmed']); self.assertFalse(result['loaded_verified'])
-        send.assert_called_once(); self.assertEqual(self.s.pointer, self.s.read_pointer())
-        with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 4}), patch.object(subject.deploy, 'dispatch') as send:
+        self.session.post.assert_called_once()
+        self.assertEqual(self.session.post.call_args.kwargs['json']['inputs'],
+                         {'search_generation': B, 'search_transition': OP})
+        self.assertEqual(parent, self.s.read_pointer())
+        with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 4}):
             with self.assertRaisesRegex(ValueError, 'reconcile instead'):
                 subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
                                    get=lambda *_: b'', operation_id=OP)
-            send.assert_not_called()
+        self.session.post.assert_called_once()
+
+    def test_preclaim_refusal_leaves_intent_unclaimed(self):
+        current = self.prepare_pages()
+        cases = [
+            ('main', {'commit': {'sha': 'e' * 40}}, 'main changed'),
+            ('requested', {'total_count': 1, 'workflow_runs': [{'status': 'requested'}]}, 'active, queued'),
+            ('requested', {'total_count': 1, 'workflow_runs': []}, 'incomplete'),
+        ]
+        for blocker, body, error in cases:
+            def refuse(url, *, timeout, params=None):
+                response = self.pages_get(url, timeout=timeout, params=params)
+                if (blocker == 'main' and url.endswith('/branches/main')) or (params or {}).get('status') == blocker:
+                    response.json.return_value = body
+                return response
+
+            with self.subTest(blocker=blocker, error=error):
+                self.session.get.side_effect = refuse
+                with self.assertRaisesRegex(ValueError, error):
+                    subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                                       get=lambda *_: b'', operation_id=OP)
+                pending = subject.tx.load(self.s)
+                self.assertEqual(pending, current)
+                self.assertIsNone(pending.record['pending']['write_claim'])
+                self.session.post.assert_not_called()
+
+    def test_active_prepare_after_claim_spends_once_without_dispatch_or_replay(self):
+        current = self.prepare_pages()
+
+        def prepare_after_claim(url, *, timeout, params=None):
+            response = self.pages_get(url, timeout=timeout, params=params)
+            if (params or {}).get('status') == 'requested' and subject.tx.load(self.s).record['pending']['write_claim']:
+                response.json.return_value = {'total_count': 1, 'workflow_runs': [{'status': 'requested'}]}
+            return response
+
+        self.session.get.side_effect = prepare_after_claim
+        with self.assertRaisesRegex(ValueError, 'active, queued'):
+            subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                               get=lambda *_: b'', operation_id=OP)
+        claimed = subject.tx.load(self.s)
+        self.assertIsNotNone(claimed.record['pending']['write_claim'])
+        self.assertEqual(claimed.record['sequence'], current.record['sequence'] + 1)
+        self.session.get.side_effect = self.pages_get  # Queue is idle again, but the claim is spent.
+        with self.assertRaisesRegex(ValueError, 'already claimed'):
+            subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                               get=lambda *_: b'', operation_id=OP)
+        self.assertEqual(claimed, subject.tx.load(self.s))
+        self.session.post.assert_not_called()
 
     def test_changed_source_or_missing_candidate_fails_before_dispatch_claim(self):
         self.prepare_pages()
@@ -274,16 +337,16 @@ class PagesTransitionTests(unittest.TestCase):
             c = subject.prepare(self.s, session=self.session, api=self.api, hub=self.hub, get=lambda *_: b'',
                                 expected_revision=REV, operation_id='5' * 32, created_at=TIME, rollback=True)
             self.assertEqual(c.record['pending']['operation'], 'rollback')
-            with patch.object(subject.deploy, 'inspect_runs', return_value=None), \
-                    patch.object(subject.deploy, 'dispatch', side_effect=TimeoutError('lost')) as send:
-                with self.assertRaises(TimeoutError):
-                    subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
-                                       get=lambda *_: b'', operation_id='5' * 32)
-                self.assertEqual(send.call_args.kwargs['generation'], A)
-                with self.assertRaisesRegex(ValueError, 'already claimed'):
-                    subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
-                                       get=lambda *_: b'', operation_id='5' * 32)
-                send.assert_called_once()
+            self.session.post.side_effect = TimeoutError('lost')
+            with self.assertRaises(TimeoutError):
+                subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                                   get=lambda *_: b'', operation_id='5' * 32)
+            self.assertEqual(self.session.post.call_args.kwargs['json']['inputs'],
+                             {'search_generation': A, 'search_transition': '5' * 32})
+            with self.assertRaisesRegex(ValueError, 'already claimed'):
+                subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,
+                                   get=lambda *_: b'', operation_id='5' * 32)
+            self.session.post.assert_called_once()
             with patch.object(subject.deploy, 'inspect_runs', return_value=run):
                 result = subject.reconcile(self.s, session=self.session, api=self.api, hub=self.hub,
                                            get=lambda *_: b'', operation_id='5' * 32)

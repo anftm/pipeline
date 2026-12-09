@@ -78,11 +78,29 @@ class PageCASTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'content addressed'):
             self.store.immutable_put(ASSETS, 'reader-index/other.json', raw)
         self.client.put_object.assert_not_called()
+        self.client.get_object.reset_mock()
         self.client.get_object.side_effect = missing
         self.client.put_object.side_effect = OSError('response lost')
+        admission = Mock(return_value=None)
         with self.assertRaisesRegex(OSError, 'response lost'):
-            self.store.immutable_put(ASSETS, path, raw)
+            self.store.immutable_put(ASSETS, path, raw, before_put=admission)
+        admission.assert_called_once_with()
+        self.client.get_object.assert_called_once_with(Bucket='reader-assets-v2', Key=path)
         self.client.put_object.assert_called_once()
+
+    def test_immutable_admission_error_is_not_handled_as_a_put_conflict(self):
+        raw = b'compressed snapshot'
+        path = 'reader-index/snapshots/' + hashlib.sha256(raw).hexdigest() + '/reader_assets.json.gz'
+        self.client.get_object.side_effect = FileNotFoundError(path)
+        denied = ClientError({'Error': {'Code': 'PreconditionFailed'},
+                              'ResponseMetadata': {'HTTPStatusCode': 412}}, 'GetObject')
+        admission = Mock(side_effect=denied)
+        with self.assertRaises(ClientError) as raised:
+            self.store.immutable_put(ASSETS, path, raw, before_put=admission)
+        self.assertIs(raised.exception, denied)
+        admission.assert_called_once_with()
+        self.client.get_object.assert_called_once_with(Bucket='reader-assets-v2', Key=path)
+        self.client.put_object.assert_not_called()
 
     def test_immutable_catalog_and_promotion_require_matching_identity(self):
         body = {'version': 3, 'kind': 'reader-reading-catalog', 'files': {}}
@@ -114,11 +132,13 @@ class PageCASTests(unittest.TestCase):
         raw = audit.encode({'version': 1, 'kind': 'fixture'})
         journal = gzip.compress(raw, mtime=0)
         path = 'reader-index/gc/sidecar-reconcile/' + hashlib.sha256(raw).hexdigest() + '.json.gz'
-        self.client.get_object.return_value = {'Body': io.BytesIO(journal), 'ContentLength': len(journal), 'ETag': '"v"'}
+        self.client.get_object.side_effect = [FileNotFoundError(path),
+            {'Body': io.BytesIO(journal), 'ContentLength': len(journal), 'ETag': '"v"'}]
         self.store.immutable_put(ASSETS, path, journal)
         with self.assertRaisesRegex(ValueError, 'content addressed'):
             self.store.immutable_put(ASSETS, path.replace(hashlib.sha256(raw).hexdigest(), 'f' * 64), journal)
-        self.client.put_object.assert_not_called()
+        self.client.put_object.assert_called_once_with(Bucket='reader-assets-v2', Key=path, Body=journal,
+            ContentType='application/gzip', IfNoneMatch='*')
 
     def test_precondition_failure_and_transport_uncertainty_are_not_retried(self):
         for code, status in [('PreconditionFailed', 412), ('ConditionalRequestConflict', 409)]:

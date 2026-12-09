@@ -64,13 +64,27 @@ class ConditionalCheckpointTests(unittest.TestCase):
     def test_lost_response_reads_exact_state_and_never_replays(self):
         self.client.put_object.side_effect = TimeoutError('response lost')
         self.client.get_object.return_value = self.response()
-        self.assertEqual(self.store.write_once(BUCKET, INDEX, VALUE, '"old"', operation_id=OP), 'written-response-unknown')
+        check = Mock(return_value=None)
+        self.assertEqual(self.store.write_once(BUCKET, INDEX, VALUE, '"old"', operation_id=OP, before_put=check),
+                         'written-response-unknown')
+        check.assert_called_once_with()
         self.client.put_object.assert_called_once()
+        self.client.get_object.assert_called_once()
         self.client.put_object.reset_mock()
         self.client.get_object.return_value = self.response(b'{"version":1,"kind":"x","files":[]}')
         with self.assertRaisesRegex(RuntimeError, 'inspect before recovery'):
             self.store.write_once(BUCKET, INDEX, VALUE, '"old"', operation_id=OP)
         self.client.put_object.assert_called_once()
+
+    def test_before_put_denial_is_not_an_unknown_write(self):
+        denied = TimeoutError('fresh admission read failed')
+        check = Mock(side_effect=denied)
+        with self.assertRaises(TimeoutError) as error:
+            self.store.write_once(BUCKET, INDEX, VALUE, '"old"', operation_id=OP, before_put=check)
+        self.assertIs(error.exception, denied)
+        check.assert_called_once_with()
+        self.client.put_object.assert_not_called()
+        self.client.get_object.assert_not_called()
 
     def test_conflict_and_invalid_payload_fail_closed(self):
         conflict = ClientError({'Error': {'Code': 'PreconditionFailed'},
@@ -81,8 +95,10 @@ class ConditionalCheckpointTests(unittest.TestCase):
             self.store.write_once(BUCKET, INDEX, VALUE, '"old"', operation_id=OP)
         self.client.put_object.assert_called_once()
         duplicate = {**VALUE, 'files': [{'key': 'same'}, {'key': 'same'}]}
+        check = Mock()
         with self.assertRaisesRegex(ValueError, 'duplicate'):
-            self.store.write_once(BUCKET, INDEX, duplicate, '"old"', operation_id=OP)
+            self.store.write_once(BUCKET, INDEX, duplicate, '"old"', operation_id=OP, before_put=check)
+        check.assert_not_called()
         self.assertEqual(self.client.put_object.call_count, 1)
 
     def test_merge_never_discards_existing_rows_or_accepts_stale_target(self):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Callable
 
 from .reader_bucket_store import retry_s3
 from .reader_image_history_catalog import MAX_CATALOG_BYTES, MAX_SIDECAR_BYTES
@@ -50,10 +51,11 @@ def _digest(body, size):
 class LegacyRoots:
     """Bind whole-object readback to the same response's strong ETag."""
 
-    def __init__(self, client):
+    def __init__(self, client, *, write_guard: Callable[[], None] | None = None):
         if (client.meta.config.retries or {}).get('total_max_attempts') != 1:
             raise ValueError('legacy image writes require a dedicated single-attempt client')
         self.client = client
+        self._write_guard = write_guard
 
     def observe(self, path):
         if path not in ROOTS:
@@ -77,6 +79,7 @@ class LegacyRoots:
         """Hash a sealed private stream, rewind, and issue one conditional PUT.
 
         Preserve exclusive ownership of the stream/file for this entire call.
+        An optional write_guard raises to stop the PUT after hash and rewind.
         The coordinator must still perform a new observation under the fence.
         """
         _size(path, size)
@@ -85,6 +88,8 @@ class LegacyRoots:
         if _digest(stream, size) != digest:
             raise ValueError('legacy target bytes differ from seal')
         stream.seek(0)
+        if self._write_guard is not None:
+            self._write_guard()
         response = self.client.put_object(Bucket=BUCKET, Key=path, Body=stream, ContentLength=size,
                                           ContentType=ROOTS[path][1], IfMatch=parent_etag)
         meta = response['ResponseMetadata']

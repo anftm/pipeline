@@ -5,6 +5,7 @@ import io
 import json
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from scripts import reader_web_index_guard as subject
 from scripts.reader_stream_checkpoint_cas import ConditionalCheckpointStore
@@ -96,11 +97,13 @@ class ExactWebIndexTest(unittest.TestCase):
         self.events.append(('guard', phase))
         return phase != self.denied_phase
 
-    def apply(self, **changes):
-        # Always build new adapter instances, as on restart. State is only in S3.
+    def apply(self, *, journal=None, **changes):
+        # By default build new adapter instances, as on restart. State is only in S3.
         bucket = SimpleNamespace(_location=lambda _: ('vomebook', 'reader-assets-v2'),
                                  _client=lambda _: self.client)
-        return subject.apply(ConditionalCheckpointStore(bucket), subject.S3Journal(self.client), **({
+        if journal is None:
+            journal = subject.S3Journal(self.client)
+        return subject.apply(ConditionalCheckpointStore(bucket), journal, **({
             'path': ROOT, 'parent_sha256': self.parent_sha, 'target_raw': encode(self.target),
             'prerequisites': PINS, 'guard': self.guard,
         } | changes))
@@ -226,6 +229,32 @@ class ExactWebIndexTest(unittest.TestCase):
             self.apply()
         self.assert_spent()
         self.assertEqual(self.puts(), [('put', self.claim_key, {'IfNoneMatch': '*'})])
+
+    def test_standalone_release_digest_alone_blocks_claim_and_apply(self):
+        pins = PINS | {'pages_release_sha256': '0' * 64}
+        seal = subject._permit(ROOT, self.parent_sha, sha256(encode(self.target)).hexdigest(), pins)
+        journal = subject.S3Journal(self.client)
+        with self.assertRaisesRegex(RuntimeError, 'authenticated Pages selected-artifact ID unavailable'):
+            journal.claim(self.parent_sha, seal, guard=self.guard)
+        with self.assertRaisesRegex(RuntimeError, 'authenticated Pages selected-artifact ID unavailable'):
+            self.apply(prerequisites=pins)
+        self.assertEqual(self.events, [])
+
+    def test_apply_checks_the_sealed_pins_before_using_an_equivalent_journal(self):
+        class DivergentPins(dict):
+            def __iter__(self):
+                return iter(PINS)
+
+        # The mapping's iteration view omits the marker, but dict(mapping)
+        # includes it in the actual permit that would be claimed.
+        pins = DivergentPins(PINS | {'pages_release': '0' * 64})
+        journal = Mock(spec=subject.S3Journal)
+        journal.read.return_value = None
+        journal.claim.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'authenticated Pages selected-artifact ID unavailable'):
+            self.apply(prerequisites=pins, journal=journal)
+        self.assertEqual(journal.mock_calls, [])
+        self.assertEqual(self.events, [])
 
     def test_rejects_nonexact_payload_and_unpinned_or_foreign_requests(self):
         target = deepcopy(self.target)

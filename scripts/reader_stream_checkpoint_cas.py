@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 
 try:
@@ -128,7 +129,12 @@ class ConditionalCheckpointStore:
         etag = strong_etag(self.store.read_etags.get((bucket, path)))
         return Snapshot(value, etag, hashlib.sha256(raw).hexdigest(), raw)
 
-    def write_once(self, bucket, path, value, etag, *, operation_id):
+    def write_once(self, bucket, path, value, etag, *, operation_id,
+                   before_put: Callable[[], None] | None = None):
+        """Validate and serialize, then run the optional final check before PUT.
+
+        A check failure propagates without attempting a PUT or its readback.
+        """
         _check(bucket, path)
         if (not isinstance(operation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', operation_id)
                 or not isinstance(value, dict) or value.get('checkpoint_operation') != operation_id):
@@ -139,6 +145,8 @@ class ConditionalCheckpointStore:
         if (namespace, name) != ('vomebook', 'reader-assets-v2'):
             raise ValueError('unexpected Reader stream bucket mapping')
         condition = {'IfNoneMatch': '*'} if etag is None else {'IfMatch': strong_etag(etag)}
+        if before_put is not None:
+            before_put()
         try:
             self.store._client(namespace).put_object(Bucket=name, Key=path, Body=raw,
                                                       ContentType='application/json', **condition)

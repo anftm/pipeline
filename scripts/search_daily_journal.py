@@ -21,20 +21,24 @@ except ImportError:
 MAX_RECEIPT = 16 * 1024
 
 
+def terminal_pointer(record):
+    """Derive the exact current pointer from a validated terminal record."""
+    if record['state'] not in {'complete', 'rolled-back'} or record['pending'] is not None:
+        raise ValueError('search publication journal has unfinished work; reconcile before daily staging')
+    if record['state'] == 'complete':
+        return tx.make_pointer(record['candidate'], record['parent_pointer']['desired'], record['transition'])
+    return search_snapshot.canonical(record['parent_pointer'])
+
+
 def inspect(store):
     before = tx.load(store)
     pointer_raw = store.read_pointer()
     pointer = tx.decode_pointer(pointer_raw)
     if before is None:
         raise ValueError('search publication journal is absent; inspect before daily staging')
-    if before.record['state'] not in {'complete', 'rolled-back'} or before.record['pending'] is not None:
-        raise ValueError('search publication journal has unfinished work; reconcile before daily staging')
-    count = tx.audit_history(store, before)
     record = before.record
-    if record['state'] == 'complete':
-        intended = tx.make_pointer(record['candidate'], record['parent_pointer']['desired'], record['transition'])
-    else:
-        intended = search_snapshot.canonical(record['parent_pointer'])
+    intended = terminal_pointer(record)
+    count = tx.audit_history(store, before)
     if pointer_raw != intended:
         raise ValueError('search terminal journal does not match the exact current pointer')
     after = tx.load(store)

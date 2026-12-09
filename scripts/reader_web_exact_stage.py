@@ -97,11 +97,14 @@ def stage(*, old, candidate, html, manifest, old_manifest_sha, new_manifest_sha,
             'new_html': candidate['object'], 'snapshot': entry_path}
 
 
-def immutable_creator(client):
+def immutable_creator(client, *, before_put=None):
+    """Guard only the actual immutable PUT; stage() verifies existing bytes."""
     if (client.meta.config.retries or {}).get('total_max_attempts') != 1:
         raise ValueError('exact web staging requires a single-attempt S3 client')
 
     def create(path, raw, mime):
+        if before_put is not None and before_put() is not True:
+            raise RuntimeError('immutable web write guard missing before create')
         try:
             result = client.put_object(Bucket='reader-assets-v2', Key=path, Body=raw,
                                        ContentType=mime, IfNoneMatch='*')

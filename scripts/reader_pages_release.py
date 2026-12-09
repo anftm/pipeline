@@ -23,6 +23,7 @@ import requests
 try:
     from . import publish_reader_v3 as reader, search_daily, search_daily_journal
     from . import search_default_receipts as defaults, search_transition as search
+    from .reader_web_managed_authority import reject_standalone_publication
     from .reader_bucket_store import S3BucketStore
     from .shared import READER_ASSETS_BUCKET
 except ImportError:
@@ -32,6 +33,7 @@ except ImportError:
     import search_default_receipts as defaults
     import search_transition as search
     from reader_bucket_store import S3BucketStore
+    from reader_web_managed_authority import reject_standalone_publication
     from shared import READER_ASSETS_BUCKET
 
 REPO = 'vomebook/search'
@@ -294,6 +296,7 @@ def main(argv=None):
     if not args.publication or not args.output or args.output.exists():
         parser.error('requires publication receipt and new output')
     result=json.loads(args.publication.read_bytes())
+    reject_standalone_publication(result)
     if result.get('applied') is not True:raise ValueError('Reader publication did not apply')
     generation=hex_id(result.get('generation'),64)
     pins=result.get('pages_pins')

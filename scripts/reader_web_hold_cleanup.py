@@ -5,11 +5,15 @@ from . import publish_reader_v3 as v3
 from . import reader_web_exact_plan as web
 from . import reader_web_hold_admission as admission
 from . import reader_web_index_guard as index
+from .reader_web_managed_authority import reject_standalone_publication
 
 B=v3.ASSETS
 
 
-def cleanup(review,data,publication,readback,cps,hub,journal,*,guard):
+def cleanup(review,data,publication,readback,cps,hub,journal,*,guard,pages_release_sha256=None):
+    reject_standalone_publication(publication)
+    if pages_release_sha256 is not None or 'pages_release_sha256' in readback:
+        raise ValueError('Daily hold cleanup cannot use standalone Pages readback')
     digest=review[admission.DIGEST_FIELD]
     registry=admission.parse(data[admission.MEMBER],digest)
     proof=publication['hold_admission']

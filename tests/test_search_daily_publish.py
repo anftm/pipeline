@@ -97,7 +97,7 @@ class Remote:
             else:
                 self.run_observations += 1
                 runs = [self.run] if self.run and self.run_observations > self.run_delay else []
-            return Response({'workflow_runs': runs})
+            return Response({'total_count': len(runs), 'workflow_runs': runs})
         raise AssertionError(url)
 
     def post(self, url, *, timeout, json):

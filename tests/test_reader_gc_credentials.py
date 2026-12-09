@@ -59,7 +59,7 @@ class TokenSelectionTests(unittest.TestCase):
     def test_fence_and_readonly_preflight_use_same_override(self):
         response = Mock(returncode=0, stdout='[{}]', stderr='')
         get = Mock(status_code=200, links={})
-        get.json.return_value = {'workflows': []}
+        get.json.return_value = {'total_count': 0, 'workflows': []}
         with patch.dict('os.environ', self.env, clear=True), patch.object(fence.subprocess, 'run', return_value=response) as run, \
              patch.object(preflight.httpx, 'get', return_value=get) as request:
             fence.GitHubProducerFence.github_api('repos/' + self.target + '/actions/permissions')
@@ -98,10 +98,10 @@ class TokenSelectionTests(unittest.TestCase):
             expected_token = 'new-target' if repo == target else 'other-token'
             self.assertEqual(kwargs['env']['GH_TOKEN'], expected_token)
             if '/actions/workflows?' in endpoint:
-                data = [{'workflows': [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml',
-                                        'state': 'disabled_manually'}]}]
+                data = [{'total_count': 1, 'workflows': [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml',
+                                                         'state': 'disabled_manually'}]}]
             elif '/actions/runs?' in endpoint:
-                data = [{'workflow_runs': []}]
+                data = [{'total_count': 0, 'workflow_runs': []}]
             else:
                 raise AssertionError('unexpected fence endpoint: ' + endpoint)
             return Mock(returncode=0, stdout=json.dumps(data), stderr='')
@@ -119,12 +119,14 @@ class TokenSelectionTests(unittest.TestCase):
             with self.subTest(status=status):
                 def api(endpoint):
                     if '/actions/workflows?' in endpoint:
-                        return [{'workflows': [{'path': '.github/workflows/pdf-account-worker.yml',
-                                                'state': 'disabled_manually'}]}]
+                        return [{'total_count': 1, 'workflows': [
+                            {'id': 1, 'path': '.github/workflows/pdf-account-worker.yml', 'state': 'disabled_manually'}]}]
                     if f'/actions/runs?status={status}&' in endpoint:
-                        return [{'workflow_runs': [{'id': 7, 'status': status, 'path': path}]}]
+                        return [{'total_count': 1, 'workflow_runs': [
+                            {'id': 7, 'status': status, 'path': path, 'workflow_id': 2, 'run_attempt': 1,
+                             'repository': {'full_name': 'owner/repo'}}]}]
                     if '/actions/runs?status=' in endpoint:
-                        return [{'workflow_runs': []}]
+                        return [{'total_count': 0, 'workflow_runs': []}]
                     raise AssertionError('unexpected document fence endpoint')
                 with patch.object(fence, 'producer_repositories', return_value=['owner/repo']), \
                         patch.object(fence.GitHubProducerFence, 'isolated_residual',

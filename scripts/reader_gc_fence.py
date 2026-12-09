@@ -2,6 +2,7 @@
 """Verify a drained maintenance window across every configured Reader producer."""
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -15,18 +16,102 @@ except ImportError:
 
 
 COLLECTOR = ".github/workflows/reader-gc-collect.yml"
+PUBLISHER = '.github/workflows/reader-v3-publish.yml'
+MAIN_REF = 'refs/heads/main'
+# Only the two reviewed disabled states are evidence of a paused workflow.
+WORKFLOW_STATES = ('active', 'disabled_manually', 'disabled_inactivity')
+RUN_STATUSES = ('in_progress', 'queued', 'pending', 'waiting', 'requested')
+RESIDUAL_STATUSES = ('queued', 'pending')
+# GitHub-generated workflows are inventory rows, not repository workflow files.
+# Recognize only these exact paths; neither writer selector includes them.
+GENERATED_WORKFLOW_PATHS = frozenset({
+    'dynamic/dependabot/dependabot-updates',
+    'dynamic/github-code-scanning/codeql',
+    'dynamic/pages/pages-build-deployment',
+})
+# Jobs and Check Runs have different REST conclusion enums; an Actions
+# workflow attempt may also end in startup_failure, before jobs are created.
+JOB_CONCLUSIONS = frozenset({'success', 'failure', 'neutral', 'cancelled', 'skipped', 'timed_out', 'action_required'})
+CHECK_CONCLUSIONS = JOB_CONCLUSIONS | {'stale'}
+ATTEMPT_CONCLUSIONS = CHECK_CONCLUSIONS | {'startup_failure'}
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _path_text(value):
+    return _text(value) and value == value.strip() and not re.search(r'[\x00-\x1f\x7f\\]', value)
+
+
+def _valid_workflow_path(path):
+    # Do not normalize alternate spellings before deciding if a writer is selected.
+    if not isinstance(path, str):
+        return False
+    return (path in GENERATED_WORKFLOW_PATHS
+            or re.fullmatch(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml', path) is not None)
+
+
+def _terminal(row, conclusions):
+    conclusion = row.get('conclusion')
+    return row.get('status') == 'completed' and isinstance(conclusion, str) and conclusion in conclusions
+
+
+def _run_path(repo, run, error):
+    if not isinstance(run, dict):
+        raise RuntimeError(error)
+    raw = run.get('path')
+    path, at, ref = raw.partition('@') if isinstance(raw, str) else ('', '', '')
+    repository = run.get('repository')
+    if (not _valid_workflow_path(path) or (at and not _path_text(ref))
+            or not isinstance(repository, dict) or repository.get('full_name') != repo
+            or ('id' in repository and not _positive_int(repository['id']))
+            or not _positive_int(run.get('id')) or not _positive_int(run.get('workflow_id'))):
+        raise RuntimeError(error)
+    return path
+
+
+def _residual_identity(repo, run):
+    error = 'residual run identity/status mismatch'
+    path = _run_path(repo, run, error)
+    if not _positive_int(run.get('run_attempt')) or not _positive_int(run.get('check_suite_id')):
+        raise RuntimeError(error)
+    return (run['id'], run['run_attempt'], run['workflow_id'], path, run['check_suite_id'],
+            run['repository'].get('id'), run.get('head_branch'), run.get('head_sha'))
+
+
+def _publisher_identity(repo, run):
+    error = 'exact central publisher run is not in progress'
+    _run_path(repo, run, error)
+    repository_id = run['repository'].get('id')
+    # A running owner must explicitly have no conclusion. Either documented
+    # representation of the main workflow path still binds to the same owner.
+    if (run['path'] not in (PUBLISHER, f'{PUBLISHER}@{MAIN_REF}') or run.get('head_branch') != 'main'
+            or run.get('status') != 'in_progress' or not _positive_int(run.get('run_attempt'))
+            or repository_id is None or 'conclusion' not in run or run['conclusion'] is not None):
+        raise RuntimeError(error)
+    return (str(run['id']), str(run['run_attempt']), run['workflow_id'], run.get('head_sha'), run.get('event'),
+            str(repository_id))
+
+
+def _rest_time(stamp):
+    if isinstance(stamp, str):
+        try:
+            value = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if value.tzinfo is not None:
+            return value
+    return None
 
 
 def age_minutes(stamp):
-    if not isinstance(stamp, str):
-        return 0
-    try:
-        value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        return 0
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return max(0, (datetime.now(timezone.utc) - value).total_seconds() / 60)
+    value = _rest_time(stamp)
+    return max(0, (datetime.now(timezone.utc) - value).total_seconds() / 60) if value else 0
 
 
 def producer_path(path):
@@ -70,9 +155,35 @@ class GitHubProducerFence:
 
     def single(self, endpoint):
         pages = self.api(endpoint)
-        if len(pages) != 1 or not isinstance(pages[0], dict):
+        if not isinstance(pages, list) or len(pages) != 1 or not isinstance(pages[0], dict):
             raise RuntimeError("invalid producer state response")
         return pages[0]
+
+    def complete_rows(self, endpoint, field):
+        """Validate the entire slurped REST collection before any filtering."""
+        pages = self.api(endpoint)
+        message = f'incomplete or invalid producer {field} inventory'
+        total, rows, ids = None, [], set()
+        if not isinstance(pages, list) or not pages:
+            raise RuntimeError(message)
+        for page in pages:
+            count = page.get('total_count') if isinstance(page, dict) else None
+            if type(count) is not int or count < 0 or (total is not None and total != count):
+                raise RuntimeError(message)
+            total = count
+            items = page.get(field)
+            if (not isinstance(items, list) or len(items) > 100
+                    or (not items and (count != 0 or len(pages) != 1))):
+                raise RuntimeError(message)
+            for row in items:
+                rid = row.get('id') if isinstance(row, dict) else None
+                if not _positive_int(rid) or rid in ids:
+                    raise RuntimeError(message)
+                ids.add(rid)
+                rows.append(row)
+        if len(rows) != total:
+            raise RuntimeError(message)
+        return rows
 
     def isolated_residual(self, repo, run, central=False):
         """A terminal attempt is not sufficient: repository execution must be off.
@@ -81,55 +192,91 @@ class GitHubProducerFence:
         Actions switch cannot be disabled by the same window. There the fence
         instead requires every producer workflow to be disabled (checked by the
         caller) and the residual run itself to have no executable job or check.
-        A scheduler-stuck old run with no jobs is reported as a ghost, never as
-        evidence that a producer may still write.
+        Only a stable, jobless and checkless old central run can be reported as
+        a scheduler ghost. This is an observation, not a writer lock.
         """
+        identity = _residual_identity(repo, run)
+        run_id, attempt, suite = run['id'], run['run_attempt'], run['check_suite_id']
+        status, updated_at = run.get('status'), run.get('updated_at')
+        listed_ref = run['path'].partition('@')[2]
+        if status not in RESIDUAL_STATUSES or _rest_time(updated_at) is None:
+            raise RuntimeError('residual run identity/status mismatch')
+
+        permissions = f'repos/{repo}/actions/permissions'
         try:
-            permission = self.single(f"repos/{repo}/actions/permissions")
+            permission = self.single(permissions)
         except RuntimeError:
             if not central:
                 raise
             permission = {}
         # A repository-wide switch alone must not stand in for its workflow
         # inventory and drained runs. Require both for historical repositories.
-        if not central and permission.get("enabled") is not False:
-            raise RuntimeError(f"producers have not drained: {repo}: {[run['id']]}")
-        endpoint = f"repos/{repo}/actions/runs/{run['id']}"
+        if not central and permission.get('enabled') is not False:
+            raise RuntimeError(f'producers have not drained: {repo}: {[run_id]}')
+        endpoint = f'repos/{repo}/actions/runs/{run_id}'
         before = self.single(endpoint)
-        attempt = before.get("run_attempt")
-        if (before.get("id") != run["id"] or before.get("status") not in {"queued", "pending"}
-                or type(attempt) is not int or attempt < 1):
-            raise RuntimeError("residual run identity/status mismatch")
-        latest = self.api(endpoint + "/jobs?filter=latest&per_page=100")
-        history = self.api(endpoint + "/jobs?filter=all&per_page=100")
-        if any(page.get("total_count") != 0 or page.get("jobs") != [] for page in latest):
-            raise RuntimeError("queued run has a latest execution job")
-        jobs = [job for page in history for job in page["jobs"]]
-        if any(job.get("status") != "completed" or not job.get("completed_at")
-               or job.get("run_attempt", 0) > attempt for job in jobs):
-            raise RuntimeError(f"residual run history contains unfinished execution: {repo}: {run['id']}")
-        checks = self.api(f"repos/{repo}/check-suites/{before['check_suite_id']}/check-runs?per_page=100")
-        check_runs = [check for page in checks for check in page.get("check_runs", [])]
-        terminal = self.single(endpoint + f"/attempts/{attempt}")
-        terminal_ok = (terminal.get("id") == run["id"] and terminal.get("run_attempt") == attempt
-                       and terminal.get("status") == "completed" and terminal.get("conclusion"))
-        ghost = False
-        if not terminal_ok:
-            if not (central and not jobs and not check_runs and age_minutes(before.get("updated_at")) >= 30):
-                raise RuntimeError("queued run has no terminal execution attempt")
-            ghost = True
+        if (_residual_identity(repo, before) != identity
+                or (before.get('status'), before.get('updated_at')) != (status, updated_at)):
+            raise RuntimeError('residual run identity/status mismatch')
+        before_path = before['path']
+        before_ref = before_path.partition('@')[2]
+        if before_ref and listed_ref and before_ref != listed_ref:
+            raise RuntimeError('residual run identity/status mismatch')
+
+        # GitHub Jobs provide run_id and run_attempt. If latest is empty,
+        # a job for this attempt in the all view contradicts that observation.
+        latest = self.complete_rows(endpoint + '/jobs?filter=latest&per_page=100', 'jobs')
+        if latest:
+            if any(not _positive_int(job.get('run_id')) or job['run_id'] != run_id
+                   or not _positive_int(job.get('run_attempt')) or job['run_attempt'] != attempt for job in latest):
+                raise RuntimeError('latest execution job does not match the residual run attempt')
+            raise RuntimeError('queued run has a latest execution job')
+        jobs = self.complete_rows(endpoint + '/jobs?filter=all&per_page=100', 'jobs')
+        if any(not _positive_int(job.get('run_id')) or job['run_id'] != run_id for job in jobs):
+            raise RuntimeError('residual job history does not match the run')
+        if any(not _terminal(job, JOB_CONCLUSIONS) or _rest_time(job.get('completed_at')) is None
+               or not _positive_int(job.get('run_attempt')) or job['run_attempt'] >= attempt for job in jobs):
+            raise RuntimeError(f'residual run history contains unfinished execution or an inconsistent attempt: '
+                               f'{repo}: {run_id}')
+
+        # Check Runs do not carry an Actions run_attempt. Use the exact suite
+        # from the run and include all checks, not the latest of each name.
+        check_runs = self.complete_rows(
+            f'repos/{repo}/check-suites/{suite}/check-runs?filter=all&per_page=100', 'check_runs')
+        for check in check_runs:
+            check_suite = check.get('check_suite')
+            if (not isinstance(check_suite, dict) or not _positive_int(check_suite.get('id'))
+                    or check_suite['id'] != suite):
+                raise RuntimeError('residual check history does not match the run suite')
+            if not _terminal(check, CHECK_CONCLUSIONS):
+                raise RuntimeError(f'residual run has an unfinished check: {repo}: {run_id}')
+
+        terminal = self.single(endpoint + f'/attempts/{attempt}')
+        if _residual_identity(repo, terminal) != identity:
+            raise RuntimeError('residual execution attempt identity mismatch')
+        terminal_ref = terminal['path'].partition('@')[2]
+        expected_ref = before_ref or listed_ref
+        if terminal_ref and expected_ref and terminal_ref != expected_ref:
+            raise RuntimeError('residual execution attempt identity mismatch')
         after = self.single(endpoint)
-        identity = ("id", "status", "run_attempt", "updated_at", "check_suite_id")
-        if any(before.get(key) != after.get(key) for key in identity):
-            raise RuntimeError("residual run isolation changed during verification")
-        if not central and self.single(f"repos/{repo}/actions/permissions").get("enabled") is not False:
-            raise RuntimeError("residual run isolation changed during verification")
-        return {"id": run["id"], "status": after["status"], "run_attempt": attempt,
-                "attempt_status": terminal.get("status"), "attempt_conclusion": terminal.get("conclusion"),
-                "historical_jobs": len(jobs), "latest_jobs": 0, "check_runs": len(check_runs),
-                "ghost_residual": ghost,
-                "repository_actions_enabled": permission.get("enabled"),
-                "updated_at": after.get("updated_at")}
+        if (_residual_identity(repo, after) != identity
+                or (after['path'], after.get('status'), after.get('updated_at')) != (before_path, status, updated_at)):
+            raise RuntimeError('residual run isolation changed during verification')
+        attempt_status, conclusion = terminal.get('status'), terminal.get('conclusion')
+        terminal_ok = _terminal(terminal, ATTEMPT_CONCLUSIONS)
+        if not terminal_ok and not (central and not jobs and not check_runs and attempt_status == status
+                                    and terminal.get('updated_at') == updated_at
+                                    and all('conclusion' in row and row['conclusion'] is None
+                                            for row in (run, before, terminal, after))
+                                    and age_minutes(updated_at) >= 30):
+            raise RuntimeError('queued run has no terminal execution attempt')
+        if not central and self.single(permissions).get('enabled') is not False:
+            raise RuntimeError('residual run isolation changed during verification')
+        return {'id': run_id, 'status': status, 'run_attempt': attempt,
+                'attempt_status': attempt_status, 'attempt_conclusion': conclusion,
+                'historical_jobs': len(jobs), 'latest_jobs': 0, 'check_runs': len(check_runs),
+                'ghost_residual': not terminal_ok,
+                'repository_actions_enabled': permission.get('enabled'), 'updated_at': updated_at}
 
     def check(self, *, allow_current_workflow=None, all_workflows=False, hpng_retirement_receipts=False,
               web_retirement_receipts=False):
@@ -140,19 +287,21 @@ class GitHubProducerFence:
         GitHub state only—not revocation of independent bucket credentials.
         """
         use_retirement_receipts = hpng_retirement_receipts or web_retirement_receipts
-        if use_retirement_receipts and (not all_workflows or allow_current_workflow !=
-                                        '.github/workflows/reader-v3-publish.yml'):
+        if use_retirement_receipts and (not all_workflows or allow_current_workflow != PUBLISHER):
             raise ValueError('retirement receipts only apply to the exact central publisher fence')
         checked, retired = [], []
-        central = load_config()["publisher_repository"]
-        current_id = None
+        central = load_config()['publisher_repository']
+        current_id = expected_owner = None
         if allow_current_workflow is not None:
-            if (allow_current_workflow != '.github/workflows/reader-v3-publish.yml'
-                    or not all_workflows):
+            if allow_current_workflow != PUBLISHER or not all_workflows:
                 raise ValueError('unsupported producer fence exemption')
             assert_workflow_context(allow_current_workflow)
-            current_id = os.environ.get('GITHUB_RUN_ID')
-            if not current_id or not current_id.isascii() or not current_id.isdigit():
+            current_id, attempt, head, event, repository_id = (os.environ.get(key, '') for key in (
+                'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_EVENT_NAME', 'GITHUB_REPOSITORY_ID'))
+            if (not re.fullmatch(r'[1-9][0-9]*', current_id) or not re.fullmatch(r'[1-9][0-9]*', attempt)
+                    or not re.fullmatch(r'[1-9][0-9]*', repository_id)
+                    or os.environ.get('GITHUB_REF') != MAIN_REF or not re.fullmatch(r'[0-9a-f]{40}', head)
+                    or not _text(event)):
                 raise RuntimeError('publisher run identity is invalid')
         selected = (lambda path: path.startswith('.github/workflows/')) if all_workflows else producer_path
         repositories = producer_repositories()
@@ -171,41 +320,76 @@ class GitHubProducerFence:
             repositories = sorted(set(repositories) | additional)
         for repo in repositories:
             residuals = []
-            workflows = [w for page in self.api(f"repos/{repo}/actions/workflows?per_page=100")
-                         for w in page["workflows"] if selected(w["path"])]
-            if not any(w["path"].endswith("/pdf-account-worker.yml") for w in workflows):
-                raise RuntimeError(f"producer workflow inventory is incomplete: {repo}")
-            if all_workflows and any(w['state'] not in {'active', 'disabled_manually', 'disabled_inactivity'}
-                                     for w in workflows):
-                raise RuntimeError(f'workflow state is unknown: {repo}')
+            inventory = self.complete_rows(f'repos/{repo}/actions/workflows?per_page=100', 'workflows')
+            by_path = {}
+            for w in inventory:
+                path = w.get('path')
+                if not _valid_workflow_path(path) or path in by_path:
+                    raise RuntimeError(f'invalid or duplicate producer workflow path: {repo}')
+                if w.get('state') not in WORKFLOW_STATES:
+                    raise RuntimeError(f'workflow state is unknown: {repo}')
+                by_path[path] = w
+            workflows = [w for w in inventory if selected(w['path'])]
+            if not any(w['path'].endswith('/pdf-account-worker.yml') for w in workflows):
+                raise RuntimeError(f'producer workflow inventory is incomplete: {repo}')
             if all_workflows and repo != central:
                 if self.single(f'repos/{repo}/actions/permissions').get('enabled') is not False:
                     raise RuntimeError(f'producer repository execution is not disabled: {repo}')
+            own = None
             if repo == central and current_id is not None:
-                own = [w for w in workflows if w["path"] == allow_current_workflow]
-                if len(own) != 1 or own[0]["state"] != 'active':
+                own = by_path.get(PUBLISHER)
+                if own is None or own['state'] != 'active':
                     raise RuntimeError('current publisher workflow is not active in the central inventory')
-            enabled = [w["path"] for w in workflows if w["state"] == "active"
-                       and not (repo == central and current_id is not None
-                                and w["path"] == allow_current_workflow)]
+            enabled = [w['path'] for w in workflows if w['state'] == 'active' and w is not own]
             if enabled:
-                raise RuntimeError(f"producers are not paused: {repo}: {enabled}")
-            for status in ("in_progress", "queued", "pending", "waiting", "requested"):
-                pages = self.api(f"repos/{repo}/actions/runs?status={status}&per_page=100")
-                active = [r for page in pages for r in page["workflow_runs"]
-                          if selected(r["path"].split('@', 1)[0]) and r["status"] != "completed"]
-                for run in active:
-                    if (repo == central and current_id is not None and str(run['id']) == current_id
-                            and run['path'].split('@', 1)[0] == allow_current_workflow):
-                        continue
-                    if (repo == central and current_id is not None
-                            and run['path'].split('@', 1)[0] == allow_current_workflow):
-                        raise RuntimeError(f"another publisher run has not drained: {repo}: {[run['id']]}")
-                    if run["status"] not in {"queued", "pending"}:
-                        raise RuntimeError(f"producers have not drained: {repo}: {[run['id']]}")
-                    residuals.append(self.isolated_residual(repo, run, central=(repo == central)))
-            checked.append({"repository": repo, "disabled_workflows": [w["path"] for w in workflows
-                            if w['state'] != 'active'], "isolated_residual_runs": residuals})
+                raise RuntimeError(f'producers are not paused: {repo}: {enabled}')
+
+            workflow_paths = {w['id']: w['path'] for w in inventory}
+            workflow_ids = {w['path']: w['id'] for w in inventory}
+            # Duplicate detection cannot catch a moving run missed by both status reads.
+            # These per-status inventories are not an atomic snapshot or a start barrier.
+            runs, seen = [], set()
+            for status in RUN_STATUSES:
+                error = f'producer run inventory does not match {status}: {repo}'
+                rows = self.complete_rows(f'repos/{repo}/actions/runs?status={status}&per_page=100', 'workflow_runs')
+                # GitHub's filtered run searches can cap results at 1,000.
+                if len(rows) >= 1000:
+                    raise RuntimeError(f'producer run inventory reached the results limit for {status}: {repo}')
+                for run in rows:
+                    path = _run_path(repo, run, error)
+                    rid, wid = run['id'], run['workflow_id']
+                    # A deleted workflow may no longer be listed; it is still
+                    # checked by path. Conflicting ID/path bindings aren't safe.
+                    if (run.get('status') != status or rid in seen
+                            or workflow_paths.setdefault(wid, path) != path
+                            or workflow_ids.setdefault(path, wid) != wid):
+                        raise RuntimeError(error)
+                    seen.add(rid)
+                    runs.append((path, run))
+            if own is not None:
+                listed = [run for _, run in runs if str(run['id']) == current_id]
+                if len(listed) != 1:
+                    raise RuntimeError('exact central publisher run is not in progress in the inventory')
+                expected_owner = (current_id, attempt, own['id'], head, event, repository_id)
+                if _publisher_identity(repo, listed[0]) != expected_owner:
+                    raise RuntimeError('central publisher run identity does not match the inventory')
+
+            for path, run in runs:
+                if not selected(path):
+                    continue
+                if own is not None and str(run['id']) == current_id:
+                    continue
+                if own is not None and path == PUBLISHER:
+                    raise RuntimeError(f"another publisher run has not drained: {repo}: {[run['id']]}")
+                if run['status'] not in RESIDUAL_STATUSES:
+                    raise RuntimeError(f"producers have not drained: {repo}: {[run['id']]}")
+                residuals.append(self.isolated_residual(repo, run, central=(repo == central)))
+            checked.append({'repository': repo, 'disabled_workflows': [w['path'] for w in workflows
+                            if w['state'] != 'active'], 'isolated_residual_runs': residuals})
+        if current_id is not None:
+            if (expected_owner is None or _publisher_identity(
+                    central, self.single(f'repos/{central}/actions/runs/{current_id}')) != expected_owner):
+                raise RuntimeError('exact central publisher run detail does not match the inventory')
         report = {"kind": "reader-gc-producer-fence", "repositories": checked,
                   "external_bucket_credentials_verified": False}
         if use_retirement_receipts:
@@ -217,7 +401,7 @@ def assert_workflow_context(workflow):
     repo = load_config()["publisher_repository"]
     if (os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_REPOSITORY") != repo
-            or os.environ.get("GITHUB_WORKFLOW_REF") != repo + "/" + workflow + "@refs/heads/main"
+            or os.environ.get("GITHUB_WORKFLOW_REF") != f'{repo}/{workflow}@{MAIN_REF}'
             or not os.environ.get("GITHUB_RUN_ID")):
         raise RuntimeError("object collection requires the central maintenance workflow")
 

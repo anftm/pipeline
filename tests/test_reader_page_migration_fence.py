@@ -7,14 +7,18 @@ from scripts.reader_gc_fence import GitHubProducerFence
 
 
 CENTRAL = 'anftm/pipeline'
+CENTRAL_ID = 101
 OTHER = 'external/pipeline'
 WORKFLOW = '.github/workflows/reader-v3-publish.yml'
+HEAD = '3' * 40
 
 
 class MigrationFenceTests(unittest.TestCase):
     def setUp(self):
-        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': CENTRAL, 'GITHUB_RUN_ID': '123',
-               'GITHUB_WORKFLOW_REF': CENTRAL + '/' + WORKFLOW + '@refs/heads/main'}
+        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': CENTRAL, 'GITHUB_REPOSITORY_ID': str(CENTRAL_ID),
+               'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REF': 'refs/heads/main',
+               'GITHUB_WORKFLOW_REF': CENTRAL + '/' + WORKFLOW + '@refs/heads/main',
+               'GITHUB_SHA': HEAD, 'GITHUB_WORKFLOW_SHA': HEAD, 'GITHUB_EVENT_NAME': 'workflow_dispatch'}
         self.environment = patch.dict(os.environ, env)
         self.environment.start(); self.addCleanup(self.environment.stop)
         self.scope = patch('scripts.reader_gc_fence.producer_repositories', return_value=[CENTRAL, OTHER])
@@ -24,12 +28,15 @@ class MigrationFenceTests(unittest.TestCase):
         self.additional = patch('scripts.reader_producer_scope_transition.ADDITIONAL', {OTHER: 1234})
         self.additional.start(); self.addCleanup(self.additional.stop)
         self.workflows = {
-            CENTRAL: [{'path': '.github/workflows/pdf-account-worker.yml', 'state': 'disabled_manually'},
-                      {'path': WORKFLOW, 'state': 'active'},
-                      {'path': '.github/workflows/search-daily-sync.yml', 'state': 'disabled_manually'}],
-            OTHER: [{'path': '.github/workflows/pdf-account-worker.yml', 'state': 'disabled_manually'}],
+            CENTRAL: [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml', 'state': 'disabled_manually'},
+                      {'id': 2, 'path': WORKFLOW, 'state': 'active'},
+                      {'id': 3, 'path': '.github/workflows/search-daily-sync.yml', 'state': 'disabled_manually'}],
+            OTHER: [{'id': 4, 'path': '.github/workflows/pdf-account-worker.yml', 'state': 'disabled_manually'}],
         }
-        self.runs = {CENTRAL: [{'id': 123, 'status': 'in_progress', 'path': WORKFLOW}], OTHER: []}
+        self.owner = {'id': 123, 'status': 'in_progress', 'path': WORKFLOW, 'workflow_id': 2, 'run_attempt': 1,
+                      'head_branch': 'main', 'head_sha': HEAD, 'event': 'workflow_dispatch', 'conclusion': None,
+                      'repository': {'id': CENTRAL_ID, 'full_name': CENTRAL}}
+        self.runs = {CENTRAL: [self.owner], OTHER: []}
         self.permissions = {OTHER: {'enabled': False}}
         self.visited = []
 
@@ -37,13 +44,16 @@ class MigrationFenceTests(unittest.TestCase):
         parts = endpoint.split('/')
         repo = '/'.join(parts[1:3])
         self.visited.append(repo)
+        if endpoint == f'repos/{CENTRAL}/actions/runs/123':
+            return [self.owner.copy()]
         if endpoint.endswith('/actions/permissions'):
             return [self.permissions[repo]]
         if '/actions/workflows?' in endpoint:
-            return [{'workflows': self.workflows[repo]}]
+            return [{'total_count': len(self.workflows[repo]), 'workflows': self.workflows[repo]}]
         if '/actions/runs?status=' in endpoint:
             status = endpoint.split('status=', 1)[1].split('&', 1)[0]
-            return [{'workflow_runs': [item for item in self.runs[repo] if item['status'] == status]}]
+            runs = [item for item in self.runs[repo] if item['status'] == status]
+            return [{'total_count': len(runs), 'workflow_runs': runs}]
         raise AssertionError(endpoint)
 
     def check(self):
@@ -73,11 +83,10 @@ class MigrationFenceTests(unittest.TestCase):
             self.check()
 
     def test_second_publisher_run_or_any_other_running_workflow_blocks(self):
-        for item in ({'id': 124, 'status': 'in_progress', 'path': WORKFLOW},
-                     {'id': 124, 'status': 'queued', 'path': WORKFLOW},
-                     {'id': 124, 'status': 'in_progress', 'path': '.github/workflows/search-daily-sync.yml'}):
+        for item in ({'status': 'in_progress'}, {'status': 'queued'},
+                     {'status': 'in_progress', 'path': '.github/workflows/search-daily-sync.yml', 'workflow_id': 3}):
             with self.subTest(item=item):
-                self.runs[CENTRAL].append(item)
+                self.runs[CENTRAL].append(self.owner | {'id': 124} | item)
                 with self.assertRaisesRegex(RuntimeError, 'not drained'):
                     self.check()
                 self.runs[CENTRAL].pop()

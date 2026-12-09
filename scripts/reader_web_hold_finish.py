@@ -13,12 +13,14 @@ from . import reader_web_managed_review as managed
 from .reader_image_history_store import S3ClaimStore
 from .reader_stream_checkpoint_cas import ConditionalCheckpointStore
 from .reader_web_index_guard import S3Journal
+from .reader_web_managed_authority import reject_standalone_publication
 from .reader_web_profile_readback import record_hint
 
 
 def finish(resource, output):
     resource=handoff.parse_resource(resource)
     publication=json.loads((output/'publication.json').read_bytes())
+    reject_standalone_publication(publication)
     if resource[handoff.FIELD]!=publication.get(handoff.FIELD):raise ValueError('held publication owner digest differs')
     store=ConditionalCheckpointStore();client=store.store._client('vomebook'); claims=S3ClaimStore(client)
     proof=handoff.existing_apply_inputs(resource,claims)
@@ -33,10 +35,10 @@ def finish(resource, output):
         return active()
     with httpx.Client(follow_redirects=True,timeout=30) as client_http:
         result=batch.live(review,consumers,publication,client_http,workers=batch.PUBLIC_WEB_READERS)
-    result['retirement_hint']=record_hint(publication,review['rows'],guard=guard,hub=hub,claims=claims)
-    with (output/'web-batch-object-readback.json').open('xb') as f:f.write(v3.encode(result))
-    result=cleanup.cleanup(review,data,publication,result,store,hub,S3Journal(client),guard=guard)
-    with (output/'web-hold-cleanup.json').open('xb') as f:f.write(v3.encode(result))
+    batch.save_evidence(output/'web-batch-object-readback.json',result)
+    hint=record_hint(publication,review['rows'],guard=guard,hub=hub,claims=claims)
+    cleared=cleanup.cleanup(review,data,publication,result,store,hub,S3Journal(client),guard=guard)
+    batch.save_evidence(output/'web-hold-cleanup.json',cleared | {'retirement_hint':hint})
 
 
 def main():

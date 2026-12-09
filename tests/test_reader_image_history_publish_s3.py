@@ -2,6 +2,7 @@ import io
 import unittest
 from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from scripts.reader_image_history_publish_s3 import CATALOG, SIDECAR, LegacyRoots, Observed
 
@@ -54,13 +55,48 @@ class LegacyRootsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             LegacyRoots(c)
 
+    def test_both_root_guards_detect_loss_during_target_hash(self):
+        class Stream(io.BytesIO):
+            lost = False
+
+            def read(self, size):
+                block = super().read(size)
+                if block == b'':
+                    self.lost = True
+                return block
+
+        raw = b'new'
+        dg = sha256(raw).hexdigest()
+        lost = TimeoutError('write guard lost during target hash')
+        for path in (CATALOG, SIDECAR):
+            with self.subTest(path=path):
+                c, stream = Client(), Stream(raw)
+
+                def check():
+                    if stream.lost:
+                        self.assertEqual(stream.tell(), 0, 'write guard ran before rewind')
+                        raise lost
+
+                write_guard = Mock(side_effect=check)
+                roots = LegacyRoots(c, write_guard=write_guard)
+                with self.assertRaises(TimeoutError) as error:
+                    roots.put_once(path, stream, size=len(raw), digest=dg, parent_etag='"old"')
+                self.assertIs(error.exception, lost)
+                write_guard.assert_called_once_with()
+                self.assertEqual(c.requests, [])
+                self.assertEqual((c.raw, c.tag), (b'old', '"old"'))
+
     def test_lost_put_response_is_not_replayed(self):
         c = Client()
         c.lost = True
-        roots = LegacyRoots(c)
+        write_guard = Mock(return_value=None)
+        roots = LegacyRoots(c, write_guard=write_guard)
         dg = sha256(b'new').hexdigest()
-        with self.assertRaises(TimeoutError):
+        with self.assertRaisesRegex(TimeoutError, 'lost response after write'):
             roots.put_once(SIDECAR, io.BytesIO(b'new'), size=3, digest=dg, parent_etag='"old"')
         self.assertEqual([k for k, _ in c.requests], ['put'])
+        write_guard.side_effect = AssertionError('observation must not require the write guard')
         self.assertEqual(roots.observe(SIDECAR), Observed(dg, 3, '"new"'))
+        self.assertEqual([k for k, _ in c.requests], ['put', 'get'])
         self.assertEqual(c.requests[0][1]['ContentType'], 'application/gzip')
+        write_guard.assert_called_once_with()

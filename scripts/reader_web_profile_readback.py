@@ -8,11 +8,13 @@ from . import reader_gc_retirement as retirement
 from .reader_format_daily import GitHub
 from .reader_image_history_store import S3ClaimStore
 from .reader_web_batch_cli import PUBLIC_WEB_READERS, live
+from .reader_web_managed_authority import reject_standalone_publication
 from .reader_web_profile_publish import authority_scope, ordinary_writer
 from .publish_reader_v3 import ASSETS, CentralHubStore, current, encode
 
 
 def record_hint(publication, rows, *, guard, hub, claims):
+    reject_standalone_publication(publication)
     hint = publication.get('retirement_hint')
     if hint is None:
         return None
@@ -44,6 +46,7 @@ def record_hint(publication, rows, *, guard, hub, claims):
 def retention_evidence(result, *, publication_raw, consumer_raw, now=None):
     """Anchor the Web-only clock to completed object and dual-consumer readback."""
     published = json.loads(publication_raw)
+    reject_standalone_publication(published)
     consumers = json.loads(consumer_raw)
     n = published['changed_rows']
     if type(n) is int and n == 0:
@@ -77,7 +80,9 @@ def main():
     for name in ('publication','consumers','output'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--resource-json')
     a=p.parse_args(); publication_raw=a.publication.read_bytes(); consumer_raw=a.consumers.read_bytes()
-    result=json.loads(publication_raw); profile=result['profile']; n=result['changed_rows']
+    result = json.loads(publication_raw)
+    reject_standalone_publication(result)
+    profile = result['profile']; n = result['changed_rows']
     if type(n) is not int or n!=profile['converted'] or n!=len(profile['rows']):
         raise ValueError('profile readback scope differs')
     with httpx.Client(follow_redirects=True,timeout=30) as http:

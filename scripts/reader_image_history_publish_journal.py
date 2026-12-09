@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from typing import Callable
 
 from . import reader_image_history as history, reader_image_history_publish as publication
 from .reader_image_history_store import S3ClaimStore
@@ -48,10 +49,13 @@ def _decode(key, raw):
 
 
 class LegacyJournal:
-    def __init__(self, client):
+    """An optional write_guard raises to stop a PUT, without affecting reads."""
+
+    def __init__(self, client, *, write_guard: Callable[[], None] | None = None):
         if client is None:
             raise ValueError('explicit single-attempt S3 client required')
         self.transport = S3ClaimStore(client)
+        self._write_guard = write_guard
 
     def _read(self, key):
         raw, etag = self.transport._get(_path(key), maximum=MAX_RECORD)
@@ -64,7 +68,10 @@ class LegacyJournal:
         data = _encode(key, record)
         if record.state != 'catalog-permitted':
             raise ValueError('invalid initial legacy image publication stage')
-        return self.transport._put(_path(key), data, maximum=MAX_RECORD, IfNoneMatch='*')
+        path = _path(key)
+        if self._write_guard is not None:
+            self._write_guard()
+        return self.transport._put(path, data, maximum=MAX_RECORD, IfNoneMatch='*')
 
     def advance(self, key, expected, record):
         _encode(key, expected)
@@ -77,4 +84,7 @@ class LegacyJournal:
         actual, etag = self._read(key)
         if actual != expected:
             return False
-        return self.transport._put(_path(key), data, maximum=MAX_RECORD, IfMatch=etag)
+        path = _path(key)
+        if self._write_guard is not None:
+            self._write_guard()
+        return self.transport._put(path, data, maximum=MAX_RECORD, IfMatch=etag)

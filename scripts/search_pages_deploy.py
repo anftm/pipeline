@@ -74,16 +74,26 @@ def matching_run(runs: list, *, operation: str, not_before: str, expected_sha: s
     return run
 
 
+def _complete_runs(session, **filters) -> list:
+    """Require one complete page; a partial run inventory is not evidence of absence."""
+    response = session.get(f"{BASE}/actions/workflows/{WORKFLOW}/runs",
+                           params={"per_page": 100, **filters}, timeout=20)
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict) or not isinstance(body.get("workflow_runs"), list):
+        raise TypeError("invalid Pages workflow runs response")
+    if "next" in getattr(response, "links", {}):
+        raise ValueError("Pages run list is paginated; narrow the inspection window")
+    runs = body["workflow_runs"]
+    if type(body.get("total_count")) is not int or body["total_count"] != len(runs):
+        raise ValueError("Pages run list is incomplete")
+    return runs
+
+
 def assert_idle(session) -> None:
     """Never dispatch into a Pages queue whose ordering can cancel pending work."""
     for state in ("in_progress", "queued", "waiting", "pending", "requested"):
-        response = session.get(f"{BASE}/actions/workflows/{WORKFLOW}/runs",
-                               params={"per_page": 100, "status": state}, timeout=20)
-        response.raise_for_status()
-        body = response.json()
-        if not isinstance(body, dict) or not isinstance(body.get("workflow_runs"), list):
-            raise TypeError("invalid Pages workflow runs response")
-        if getattr(response, "links", {}).get("next") or body["workflow_runs"]:
+        if _complete_runs(session, status=state):
             raise ValueError("Pages deployment is active, queued or incomplete to inspect")
 
 
@@ -133,21 +143,12 @@ def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
 def inspect_runs(session, *, operation: str, not_before: str, expected_sha: str) -> dict | None:
     """Read a bounded run set; pagination or errors are unknown, never absent."""
     _timestamp(not_before)
-    response = session.get(f"{BASE}/actions/workflows/{WORKFLOW}/runs",
-                           params={"per_page": 100, "created": ">=" + not_before}, timeout=20)
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, dict) or not isinstance(body.get("workflow_runs"), list):
-        raise TypeError("invalid Pages workflow runs response")
-    if getattr(response, "links", {}).get("next"):
-        raise ValueError("Pages run list is paginated; narrow the inspection window")
-    return matching_run(body["workflow_runs"], operation=operation, not_before=not_before, expected_sha=expected_sha)
+    runs = _complete_runs(session, created=">=" + not_before)
+    return matching_run(runs, operation=operation, not_before=not_before, expected_sha=expected_sha)
 
 
-def dispatch(session, *, generation: str, operation: str, expected_sha: str) -> None:
-    """Send once after checking main and queue; these reads do not fence other writers."""
-    _generation(generation)
-    _operation(operation)
+def assert_dispatch_ready(session, *, expected_sha: str) -> None:
+    """Check the exact main revision and idle inventory; these reads are not a writer fence."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise ValueError("invalid expected Pages revision")
     response = session.get(f"{BASE}/branches/main", timeout=20)
@@ -156,6 +157,13 @@ def dispatch(session, *, generation: str, operation: str, expected_sha: str) -> 
     if not isinstance(body, dict) or not isinstance(body.get("commit"), dict) or body["commit"].get("sha") != expected_sha:
         raise ValueError("Pages main changed before dispatch")
     assert_idle(session)
+
+
+def dispatch(session, *, generation: str, operation: str, expected_sha: str) -> None:
+    """Send once, rechecking main and the queue before the POST."""
+    _generation(generation)
+    _operation(operation)
+    assert_dispatch_ready(session, expected_sha=expected_sha)
     response = session.post(f"{BASE}/actions/workflows/{WORKFLOW}/dispatches", timeout=25,
                             json={"ref": "main", "inputs": {"search_generation": generation,
                                                               "search_transition": operation}})

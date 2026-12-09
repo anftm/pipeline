@@ -591,24 +591,28 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertFalse(graph.ReferenceGraph(store).build()['graph_complete'])
 
     def test_fence_rejects_enabled_workflow_and_running_jobs_across_all_lanes(self):
+        path = '.github/workflows/pdf-account-worker.yml'
         def api(endpoint):
-            if '/actions/workflows' in endpoint:
-                return [{'workflows': [{'path': '.github/workflows/pdf-account-worker.yml',
-                                        'state': 'disabled_manually'}]}]
-            return [{'workflow_runs': []}]
+            if '/actions/workflows?' in endpoint:
+                return [{'total_count': 1, 'workflows': [{'id': 1, 'path': path, 'state': 'disabled_manually'}]}]
+            if '/actions/runs?status=' in endpoint:
+                return [{'total_count': 0, 'workflow_runs': []}]
+            raise AssertionError(endpoint)
         self.assertEqual(len(GitHubProducerFence(api).check()['repositories']), len(producer_repositories()))
         def enabled(endpoint):
             pages = api(endpoint)
-            if '/actions/workflows' in endpoint:
+            if '/actions/workflows?' in endpoint:
                 pages[0]['workflows'][0]['state'] = 'active'
             return pages
         with self.assertRaisesRegex(RuntimeError, 'not paused'):
             GitHubProducerFence(enabled).check()
         def running(endpoint):
             pages = api(endpoint)
-            if 'status=in_progress' in endpoint:
-                pages[0]['workflow_runs'] = [{'id': 1, 'path': '.github/workflows/pdf-account-worker.yml',
-                                              'status': 'in_progress'}]
+            if 'status=in_progress&' in endpoint:
+                repo = '/'.join(endpoint.split('/')[1:3])
+                pages[0].update(total_count=1, workflow_runs=[{'id': 7, 'workflow_id': 1, 'path': path,
+                                                               'status': 'in_progress', 'run_attempt': 1,
+                                                               'repository': {'full_name': repo}}])
             return pages
         with self.assertRaisesRegex(RuntimeError, 'not drained'):
             GitHubProducerFence(running).check()

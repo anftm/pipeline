@@ -523,6 +523,42 @@ class S3BucketStore:
             return raw
         return retry_s3(read)
 
+    def read_bounded_bytes(self, bucket: str, path: str, *, max_bytes: int) -> tuple[bytes, str | None]:
+        """Read a small object once, returning its bytes and ETag without caching."""
+        # This read returns its own validator; do not leave an older one cached.
+        self.__dict__.setdefault("read_etags", {}).pop((bucket, path), None)
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("invalid Reader S3 byte limit")
+        namespace, name = self._location(bucket)
+
+        def read():
+            response = self._client(namespace).get_object(Bucket=name, Key=path)
+            body = response["Body"]
+            try:
+                length = response.get("ContentLength")
+                if type(length) is int and length > max_bytes:
+                    raise ValueError("oversized Reader S3 object")
+                raw = bytearray()
+                while True:
+                    # Read one extra byte to distinguish an exact fit from oversize.
+                    chunk = body.read(max_bytes + 1 - len(raw))
+                    if not isinstance(chunk, bytes):
+                        raise ValueError("invalid Reader S3 object bytes")
+                    if not chunk:
+                        break
+                    if len(raw) + len(chunk) > max_bytes:
+                        raise ValueError("oversized Reader S3 object")
+                    raw.extend(chunk)
+                if type(length) is not int or length < 0:
+                    raise ValueError("Reader S3 object has no exact content length")
+                if len(raw) != length:
+                    raise OSError("short Reader S3 object read")
+            finally:
+                body.close()
+            return bytes(raw), response.get("ETag")
+
+        return retry_s3(read, attempts=1)
+
     def read_graph_json(self, bucket: str, path: str, parser=None):
         try:
             from .reader_gc_stream import graph_json

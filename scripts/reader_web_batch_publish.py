@@ -3,6 +3,7 @@ from tempfile import TemporaryFile
 from . import publish_reader_v3 as v3, reader_web_batch_indexes as indexes, reader_web_batch_plan as plan
 from . import reader_image_history_publish as legacy, reader_image_history_v3 as promote
 from . import reader_web_batch_review as review_module, reader_web_index_guard as index
+from . import reader_web_managed_authority as managed_authority
 from .reader_image_history_parent import CatalogParent
 from .reader_image_history_publish_journal import LegacyJournal
 from .reader_image_history_publish_s3 import LegacyRoots
@@ -24,9 +25,12 @@ def validate_legacy_plan(actual, reviewed):
 
 
 def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped, managed=False,
-        controller_guard=None, immutable_payload_guard=None):
+        controller_guard=None, immutable_payload_guard=None, authorize_pages=None):
     if phase not in {'apply','resume-index','resume-legacy','observe-v3'}:
         raise ValueError('explicit ten-web phase required')
+    standalone=managed and controller_guard is None
+    if standalone or authorize_pages is not None:
+        managed_authority.require_selected_artifact_contract()
     if managed:
         from . import reader_web_managed_review, reader_web_managed_pages
         review,data,parents,pairs=reader_web_managed_review.parse(blob,bundle_sha,review_sha)
@@ -41,6 +45,17 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
         raise ValueError('controller admission is restricted to fresh managed apply')
     if immutable_payload_guard is not None and controller_guard is None:
         raise ValueError('immutable payload guard requires managed controller admission')
+    if standalone != (authorize_pages is not None) or (standalone and (
+            phase!='apply' or external_writers_stopped is not True)):
+        raise ValueError('Pages owner admission requires fresh fenced managed apply')
+    pages_guard=None
+
+    def admitted():
+        if pages_guard is None or pages_guard() is not True:
+            raise RuntimeError('exact Pages operator admission is absent')
+        return True
+
+    write_guard=admitted if standalone else None
     hub=v3.CentralHubStore()
     hold_proof=None
     if managed:
@@ -65,11 +80,12 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
         return True
     window()
     if managed and phase!='observe-v3':
-        pages=reader_web_managed_pages.current(review['parent_pointer'],expected=proof['pages'])
+        pages=reader_web_managed_pages.current(review['parent_pointer'],expected=proof['pages'],standalone=standalone)
         if hold_proof is not None:
             hold_live.prove(review,data,parents,hub,pages,prior=hold_proof)
     cps=ConditionalCheckpointStore();s3=cps.store;client=s3._client('vomebook')
-    transport=LegacyRoots(client);journal=LegacyJournal(client);claims=S3ClaimStore(client)
+    transport=LegacyRoots(client,write_guard=write_guard)
+    journal=LegacyJournal(client,write_guard=write_guard);claims=S3ClaimStore(client)
     pointers=ConditionalPageStore(hub,s3=s3)
     cat_parent=legacy.Version(**proof['catalog']);side_parent=legacy.Version(**proof['sidecar'])
     before=data['sidecar-before.gz'];after=data['sidecar-after.gz'];ptr=data['pointer.json'];successor=review['target_pointer']
@@ -91,7 +107,9 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
         except FileNotFoundError:
             if phase!='apply' or raw is None:raise
             if guard() is not True:raise RuntimeError('immutable Web staging guard is absent')
-            immutable_creator(client)(path,raw,mime);found=s3.read_bytes(B,path)
+            create=immutable_creator(client, before_put=admitted) if standalone else immutable_creator(client)
+            create(path,raw,mime)
+            found=s3.read_bytes(B,path)
         if ((raw is not None and found!=raw) or (digest is not None and plan.digest(found)!=digest)
             or (length is not None and len(found)!=length) or hub.read_bytes(B,path)!=found):
             raise ValueError('exact batch asset protection bytes differ: '+path)
@@ -134,7 +152,17 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
         for row in review['rows']:
             old=row['old'];protect_input(old['object'],digest=old['sha256'],length=old['bytes'])
             protect_input(old['manifest'],digest=row['old_manifest_sha256'])
-        if phase=='apply' and managed:archive.stage(catalog_parent,guard=window)
+        # All expensive read-only validation is finished. Reserve the Pages
+        # request while this exact parent is live, then recheck its run at
+        # each existing write boundary. No Reader bodies or roots are written
+        # before this handshake in the managed workflow.
+        if standalone:
+            pages_guard=authorize_pages(review,proof)
+            if not callable(pages_guard) or window() is not True:
+                raise RuntimeError('managed Pages authorization did not establish a writer guard')
+            admitted()
+        if phase=='apply' and managed:
+            archive.stage(catalog_parent,guard=lambda: window() and (not standalone or admitted()))
         # Only this loop creates content-addressed, unpublished payloads.
         # The first missing payload triggers a full scan; leave staging with
         # a fresh boundary check even when retention/snapshot already exist.
@@ -164,7 +192,7 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
                     raise RuntimeError('exact canonical batch permit missing: '+ext)
         if phase in {'apply','resume-index'}:
             if managed:
-                reader_web_managed_pages.current(review['parent_pointer'],expected=proof['pages'])
+                reader_web_managed_pages.current(review['parent_pointer'],expected=proof['pages'],standalone=standalone)
                 if hold_proof is not None:
                     hold_live.pins(hub,review['parent_pointer'],hold_search,hold_proof['space_commit'])
             def before_indexes():
@@ -174,7 +202,8 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
                         and pointers.read_for_update(B,legacy.SIDECAR)==(before,side_parent.etag)
                         and hub.read_bytes(B,legacy.SIDECAR)==before)
             outcomes=indexes.canonical_set(checkpoints=cps,journal=index_journal,hub=hub,parents=parents,pairs=pairs,
-                       operation=review['operation'],etags=proof['index_etags'],prerequisites=prereq,guard=before_indexes,recover=phase!='apply',managed=managed)
+                       operation=review['operation'],etags=proof['index_etags'],prerequisites=prereq,guard=before_indexes,
+                       recover=phase!='apply',managed=managed,write_guard=write_guard)
         else:outcomes={e:'observed' for e in targets}
         def legacy_guard(_):
             if protected() is not True:return False
@@ -204,9 +233,12 @@ def run(blob, bundle_sha, review_sha, proof, *, phase, external_writers_stopped,
             o=moved[key];h=client.head_object(Bucket='reader-assets-v2',Key=path)
             if (h.get('ContentLength'),h.get('ETag'))!=(o.size,o.etag):raise RuntimeError('legacy successor ETag drifted')
         return True
-    result=promote.promote_route(store=PointerStore(hub,s3,promotion_guard,ptr),client=client,
+    # The interval for authorizing writes ends at the pointer CAS. The v3
+    # adapter must remain able to observe the exact target even if Pages
+    # immediately leaves its wait step, or the response to the PUT is lost.
+    result=promote.promote_route(store=PointerStore(hub,s3,promotion_guard,ptr,write_guard=write_guard),client=client,
              parent_raw=ptr,target_pointer=successor,canonical_sha256=plan.digest(after),legacy_seal=moved['seal'],
-             guard=promotion_guard,observe_only=phase=='observe-v3',permit_kind='reader-web-v3-permit')
+             guard=promotion_guard,observe_only=phase=='observe-v3',permit_kind='reader-web-v3-permit',write_guard=write_guard)
     result={**result,'applied':True,'canonical':outcomes,'changed_rows':len(pairs),'retention_root':pin,
             'retirement_hint':meta['retirement_hint'],'objects_deleted':False,'pages_pending':True,'deleted_objects':0}
     if hold_proof is not None:

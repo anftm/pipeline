@@ -1,7 +1,8 @@
 """Durable promotion intents do not infer deployment, recovery, or writer fencing."""
 import hashlib
+import io
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from scripts import search_snapshot
 from scripts import search_transition as tx
@@ -673,6 +674,107 @@ class SearchTransitionTests(unittest.TestCase):
             s3.create_receipt(f"published/transitions/{T1}/receipts/{A}.json", b"wrong")
         with self.assertRaises(ValueError):
             s3.read_receipt("published/current.json")
+
+
+class S3TransitionReadTests(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.backing = tx.S3BucketStore.__new__(tx.S3BucketStore)
+        self.backing._client = Mock(return_value=self.client)
+        self.ref = (tx.BUCKET, tx.HEAD_KEY)
+        self.backing.read_etags = {self.ref: '"prior"'}
+        self.s3 = tx.S3TransitionStore(self.backing)
+
+    def response(self, raw, **metadata):
+        body = Mock(wraps=io.BytesIO(raw))
+        self.client.get_object.return_value = {"Body": body, **metadata}
+        return body
+
+    def assert_one_get(self, body=None, *, key=tx.HEAD_KEY):
+        self.assertEqual(self.client.method_calls, [call.get_object(Bucket="search-data-v1", Key=key)])
+        if body is not None:
+            body.close.assert_called_once_with()
+
+    def test_head_pairs_bytes_with_etag_from_the_same_get(self):
+        raw = search_snapshot.canonical({"version": 1, "kind": "search-transition-head", "sequence": 0,
+                                         "record": A, "transition": T1})
+        body = self.response(raw, ContentLength=len(raw), ETag='"current"')
+        observed = self.s3.read_head()
+        self.assertEqual(observed, (raw, '"current"'))
+        self.assert_one_get(body)
+        self.s3.write_head(*observed)
+        self.client.put_object.assert_called_once_with(Bucket="search-data-v1", Key=tx.HEAD_KEY, Body=raw,
+                                                       ContentType="application/json", IfMatch='"current"')
+
+    def test_declared_oversize_closes_without_reading(self):
+        body = self.response(b"", ContentLength=tx.MAX_JSON + 1, ETag='"current"')
+        with self.assertRaisesRegex(ValueError, "oversized Reader S3 object"):
+            self.s3.read_head()
+        body.read.assert_not_called()
+        self.assert_one_get(body)
+        self.assertNotIn(self.ref, self.backing.read_etags)
+
+    def test_streamed_oversize_stops_at_cap_plus_one_even_with_bad_length(self):
+        for metadata in ({}, {"ContentLength": 1}):
+            with self.subTest(metadata=metadata):
+                self.client.reset_mock()
+                self.backing.read_etags[self.ref] = '"prior"'
+                body = self.response(b"x" * (tx.MAX_JSON + 2), ETag='"current"', **metadata)
+                with self.assertRaisesRegex(ValueError, "oversized Reader S3 object"):
+                    self.s3.read_head()
+                body.read.assert_called_once_with(tx.MAX_JSON + 1)
+                self.assert_one_get(body)
+                self.assertNotIn(self.ref, self.backing.read_etags)
+
+    def test_accepts_exact_cap_even_with_partial_reads(self):
+        raw = b"x" * tx.MAX_JSON
+        key = f"{tx.RECORD_ROOT}{T1}/{hashlib.sha256(raw).hexdigest()}.json"
+        body = self.response(raw, ContentLength=len(raw))
+        body.read.side_effect = [raw[:32], raw[32:], b""]
+        self.assertEqual(self.s3.read_record(key), raw)
+        self.assertEqual(body.read.call_args_list, [call(tx.MAX_JSON + 1), call(tx.MAX_JSON + 1 - 32), call(1)])
+        self.assert_one_get(body, key=key)
+
+    def test_invalid_lengths_fail_closed_even_with_small_bodies(self):
+        for metadata, error, message in (({}, ValueError, "no exact content length"),
+                                         ({"ContentLength": 3}, OSError, "short Reader S3 object read")):
+            with self.subTest(metadata=metadata):
+                self.client.reset_mock()
+                self.backing.read_etags[self.ref] = '"prior"'
+                body = self.response(b"{}", ETag='"current"', **metadata)
+                with self.assertRaisesRegex(error, message):
+                    self.s3.read_head()
+                self.assert_one_get(body)
+                self.assertNotIn(self.ref, self.backing.read_etags)
+
+    def test_missing_head_clears_prior_etag_and_stays_missing(self):
+        from botocore.exceptions import ClientError
+
+        self.client.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        self.assertEqual(self.s3.read_head(), (None, None))
+        self.assert_one_get()
+        self.assertNotIn(self.ref, self.backing.read_etags)
+
+    def test_head_rejects_missing_or_weak_response_etag(self):
+        for metadata in ({}, {"ETag": 'W/"weak"'}):
+            with self.subTest(metadata=metadata):
+                self.client.reset_mock()
+                self.backing.read_etags[self.ref] = '"prior"'
+                body = self.response(b"{}", ContentLength=2, **metadata)
+                with self.assertRaisesRegex(ValueError, "strong S3 ETag"):
+                    self.s3.read_head()
+                self.assert_one_get(body)
+                self.assertNotIn(self.ref, self.backing.read_etags)
+
+    def test_stream_failure_closes_without_retry_or_validator(self):
+        body = self.response(b"", ContentLength=2, ETag='"current"')
+        body.read.side_effect = OSError("stream interrupted")
+        with patch("scripts.reader_bucket_store.time.sleep") as sleep:
+            with self.assertRaisesRegex(OSError, "stream interrupted"):
+                self.s3.read_head()
+        self.assert_one_get(body)
+        self.assertNotIn(self.ref, self.backing.read_etags)
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":
