@@ -605,6 +605,11 @@ class StandaloneEffectivePagesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid Pages deployment status ID'):
             f.prove()
 
+    def test_historical_waiting_deployment_status_is_accepted_before_the_success(self):
+        f = FakeEffectivePages()
+        f.routes['/deployments/90/statuses'] = ([f.status, f.status | {'id': 801, 'state': 'waiting'}], False)
+        self.assertEqual(f.prove()['deployment'], 90)
+
     def test_observations_reject_ref_effective_deployment_and_public_movement(self):
         for change in ('ref', 'deployment', 'status', 'receipt', 'manifest_version', 'manifest_generation', 'event'):
             f = FakeEffectivePages()

@@ -95,7 +95,7 @@ def _effective_deployment(api, standalone):
                 ids = set()
                 for status in statuses:
                     _require(isinstance(status, dict) and status.get('state') in
-                             ('success', 'failure', 'error', 'inactive', 'queued', 'pending', 'in_progress')
+                             ('success', 'failure', 'error', 'inactive', 'queued', 'pending', 'in_progress', 'waiting')
                              and status.get('deployment_url', API + path) == API + path,
                              'invalid Pages deployment status association')
                     if 'id' in status:
