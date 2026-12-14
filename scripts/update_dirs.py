@@ -11,11 +11,11 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 
 try:
-    from scripts.search_source_registry import SOURCES
+    from scripts.search_source_registry import MZDBL, REVISION, SOURCES
 except ModuleNotFoundError as error:
     if error.name != 'scripts':
         raise
-    from search_source_registry import SOURCES
+    from search_source_registry import MZDBL, REVISION, SOURCES
 
 REPOS = [f'datasets/{name}' for name in SOURCES]
 
@@ -72,6 +72,15 @@ def process_repo(repo_path, clone_url=None):
     result = run_cmd(["git", "ls-remote", clone_url, "HEAD"])
     if result.returncode != 0:
         print(f"  ls-remote 失败: {result.stderr.strip()}")
+        return None
+
+    if repo_path == f"datasets/{MZDBL}":
+        # The search build lists the pinned tree; this source has no catalogue writer.
+        fields = result.stdout.split()
+        if len(fields) == 2 and fields[1] == "HEAD" and REVISION.fullmatch(fields[0]):
+            print(f"  已确认只读来源版本: {fields[0]}")
+            return fields[0]
+        print("  无法确认只读来源版本")
         return None
 
     with tempfile.TemporaryDirectory() as tmpdir:

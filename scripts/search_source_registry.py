@@ -7,13 +7,19 @@ PREVIOUS_SOURCES = (
     'VoiceOfML/A-Historical-Learning-Data', 'VoiceOfML/MLMRL-Hub', 'VoiceOfML/Omnibus',
     'VoiceOfML/Marxists-Library',
 )
-ADDED_SOURCES = ('VoiceOfML/Scan-m', 'VoiceOfML/MZDBL-Library')
+MZDBL = 'VoiceOfML/MZDBL-Library'
+ADDED_SOURCES = ('VoiceOfML/Scan-m', MZDBL)
 SOURCES = PREVIOUS_SOURCES + ADDED_SOURCES
 REVISION = re.compile(r'[a-f0-9]{40}\Z')
 
 
+def valid_revisions(value, expected):
+    return (isinstance(value, dict) and set(value) == set(expected)
+            and all(isinstance(sha, str) and REVISION.fullmatch(sha) for sha in value.values()))
+
+
 def accepts_baseline(value, expected):
-    if not isinstance(value, dict) or not all(isinstance(v,str) and REVISION.fullmatch(v) for v in value.values()):
-        return False
-    keys, wanted = set(value), set(expected)
-    return keys == wanted or (wanted == set(SOURCES) and keys == set(PREVIOUS_SOURCES))
+    """Allow the exact ten-source parent only when reading a published baseline."""
+    return valid_revisions(value, expected) or (
+        set(expected) == set(SOURCES) and valid_revisions(value, PREVIOUS_SOURCES)
+    )

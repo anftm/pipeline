@@ -2,16 +2,17 @@
 import json
 import os
 from . import fetch_and_parse as fetch, search_daily as daily
+from .search_source_registry import accepts_baseline, valid_revisions
 
 
 def inspect(*, observe=daily.inspect_published, revision=fetch.get_repo_sha, token=None):
     before=observe()
     revisions=before.get('source_revisions')
-    if not fetch.accepts_baseline(revisions, fetch.REPOS):
+    if not accepts_baseline(revisions, fetch.REPOS):
         raise ValueError('published source revision set is incomplete')
     token=os.environ.get('HF_TOKEN','') if token is None else token
     heads={repo:revision(repo,token) for repo in fetch.REPOS}
-    if not fetch.accepts_baseline(heads, fetch.REPOS):
+    if not valid_revisions(heads, fetch.REPOS):
         raise ValueError('source head identity unavailable')
     after=observe()
     if before!=after:raise ValueError('published generation changed during source check')

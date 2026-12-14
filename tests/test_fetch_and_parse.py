@@ -189,6 +189,8 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "FOLDER_BROWSER_FILE", root / "browser.json"), \
                     patch.object(self.module, "get_repo_sha", return_value="b" * 40), \
                     patch.object(self.module, "http_get_text", return_value="Book.docx\n"), \
+                    patch.object(self.module, "mzdbl_records", return_value=[
+                        self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                     patch.object(self.module, "batch_get_sizes", return_value={}), \
                     patch.object(self.module.time, "sleep"), \
                     patch.dict(os.environ, {"SEARCH_BASELINE_FILE": str(baseline),
@@ -233,6 +235,8 @@ class FetchAndParseTests(unittest.TestCase):
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
+                 patch.object(self.module, "mzdbl_records", return_value=[
+                     self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                  patch.object(self.module, "tree_records", return_value=[]), \
                  patch.object(self.module, "batch_get_sizes", return_value={}), \
                  patch.dict(os.environ, {"FORCE_SYNC": "true"}, clear=True):
@@ -253,13 +257,16 @@ class FetchAndParseTests(unittest.TestCase):
 
             def get_text(url, _token):
                 # Only the broken catalogue repo 404s; others still use text.
-                return "" if self.module.REPOS[-1] in url else "A docx\n"
+                return "" if self.module.REPOS[0] in url else "A docx\n"
 
             with patch.object(self.module, "STATE_FILE", state_file), \
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
+                 patch.object(self.module, "mzdbl_records", return_value=[
+                     self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                  patch.object(self.module, "http_get_json_page", return_value=(tree, "")), \
+                 patch.object(self.module.time, "sleep"), \
                  patch.object(self.module, "batch_get_sizes", return_value={}), \
                   patch.object(self.module, "OUTPUT_DIR", temporary_path), \
                   patch.object(self.module, "FOLDER_TREE_FILE", temporary_path / "folder_tree.json"), \
@@ -295,6 +302,8 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "FOLDER_BROWSER_FILE", temporary_path / "folder_browser.json"), \
                     patch.object(self.module, "get_repo_sha", return_value="captured-sha"), \
                     patch.object(self.module, "http_get_text", side_effect=get_text), \
+                    patch.object(self.module, "mzdbl_records", return_value=[
+                        self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                     patch.object(self.module, "batch_get_sizes", side_effect=get_sizes), \
                     patch.object(self.module.time, "sleep"), \
                     patch.dict(os.environ, {"FORCE_SYNC": "true"}, clear=True):

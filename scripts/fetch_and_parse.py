@@ -25,11 +25,11 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from scripts.search_source_registry import SOURCES, accepts_baseline
+    from scripts.search_source_registry import MZDBL, REVISION, SOURCES, accepts_baseline, valid_revisions
 except ModuleNotFoundError as error:
     if error.name != 'scripts':
         raise
-    from search_source_registry import SOURCES, accepts_baseline
+    from search_source_registry import MZDBL, REVISION, SOURCES, accepts_baseline, valid_revisions
 
 # ═══════════════════════════════════════════════════════════
 # 配置
@@ -332,6 +332,46 @@ def http_get_json_page(url: str, token: str = "") -> tuple[object, str]:
     return data, match.group(1) if match else ""
 
 
+def mzdbl_records(revision: str, token: str) -> list[dict] | None:
+    """Read pinned root Markdown metadata, or return None on an incomplete read."""
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        return None
+    root = f"{API_DATASETS}/{MZDBL}/tree/{revision}"
+    url = f"{root}?recursive=false&limit=1000"
+    records, seen_pages, seen_paths = [], set(), set()
+    metadata = {"readme", "license", "notice", "changelog", "contributing", "code_of_conduct", "security"}
+    while url:
+        page_root, _, query = url.partition("?")
+        query = urllib.parse.parse_qs(query)
+        if (page_root != root or url in seen_pages
+                or query.get("recursive", ["false"]) != ["false"]):
+            return None
+        seen_pages.add(url)
+        data, next_url = http_get_json_page(url, token)
+        if not isinstance(data, list):
+            return None
+        for item in data:
+            if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                    or item.get("type") not in ("file", "directory")):
+                return None
+            path = item["path"]
+            stem, _, extension = path.rpartition(".")
+            folded_stem = stem.casefold()
+            if (item.get("type") != "file" or not stem or "/" in path or path.startswith(".")
+                    or extension.lower() not in {"md", "markdown"}
+                    or folded_stem in metadata or folded_stem.startswith("readme.")):
+                continue
+            size = item.get("size")
+            if path in seen_paths or type(size) is not int or size < 0:
+                return None
+            seen_paths.add(path)
+            # Exact suffix casing is needed to reconstruct the HF download path.
+            records.append({"Repo": MZDBL, "File": stem, "Extension": extension, "Folder": [],
+                            "Size": size, "HasTxt": False})
+        url = urllib.parse.urljoin(url, next_url) if next_url else ""
+    return records
+
+
 def tree_records(repo: str, revision: str, token: str) -> list[dict]:
     """Rebuild catalogue records from the Hub file tree.
 
@@ -439,14 +479,17 @@ def get_repo_sha(repo: str, token: str) -> str:
 
     HF API 被限流时，解析默认分支目录文件的响应头。该响应由同一
     revision 提供，仍然能保证后续目录下载使用已确认的 commit。
-    返回空字符串表示获取失败。
+    MZDBL 仅通过仓库元数据确认版本。返回空字符串表示获取失败。
     """
     url = f"{API_DATASETS}/{repo}"
+    if repo == MZDBL:
+        url += "?expand=sha"
     data = http_get_json(url, token)
-    if isinstance(data, dict):
-        sha = data.get("sha", "")
-        if sha:
-            return sha
+    sha = data.get("sha", "") if isinstance(data, dict) else ""
+    if repo == MZDBL:
+        return sha if isinstance(sha, str) and REVISION.fullmatch(sha) else ""
+    if sha:
+        return sha
 
     fallback_url = (
         f"{RAW_BASE}/{repo}/resolve/main/"
@@ -572,9 +615,7 @@ def main():
     if verified_file:
         try:
             verified_revisions = json.loads(Path(verified_file).read_text(encoding="utf-8"))
-            if (not isinstance(verified_revisions, dict) or set(verified_revisions) != set(REPOS)
-                    or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
-                           for sha in verified_revisions.values())):
+            if not valid_revisions(verified_revisions, REPOS):
                 raise ValueError("invalid directory revision snapshot")
         except (OSError, ValueError, UnicodeError) as error:
             print(f"❌ 无法读取已验证的目录版本: {error}")
@@ -643,10 +684,8 @@ def main():
         print("\n❌ 无法确认全部来源版本，停止同步: " + ", ".join(failed_repos))
         return 1
 
-    data_changed = bool(changed_repos) or force_sync
-    write_action_output("data_changed", "true" if data_changed else "false")
-
-    if not data_changed:
+    if not changed_repos and not force_sync:
+        write_action_output("data_changed", "false")
         print("\n✅ 所有仓库无变更，跳过生成。")
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(
@@ -655,12 +694,21 @@ def main():
         )
         return 0
 
+    articles = []
+    if MZDBL in new_state:
+        articles = mzdbl_records(new_state[MZDBL], token)
+        if articles is None:
+            print(f"❌ {MZDBL} pinned root tree is unreadable or incomplete")
+            write_action_output("data_changed", "false")
+            return 1
+
+    write_action_output("data_changed", "true")
     if force_sync and not changed_repos:
         print("\n🔄 已要求强制同步，重新生成当前数据...")
     else:
         print(f"\n🔄 {len(changed_repos)} 个仓库有变更，开始重新生成...")
 
-    # ── 4. 拉取 txt 并解析 ─────────────────────────────
+    # ── 4. 读取固定版本的来源目录 ─────────────────────────
     all_records = []
     failed_catalogs = []
 
@@ -673,8 +721,8 @@ def main():
         print(f"   📄 下载: {txt_url}")
         txt_content = http_get_text(txt_url, token)
         if not txt_content:
-            if verified_revisions is not None:
-                print("   ❌ 已验证版本的目录无法读取，停止同步")
+            if repo == MZDBL or verified_revisions is not None:
+                print("   ❌ 固定版本的目录无法读取，停止同步")
                 failed_catalogs.append(repo)
                 continue
             print("   ⚠ 目录文件缺失，改用仓库文件树重建")
@@ -700,6 +748,10 @@ def main():
                 rel_path = build_relative_path(rec)
                 all_paths.append(rel_path)
 
+        if repo == MZDBL and not repo_records:
+            print("   ❌ MZDBL base catalogue has no readable records")
+            failed_catalogs.append(repo)
+            continue
         print(f"   ✅ 解析到 {len(repo_records)} 条记录")
 
         # 3. 批量获取大小
@@ -725,6 +777,10 @@ def main():
         print(f"   ✅ 补全了 {filled} 个文件的大小")
 
         all_records.extend(repo_records)
+        if repo == MZDBL:
+            # Keep the existing catalogue intact; the pinned tree only supplies missing articles.
+            listed = set(all_paths)
+            all_records.extend(article for article in articles if build_relative_path(article) not in listed)
         time.sleep(0.5)
     if failed_catalogs:
         print("\n❌ 无法生成完整搜索数据: " + ", ".join(failed_catalogs))
