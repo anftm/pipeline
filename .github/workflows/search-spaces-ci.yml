@@ -34,7 +34,7 @@ jobs:
                "data/initial/sources/CCRD.json","data/initial/sources/CW.json",
                "data/sidebar/global.json","data/sidebar/manifest.json",
                "data/sidebar/sources/CCRD.json","data/sidebar/sources/CW.json",
-               "tests/test_search.py","app.py","build_fulltext_db.py","ocr_release.py",
+               "tests/__init__.py","tests/test_search.py","app.py","build_fulltext_db.py","ocr_release.py",
                "Dockerfile","start.sh","requirements.txt","requirements-test.txt"]
             test: python3 -B -m unittest -v tests.test_search.FrontendContractTests
           - name: BHA
@@ -64,20 +64,40 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           from pathlib import Path
           from urllib.parse import quote
           from urllib.request import Request, urlopen
 
+          def fetch(url):
+              request = Request(url, headers={"User-Agent": "vomebook-search-spaces-ci"})
+              with urlopen(request, timeout=120) as response:
+                  return response.read()
+
           root = Path("space")
           repo = os.environ["SPACE_REPO"]
           files = json.loads(os.environ["SPACE_FILES"])
+          revision = "main"
+          if repo == "vomebook/Search":
+              # Roll with main, but use one revision for discovery and all downloads.
+              api = f"https://huggingface.co/api/spaces/{repo}/revision/main"
+              info = json.loads(fetch(f"{api}?expand%5B%5D=sha&expand%5B%5D=siblings"))
+              revision = info["sha"]
+              if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                  raise ValueError("invalid CCRD main revision")
+              names = {entry["rfilename"] for entry in info["siblings"]}
+              raw_helpers = {"prepare_raw_snapshot.py", "corpus_archive.py"}
+              # The incumbent has neither; any snapshot tree must provide both.
+              if names & (raw_helpers | {"data/raw-release.json"}):
+                  if not raw_helpers <= names:
+                      raise ValueError("incomplete CCRD raw snapshot helpers")
+                  files.extend(sorted(raw_helpers))
+              print(f"CCRD rolling revision: {revision}")
           for name in files:
               target = root / name
               target.parent.mkdir(parents=True, exist_ok=True)
-              url = f"https://huggingface.co/spaces/{repo}/resolve/main/{quote(name, safe='/')}?download=true"
-              request = Request(url, headers={"User-Agent": "vomebook-search-spaces-ci"})
-              with urlopen(request, timeout=120) as response:
-                  target.write_bytes(response.read())
+              url = f"https://huggingface.co/spaces/{repo}/resolve/{revision}/{quote(name, safe='/')}?download=true"
+              target.write_bytes(fetch(url))
           PY
       - name: Install test dependencies
         working-directory: space

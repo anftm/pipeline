@@ -34,6 +34,53 @@ class S3NotFound(FileNotFoundError):
 GRAPH_JSON_CACHE_FORMAT = 'graph-json-v2'
 
 
+def _validate_expected_bytes(expected_bytes: int | None) -> None:
+    if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes <= 0):
+        raise ValueError('expected_bytes must be a positive int')
+
+
+def _identity_encoding(value) -> bool:
+    return isinstance(value, str) and value.strip().lower() == 'identity'
+
+
+def _check_exact_digest_response(status, headers, expected_bytes: int) -> None:
+    headers = {name.lower(): value for name, value in headers.items()}
+    if (status != 200 or 'content-range' in headers
+            or not _identity_encoding(headers.get('content-encoding', 'identity'))
+            # Chunked transfer framing does not encode the object bytes.
+            or headers.get('transfer-encoding', 'chunked').strip().lower() != 'chunked'
+            or headers.get('content-type', '').split(';', 1)[0].strip().lower() == 'multipart/byteranges'):
+        raise ValueError('Reader digest requires a full unencoded HTTP 200 GET')
+    if 'content-length' in headers:
+        length = headers['content-length']
+        if not isinstance(length, str) or not re.fullmatch(r'[0-9]+', length) or int(length) != expected_bytes:
+            raise ValueError('Reader digest Content-Length disagrees with expected_bytes')
+
+
+def _exact_digest(chunks, expected_bytes: int) -> str:
+    import hashlib
+    value = hashlib.sha256()
+    remaining = expected_bytes
+    for chunk in chunks:
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise ValueError('Reader digest body exceeds expected_bytes')
+        value.update(chunk)
+    if remaining:
+        raise ValueError('Reader digest body is shorter than expected_bytes')
+    return value.hexdigest()
+
+
+def _s3_digest_chunks(body, remaining: int):
+    # Probe for EOF without requesting more than one byte beyond the bound.
+    while True:
+        chunk = body.read(min(1024 * 1024, remaining + 1))
+        if chunk == b'':
+            return
+        remaining -= len(chunk)
+        yield chunk
+
+
 def resolver_retry_delay(error: BaseException, attempt: int) -> int:
     """Use HF's explicit reset countdown, including the response-body form."""
     response = getattr(error, "response", None)
@@ -44,7 +91,13 @@ def resolver_retry_delay(error: BaseException, attempt: int) -> int:
             return min(300, max(1, int(float(retry_after))))
         except (OverflowError, TypeError, ValueError):
             pass
-    details = f"{error} {getattr(response, 'text', '')}"
+    from httpx import ResponseNotRead
+    try:
+        body = getattr(response, 'text', '')
+    except ResponseNotRead:
+        # Exact streaming reads never load an error response just for a retry hint.
+        body = ''
+    details = f"{error} {body}"
     match = re.search(r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s+seconds\b", details, re.IGNORECASE)
     if match:
         return min(300, max(1, int(float(match.group(1)))))
@@ -152,17 +205,29 @@ class HubBucketStore:
                 return parser(response.iter_bytes(), path.endswith(".gz"))
         return retry_read(read)
 
-    def digest(self, bucket: str, path: str) -> str:
+    def digest(self, bucket: str, path: str, *, expected_bytes: int | None = None) -> str:
+        """Hash the object; expected_bytes opts into an exact, unencoded GET."""
         import hashlib
         from huggingface_hub.utils import get_session, hf_raise_for_status
+        _validate_expected_bytes(expected_bytes)
         token = self.token(bucket)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        if expected_bytes is not None:
+            headers.update({'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'})
+
         def read_digest():
-            digest = hashlib.sha256()
             self.pace_resolver()
             with get_session().stream("GET", f"https://huggingface.co/buckets/{bucket}/resolve/{quote(path, safe='/')}",
-                    headers={"Authorization": f"Bearer {token}"} if token else {},
-                    follow_redirects=True, timeout=120) as response:
+                    headers=headers, follow_redirects=True, timeout=120) as response:
+                if expected_bytes is not None:
+                    # Preserve HTTP errors for retry_read without using the Hub
+                    # status helper, which may read/decode an error body.
+                    if response.status_code >= 400:
+                        response.raise_for_status()
+                    _check_exact_digest_response(response.status_code, response.headers, expected_bytes)
+                    return _exact_digest(response.iter_raw(), expected_bytes)
                 hf_raise_for_status(response)
+                digest = hashlib.sha256()
                 for chunk in response.iter_bytes():
                     digest.update(chunk)
             return digest.hexdigest()
@@ -598,13 +663,28 @@ class S3BucketStore:
             return result
         return retry_s3(read)
 
-    def digest(self, bucket: str, path: str) -> str:
+    def digest(self, bucket: str, path: str, *, expected_bytes: int | None = None) -> str:
+        """Hash the object; expected_bytes opts into an exact, unencoded GET."""
         import hashlib
+        _validate_expected_bytes(expected_bytes)
         namespace, name = self._location(bucket)
         def read():
             response = self._client(namespace).get_object(Bucket=name, Key=path)
-            body, value, size = response["Body"], hashlib.sha256(), 0
+            body = response["Body"]
             try:
+                if expected_bytes is not None:
+                    metadata = response.get('ResponseMetadata', {})
+                    _check_exact_digest_response(metadata.get('HTTPStatusCode'), metadata.get('HTTPHeaders', {}),
+                                                 expected_bytes)
+                    if ('ContentRange' in response
+                            or not _identity_encoding(response.get('ContentEncoding', 'identity'))):
+                        raise ValueError('Reader S3 digest requires a full unencoded GET')
+                    if 'ContentLength' in response:
+                        length = response['ContentLength']
+                        if type(length) is not int or length != expected_bytes:
+                            raise ValueError('Reader S3 digest ContentLength disagrees with expected_bytes')
+                    return _exact_digest(_s3_digest_chunks(body, expected_bytes), expected_bytes)
+                value, size = hashlib.sha256(), 0
                 for chunk in iter(lambda: body.read(1024 * 1024), b""):
                     value.update(chunk)
                     size += len(chunk)

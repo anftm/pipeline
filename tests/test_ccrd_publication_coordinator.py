@@ -1,7 +1,8 @@
 """Recovery orchestration uses durable intents and independently observed bytes."""
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import ccrd_lifecycle
 from scripts import ccrd_publication_coordinator as coord
@@ -10,6 +11,7 @@ from tests.test_ccrd_activation_recovery import RecoveryTests
 from tests.test_ccrd_metadata_patch import NEW
 from tests.test_ccrd_pointer_transition import PointerMemory
 from tests.test_ccrd_space_activation import NEW_REV
+from tests.test_ccrd_stage_manifest import ManifestMemoryStore
 from tests.test_ccrd_transaction import MemoryStore
 
 
@@ -101,6 +103,51 @@ class CoordinatorTests(RecoveryTests):
         self.assertEqual(observed['status'], 'parent')
         self.assertFalse(observed['journal_advanced'])
         self.assertEqual(tx.load(journal).record['state'], 'space-claimed')
+
+    def test_resumed_space_helper_rechecks_immutable_parent_before_claim_and_commit(self):
+        parent_store = ManifestMemoryStore(self.pointer)
+        parent_store.generation = self.manifest_parent_generation()
+        args = {'candidate_plan': self.plan_value, 'description': self.description, 'api': self.api,
+                'staging_store': self.store, 'capture': self.capture, 'observe': lambda: self.observed,
+                'candidate_root': self.output, 'new_text': NEW.encode(), 'current_manifest': self.pointer,
+                'candidate_manifest': self.target_manifest, 'get': self.get, 'parent_store': parent_store}
+        for values, expected_state in (([None], 'space-intent'), ([self.pointer + b' '], 'space-intent'),
+                                        ([self.pointer, None], 'space-claimed'),
+                                        ([self.pointer, b'changed'], 'space-claimed')):
+            journal, _ = self.prepared_transaction()
+            current = tx.load(journal)
+            with self.subTest(expected_state=expected_state, parent_present=values[-1] is not None), \
+                    patch.object(parent_store, 'read_manifest', side_effect=values), \
+                    self.assertRaisesRegex(ValueError, 'parent immutable manifest is missing or differs'):
+                coord.apply_space_once(journal, **args)
+            after = tx.load(journal)
+            self.assertEqual(after.record['state'], expected_state)
+            if expected_state == 'space-intent':
+                self.assertEqual(after, current)
+                self.assertEqual(journal.writes, 2)
+            self.api.create_commit.assert_not_called()
+            self.assertEqual((parent_store.manifest_creates, self.store.manifest_creates), (0, 0))
+
+    def test_resumed_s3_helper_reads_exact_parent_manifest_key(self):
+        journal, _ = self.prepared_transaction()
+        current = tx.load(journal)
+        bucket = Mock()
+        bucket._location.return_value = ('vomebook', 'ccrd-index')
+        client = bucket._client.return_value
+        drifted = self.pointer + b'\n'
+        client.get_object.return_value = {'ContentLength': len(drifted), 'Body': BytesIO(drifted)}
+        staging_store = coord.objects.S3Store(generation=self.plan_value['generation'], store=bucket)
+        with self.assertRaisesRegex(ValueError, 'parent immutable manifest is missing or differs'):
+            coord.apply_space_once(journal, candidate_plan=self.plan_value, description=self.description,
+                                   api=self.api, staging_store=staging_store, capture=self.capture,
+                                   observe=lambda: self.observed, candidate_root=self.output, new_text=NEW.encode(),
+                                   current_manifest=self.pointer, candidate_manifest=self.target_manifest, get=self.get)
+        client.get_object.assert_called_once_with(Bucket='ccrd-index',
+                                                  Key=f'generations/{self.manifest_parent_generation()}/manifest.json')
+        client.put_object.assert_not_called()
+        self.assertEqual(tx.load(journal), current)
+        self.assertEqual(journal.writes, 2)
+        self.api.create_commit.assert_not_called()
 
     def test_space_stale_claim_is_checked_at_commit_boundary(self):
         journal, _planned = self.prepared_transaction()

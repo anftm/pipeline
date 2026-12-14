@@ -15,9 +15,21 @@ concurrency:
 
 jobs:
   stage:
+    if: github.repository == 'anftm/pipeline' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
+      # Actions expression comparisons are case-insensitive.
+      - name: Check exact producer context before checkout
+        id: producer_context
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REPOSITORY" = 'anftm/pipeline' ]
+          [ "$GITHUB_REF" = 'refs/heads/main' ]
+          [ "$GITHUB_RUN_ATTEMPT" = '1' ]
+          [ "$GITHUB_WORKFLOW_REF" = 'anftm/pipeline/.github/workflows/publish-ccrd-index.yml@refs/heads/main' ]
+          [ "$GITHUB_EVENT_NAME" = 'schedule' ] || [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
@@ -27,7 +39,8 @@ jobs:
       - name: Test source, staging and recovery contracts
         run: |
           python -B -m unittest -v tests.test_ccrd_auto_stage tests.test_ccrd_local_candidate \
-            tests.test_ccrd_stage_objects tests.test_ccrd_stage_manifest tests.test_ccrd_publication_end_to_end
+            tests.test_ccrd_stage_objects tests.test_ccrd_stage_manifest tests.test_ccrd_publication_end_to_end \
+            tests.test_ccrd_stage_producer_workflow
       - name: Compare upstream text and actual four-source consumer
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -65,7 +78,7 @@ jobs:
             --bundle "$RUNNER_TEMP/ccrd-stage/bundle" \
             --metadata-root "$RUNNER_TEMP/ccrd-activation-metadata"
       - name: Preserve stage report
-        if: always()
+        if: always() && steps.producer_context.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: ccrd-four-source-stage-report

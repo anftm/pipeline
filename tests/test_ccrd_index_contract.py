@@ -1,8 +1,13 @@
+import subprocess
+import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 
 from scripts import ccrd_index_contract as contract
-from scripts import publish_ccrd_index as publisher
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class CcrdIndexContractTests(unittest.TestCase):
@@ -17,16 +22,19 @@ class CcrdIndexContractTests(unittest.TestCase):
             with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, 'cannot replace'):
                 contract.require_legacy_manifest(manifest)
 
-    def test_legacy_full_build_fails_before_archive_download_or_upload(self):
-        manifest = {'format': 2, 'databases': {'CCRD': {}, 'CW': {}, 'RMRB': {}, 'PLA': {}}}
-        with patch.object(publisher, 'read_current', return_value=manifest), \
-                patch.object(publisher, 'download') as download, \
-                patch.object(publisher, 'batch_bucket_files') as upload, \
-                patch.dict('os.environ', {'HF_TOKEN': 'fixture'}), patch('sys.argv', ['publish_ccrd_index.py']):
-            with self.assertRaisesRegex(ValueError, 'cannot replace'):
-                publisher.main()
-        download.assert_not_called()
-        upload.assert_not_called()
+    def test_legacy_writers_refuse_without_dependencies_or_side_effects(self):
+        for script, args in [('publish_ccrd_index.py', ['--keep-workdir']),
+                             ('promote_ccrd_generation.py', ['ccrd-fixture']),
+                             ('update_ccrd_source_txt.py', [])]:
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                result = subprocess.run([sys.executable, '-I', '-B', '-S', str(ROOT / 'scripts' / script), *args],
+                                        cwd=work, env={'HOME': directory, 'TMPDIR': directory},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('is disabled; use the coordinated CCRD release workflow', result.stderr)
+                self.assertEqual(list(work.iterdir()), [])
 
 
 if __name__ == '__main__':

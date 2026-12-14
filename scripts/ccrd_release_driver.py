@@ -3,7 +3,9 @@
 This command is not a global lock. It starts a Space mutation at most once;
 claimed or uncertain effects are only observed, never replayed. A timeout or
 conflict leaves the journal for explicit recovery. No synthetic inputs are
-accepted by the actual activation/staging validation chain.
+accepted by the actual activation/staging validation chain. Mutating actions
+use the index-only guards in activation.start and finalization.step; driver
+polling, inspection and bookkeeping do not grant write authorization.
 """
 from __future__ import annotations
 
@@ -76,6 +78,8 @@ def _run(mode: str, transaction: str, *, bundle: Path, token: str, api, journal,
         if clock() >= deadline:
             return {'kind': 'ccrd-release-drive', 'status': 'waiting', 'state': state, 'transaction': transaction,
                     'generation': current.record['candidate_generation'], 'external_writers_verified': False}
+        # Every dispatched step is independently guarded, including an
+        # observation after an uncertain write or a retry after RuntimePending.
         common = {'bundle': bundle, 'token': token, 'api': api, 'journal': journal, 'pointer_store': pointer_store}
         if state in {'prepared', 'space-intent'}:
             # A prior process may have died before or after its Space request.

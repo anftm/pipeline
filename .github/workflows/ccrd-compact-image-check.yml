@@ -1,0 +1,105 @@
+name: CCRD · Compact final image fixture check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    name: Compact image fixture (LOCAL / BLOCKED)
+    # LOCAL/BLOCKED: no approved private CI checkout or prepared Linux runner.
+    # Keep the false guard and placeholder runner until the exact repository,
+    # approved capsule, and isolated runner with its separate icon are reviewed.
+    # Do not enable in the production pipeline or source inputs from a Space.
+    if: ${{ false && github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Require a first attempt
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          lfs: false
+          submodules: false
+      - name: Verify the fixed capsule and separately provisioned icon
+        timeout-minutes: 5
+        env:
+          GIT_ALLOW_PROTOCOL: ''
+          GIT_NO_REPLACE_OBJECTS: '1'
+          GIT_NO_LAZY_FETCH: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='CI payload commit=%H tree=%T'
+          work="$RUNNER_TEMP/ccrd-compact-ci"
+          mkdir -m 700 "$work"
+          # Read a tracked blob, not a worktree path, ref input, URL or artifact.
+          # The helper also requires /opt/ccrd-compact-inputs/icon-512.png.
+          # This job neither downloads the icon nor extracts it from the capsule.
+          capsule="$GITHUB_SHA:.github/ccrd-compact-capsule.json"
+          bytes=$(git cat-file -s "$capsule")
+          test "$bytes" -le $((2 * 1024 * 1024))
+          git cat-file blob "$capsule" |
+            TMPDIR="$work" python3 -I -B scripts/ccrd_compact_ci.py prepare "$work/context" "$work/fixture"
+      - name: Build the unmodified Dockerfile from the verified context
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ccrd-compact-ci"
+          docker build --pull --iidfile "$work/image-id" "$work/context"
+          echo "Final local image ID: $(< "$work/image-id")"
+      - name: Probe final image with synthetic inputs and fail-closed negatives
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ccrd-compact-ci"
+          image=$(< "$work/image-id")
+          fixture="$work/fixture"
+          helper=scripts/ccrd_compact_ci.py
+          options=(--pull=never --network none --user 1000:1000 --read-only
+                   --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777
+                   -e PYTHONDONTWRITEBYTECODE=1 -e CCRD_SNAPSHOT_PARENT=/tmp -e CCRD_INDEX_BUCKET_DIR=/bucket)
+          # Read back the baked pins before adding any fixture overlays.
+          docker run --rm -i "${options[@]}" --entrypoint python "$image" -B - image-pins < "$helper"
+          containers=()
+          cleanup() {
+            for cid in "${containers[@]}"; do
+              docker logs --tail 60 "$cid" || true
+              docker rm -f "$cid" || true
+            done
+          }
+          trap cleanup EXIT
+          bucket=(--mount "type=bind,src=$fixture/bucket,dst=/bucket,readonly")
+          loader=(--mount "type=bind,src=$fixture/prepare_raw_snapshot.py,dst=/app/prepare_raw_snapshot.py,readonly")
+          start() {
+            container=$(docker run -d "${options[@]}" "$@" "$image")
+            containers+=("$container")
+          }
+          # Synthetic fixture runtime only: mount test activations and a loader
+          # differing in three baseline identities. The probe checks the runtime
+          # UID/GID, snapshot config and one worker under these explicit options.
+          # Not real pinned startup, default image UID, full corpus or HF mounts.
+          start "${bucket[@]}" "${loader[@]}" --mount "type=bind,src=$fixture/pins,dst=/app/data,readonly"
+          docker exec -i "$container" python -B - probe "$(< "$fixture/expected.json")" < "$helper"
+          docker stop -t 5 "$container"
+          rejected() {
+            local status
+            status=$(timeout 40 docker wait "$container")
+            test "$status" = 3  # Uvicorn startup-failure exit, not a crash or timeout.
+            docker logs "$container" > "$work/negative.log" 2>&1
+            grep -F "$1" "$work/negative.log"
+            if grep -Eq 'Application startup complete|Uvicorn running on|phase=app_bind' "$work/negative.log"; then
+              echo 'negative container reached readiness' >&2
+              exit 1
+            fi
+          }
+          start  # Original image, no bucket mount (and no fixture overlays).
+          rejected '[Errno 2] snapshot input or staging I/O failed'
+          # Original loader and index pin; only the raw activation is missing.
+          start "${bucket[@]}" --mount "type=bind,src=$fixture/without-raw,dst=/app/data,readonly"
+          rejected 'raw activation missing or unreadable'

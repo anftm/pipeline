@@ -2,13 +2,14 @@
 import hashlib
 import json
 import shutil
-import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 
+import httpx
 import yaml
 
 from scripts import ccrd_auto_stage as subject
@@ -16,25 +17,155 @@ from tests.test_ccrd_candidate_assembly import CandidateAssemblyTests
 from tests.test_ccrd_metadata_patch import OLD, NEW
 
 
+class FakeHub:
+    """Only these exact authenticated Space reads are available to the guard."""
+
+    def __init__(self, test, revision='c' * 40):
+        self.test, self.revision = test, revision
+        self.calls, self.raw, self.paths_status = [], False, 200
+        self.auth_status, self.after_paths = 200, None
+        client = test.enterContext(httpx.Client(transport=httpx.MockTransport(self.request), follow_redirects=True))
+        test.enterContext(patch('huggingface_hub.utils.get_session', return_value=client))
+
+    def cutover(self):
+        self.revision, self.raw = 'b' * 40, True
+
+    def request(self, request):
+        path = request.url.path
+        self.calls.append((request.method, path))
+        self.test.assertEqual(request.url.host, 'huggingface.co')
+        self.test.assertEqual(request.headers.get('Authorization'), 'Bearer fixture')
+        self.test.assertEqual(request.headers.get('Cache-Control'), 'no-cache')
+        if path == '/api/whoami-v2':
+            self.test.assertEqual(request.method, 'GET')
+            return httpx.Response(self.auth_status, json={'name': 'fixture'})
+        if path == '/api/spaces/vomebook/Search/revision/main':
+            self.test.assertEqual(request.method, 'GET')
+            return httpx.Response(200, json={'id': 'vomebook/Search', 'sha': self.revision})
+        self.test.assertEqual((request.method, path), ('POST', f'/api/spaces/vomebook/Search/paths-info/{self.revision}'))
+        self.test.assertEqual(parse_qs(request.content.decode())['paths'],
+                              ['data/search_data.json.gz', 'data/raw-release.json'])
+        entries = [{'type': 'file', 'path': 'data/search_data.json.gz', 'size': 10, 'oid': 'a' * 40}]
+        if self.raw:
+            entries.append({'type': 'file', 'path': 'data/raw-release.json', 'size': 0})
+        if self.after_paths is not None:
+            self.after_paths()
+        return httpx.Response(self.paths_status, json=entries)
+
+
 class AutoStageTests(CandidateAssemblyTests):
+    def setUp(self):
+        super().setUp()
+        self.hub = FakeHub(self)
+
     def inputs(self):
         new = NEW.encode()
         capture = lambda _token: (new, self.source_observation)
         observe = lambda *_: self.observed
         get = lambda *_: OLD.encode()
-        return {'token': 'fixture', 'read_pointer': lambda: self.pointer, 'capture': capture,
-                'observe': observe, 'get': get}
+        return {'token': 'fixture', 'hf_token': 'fixture', 'read_pointer': lambda: self.pointer,
+                'capture': capture, 'observe': observe, 'get': get}
 
-    def test_unchanged_source_returns_without_build_or_bucket_credentials(self):
-        identity = self.manifest['source_overrides'][str(subject.space.source.CORPUS_PATH)]
-        capture = lambda _token: (OLD.encode(), {'bytes': len(OLD.encode()),
-                    'sha256': hashlib.sha256(OLD.encode()).hexdigest(), 'source_stable': True})
-        no_journal = Mock(side_effect=AssertionError('no writes or credentials needed'))
-        result = subject.run(self.root / 'work', apply=True, token='fixture', read_pointer=lambda: self.pointer,
-                             capture=capture, observe=lambda *_: self.observed, journal_factory=no_journal)
+    def unchanged_inputs(self):
+        return {**self.inputs(), 'capture': lambda _token: (OLD.encode(), {
+            'bytes': len(OLD.encode()), 'sha256': hashlib.sha256(OLD.encode()).hexdigest(), 'source_stable': True})}
+
+    def terminal(self, state='complete'):
+        record = {'state': state, 'parent_sha256': '2' * 64, 'candidate_manifest_sha256': '3' * 64}
+        record['candidate_manifest_sha256' if state == 'complete' else 'parent_sha256'] = self.pointer_sha
+        return SimpleNamespace(record=record, head_raw=b'terminal', etag='"fixture"')
+
+    def test_read_only_unchanged_has_no_mutation_credentials_or_guard(self):
+        self.hub.cutover()
+        no_journal = Mock(side_effect=AssertionError('no journal creds needed'))
+        result = subject.run(self.root / 'work', apply=False, journal_factory=no_journal,
+                             **{**self.unchanged_inputs(), 'hf_token': None})
         self.assertEqual(result['status'], 'unchanged'); self.assertEqual(result['remote_writes'], 0)
         self.assertFalse((self.root / 'work').exists()); no_journal.assert_not_called()
-        self.assertEqual(identity['sha256'], hashlib.sha256(OLD.encode()).hexdigest())
+        self.assertEqual(self.hub.calls, [])
+
+    def test_stage_unchanged_audits_the_journal_without_building_or_writing(self):
+        work = self.root / 'work'
+        for state in ('complete', 'rolled-back'):
+            journal, terminal, store = Mock(), self.terminal(state), Mock()
+            factory = Mock(return_value=journal)
+            with self.subTest(state=state), patch.object(subject.tx, 'load', return_value=terminal) as load, \
+                    patch.object(subject.tx, 'audit') as audit:
+                result = subject.run(work, apply=True, journal_factory=factory, store_factory=store,
+                                     **self.unchanged_inputs())
+                self.assertEqual(result['status'], 'unchanged'); self.assertEqual(result['remote_writes'], 0)
+                audit.assert_called_once_with(journal, terminal)
+                self.assertEqual(load.call_count, 2)
+                factory.assert_called_once_with(); store.assert_not_called()
+                self.assertFalse(work.exists())
+
+    def test_stage_unchanged_requires_pointer_to_match_the_terminal_side(self):
+        work = self.root / 'work'
+        for state, field in [('complete', 'candidate_manifest_sha256'), ('rolled-back', 'parent_sha256')]:
+            terminal = self.terminal(state)
+            terminal.record[field] = 'e' * 64
+            with self.subTest(state=state), patch.object(subject.tx, 'load', return_value=terminal), \
+                    patch.object(subject.tx, 'audit') as audit, self.assertRaisesRegex(ValueError, 'audited terminal journal'):
+                subject.run(work, apply=True, journal_factory=Mock, **self.unchanged_inputs())
+            audit.assert_called_once()
+        self.assertFalse(work.exists())
+
+    def test_stage_unchanged_requires_positive_authenticated_absence(self):
+        work = self.root / 'work'; journal = Mock()
+        for token, auth, status, raw, message in [
+            (None, 200, 200, False, 'HF_TOKEN is required'),
+            ('fixture', 401, 200, False, 'cannot verify authenticated'),
+            ('fixture', 200, 404, False, 'cannot verify CCRD raw activation path'),
+            ('fixture', 200, 200, True, 'raw activation path exists'),
+        ]:
+            self.hub.auth_status, self.hub.paths_status, self.hub.raw = auth, status, raw
+            with self.subTest(auth=auth, status=status, raw=raw), self.assertRaisesRegex(RuntimeError, message):
+                subject.run(work, apply=True, journal_factory=journal, **{**self.unchanged_inputs(), 'hf_token': token})
+        journal.assert_not_called()
+        self.assertFalse(work.exists())
+
+    def test_stage_rejects_a_cutover_during_the_exact_path_lookup(self):
+        self.hub.after_paths = self.hub.cutover
+        journal = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'Space main changed'):
+            subject.run(self.root / 'work', apply=True, journal_factory=journal, **self.unchanged_inputs())
+        journal.assert_not_called()
+
+    def test_stage_unchanged_refuses_unfinished_or_corrupt_journal(self):
+        work = self.root / 'work'; args = self.unchanged_inputs()
+        with patch.object(subject.tx, 'load', return_value=SimpleNamespace(record={'state': 'space-claimed'})), \
+                patch.object(subject.tx, 'audit') as audit:
+            with self.assertRaisesRegex(ValueError, 'unfinished'):
+                subject.run(work, apply=True, journal_factory=Mock, **args)
+            audit.assert_called_once()
+            audit.side_effect = ValueError('damaged history')
+            with self.assertRaisesRegex(ValueError, 'damaged history'):
+                subject.run(work, apply=True, journal_factory=Mock, **args)
+        self.assertFalse(work.exists())
+
+    def test_stage_unchanged_rechecks_pointer_and_audited_head_including_etag(self):
+        work = self.root / 'work'; terminal = self.terminal()
+        for pointers, second_head, message in [
+            ([self.pointer, b'foreign'], terminal, 'parent changed'),
+            ([self.pointer, self.pointer], None, 'journal changed'),
+            ([self.pointer, self.pointer], SimpleNamespace(**{**vars(terminal), 'head_raw': b'different'}), 'journal changed'),
+            ([self.pointer, self.pointer], SimpleNamespace(**{**vars(terminal), 'etag': '"different"'}), 'journal changed'),
+        ]:
+            with self.subTest(message=message), \
+                    patch.object(subject.tx, 'load', side_effect=[terminal, second_head]), patch.object(subject.tx, 'audit'), \
+                    self.assertRaisesRegex(ValueError, message):
+                subject.run(work, apply=True, journal_factory=Mock,
+                            **{**self.unchanged_inputs(), 'read_pointer': Mock(side_effect=pointers)})
+        self.assertFalse(work.exists())
+
+    def test_stage_unchanged_does_not_authorize_a_different_live_revision(self):
+        def observe(*_):
+            self.hub.revision = 'd' * 40  # no raw marker, but a moving Space
+            return self.observed
+        with patch.object(subject.tx, 'load', return_value=None), \
+                self.assertRaisesRegex(RuntimeError, 'differs from the pinned index-only revision'):
+            subject.run(self.root / 'work', apply=True, journal_factory=Mock,
+                        **{**self.unchanged_inputs(), 'observe': observe})
 
     def test_changed_source_is_built_then_staged_and_never_published(self):
         work = self.root / 'work'; downloads = []
@@ -106,12 +237,11 @@ class AutoStageTests(CandidateAssemblyTests):
                                                 download=download_candidate)
         self.assertEqual(len(list((self.root / 'metadata-recovered').rglob('*.json'))), 2)
 
-    def test_each_stage_write_guard_rechecks_source_pointer_and_journal(self):
-        work = self.root / 'work'
+    def test_stage_rechecks_every_object_and_manifest_create(self):
         def download(_key, _entry, path):
             path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b'fixture')
         def build(_p, _old, _new, **kwargs):
-            root = kwargs['output']; root.mkdir(); shutil.copytree(self.output, root / 'metadata')
+            root = kwargs['output']; root.mkdir()
             with patch.object(subject.planning.assembly, '_cw_database',
                               return_value=(subject.objects._identity(self.candidate), {'seconds': 0.1})):
                 description = self.make()
@@ -119,28 +249,54 @@ class AutoStageTests(CandidateAssemblyTests):
             (root / 'description.json').write_text(json.dumps(description))
             (root / 'staging-plan.json').write_text(json.dumps(plan))
             return {'generation': plan['generation'], 'remote_writes': 0}
-        store, journal = Mock(), Mock()
-        store.parent_pointer.return_value = self.pointer
-        attempts = []
-        def staged(_plan, **kwargs):
-            guard = kwargs['before_create']
-            guard(); attempts.append('first')
-            guard(); attempts.append('second')
-            return {'objects_verified': 70, 'objects_created': 2}
-        original = self.source_observation
-        seen = []
-        def capture(_token):
-            seen.append(True)
-            return (NEW.encode(), original if len(seen) < 4 else {**original, 'revision': 'f' * 40})
-        with patch.object(subject.local, 'build', side_effect=build), patch.object(subject.tx, 'load', return_value=None), \
-                patch.object(subject.objects, 'stage', side_effect=staged), \
-                patch.object(subject.manifests, 'stage_manifest') as publish_manifest:
-            with self.assertRaisesRegex(ValueError, 'source changed during staging'):
-                subject.run(work, apply=True, download=download, store_factory=lambda **_k: store,
-                            journal_factory=lambda: journal, **{**self.inputs(), 'capture': capture})
-        self.assertEqual(attempts, ['first'])
-        publish_manifest.assert_not_called()
-        self.assertFalse((work / 'bundle-ready').exists())
+
+        for drift, error, message in [
+            ('source', ValueError, 'source changed during staging'),
+            ('pointer', ValueError, 'parent pointer changed during staging'),
+            ('journal', ValueError, 'journal changed during staging'),
+            ('object-cutover', RuntimeError, 'raw activation path exists'),
+            ('manifest-cutover', RuntimeError, 'raw activation path exists'),
+            ('package-cutover', RuntimeError, 'raw activation path exists'),
+        ]:
+            work = self.root / drift; journal, store = Mock(), Mock()
+            store.parent_pointer.return_value = self.pointer
+            args = self.inputs(); capture = Mock(side_effect=args['capture'])
+            with self.subTest(drift=drift), patch.object(subject.tx, 'load', return_value=None) as load:
+                self.hub.revision, self.hub.raw = 'c' * 40, False
+
+                def staged(_plan, *, before_create, **_kwargs):
+                    before_create(); store.create('first')
+                    if drift == 'source':
+                        capture.side_effect = None
+                        capture.return_value = (NEW.encode(), {**self.source_observation, 'revision': 'f' * 40})
+                    elif drift == 'pointer':
+                        store.parent_pointer.return_value = b'foreign'
+                    elif drift == 'journal':
+                        load.return_value = self.terminal()
+                    elif drift == 'object-cutover':
+                        self.hub.cutover()
+                    before_create(); store.create('second')
+                    return {'objects_verified': 2, 'objects_created': 2}
+
+                def manifest(_plan, *, before_create, **_kwargs):
+                    if drift == 'manifest-cutover':
+                        self.hub.cutover()
+                    before_create(); store.create_manifest(b'fixture')
+                    if drift == 'package-cutover':
+                        self.hub.cutover()
+                    return {'manifest_written': True}
+
+                with patch.object(subject.local, 'build', side_effect=build), \
+                        patch.object(subject.objects, 'stage', side_effect=staged), \
+                        patch.object(subject.manifests, 'stage_manifest', side_effect=manifest) as publish_manifest, \
+                        self.assertRaisesRegex(error, message):
+                    subject.run(work, apply=True, download=download, store_factory=lambda **_k: store,
+                                journal_factory=lambda: journal, **{**args, 'capture': capture})
+                self.assertEqual([call.args[0] for call in store.create.call_args_list],
+                                 ['first', 'second'] if drift.endswith('cutover') and drift != 'object-cutover' else ['first'])
+                self.assertEqual(publish_manifest.call_count, int(drift in {'manifest-cutover', 'package-cutover'}))
+                self.assertEqual(store.create_manifest.call_count, int(drift == 'package-cutover'))
+                self.assertFalse((work / 'bundle-ready').exists())
 
     def test_changed_source_drift_or_active_transaction_stops_before_stage(self):
         work = self.root / 'work'; args = self.inputs()

@@ -531,6 +531,8 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
              batch_size=500, apply=False, checkpoint=None, reader_only=True,
              workers=1, resume=None, retirement_roots=None, chm_guard=None,
              scheduled=False, target_modified=None):
+    if 'verified_bootstrap_pins' in report or getattr(reference_graph, 'bootstrap_pins', None) is not None:
+        raise RuntimeError('bootstrap pin verification reports cannot authorize collection')
     if not report["graph_complete"]:
         raise RuntimeError("reference graph is incomplete; no object deletion is authorized")
     if set(reference_graph.files) != set(graph.BUCKETS):

@@ -43,7 +43,10 @@ CONTROL_KINDS = {'ccrd-ocr-current', 'ccrd-ocr-intent', 'ccrd-ocr-consumer', 'cc
 
 
 def is_root(path: str) -> bool:
-    return path == 'current.json' or path.startswith('control/') and path.endswith('.json')
+    # Every object under this namespace is a control candidate, even a
+    # malformed suffix: GC must report it instead of silently skipping it.
+    return (path == 'current.json' or path.startswith('control/raw-staging-pins/')
+            or path.startswith('control/') and path.endswith('.json'))
 
 
 def is_document(path: str) -> bool:
@@ -66,6 +69,12 @@ def references(payload: dict, path: str) -> list[dict]:
     if not isinstance(payload, dict):
         raise ValueError('CCRD lifecycle document must be an object')
     kind = payload.get('kind')
+    if path.startswith('control/raw-staging-pins/'):
+        try:
+            from . import ccrd_raw_staging_pin as raw_pin
+        except ImportError:
+            import ccrd_raw_staging_pin as raw_pin
+        return raw_pin.retention_references(payload, path=path)
     if path == 'control/cw0-publication-head.json' or path.startswith('control/cw0-publications/'):
         try:
             from . import ccrd_transaction_roots as transaction_roots

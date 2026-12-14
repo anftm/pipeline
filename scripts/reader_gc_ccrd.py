@@ -28,12 +28,15 @@ from pathlib import Path
 import httpx
 
 try:
-    from . import ccrd_lifecycle as lifecycle
+    from . import ccrd_lifecycle as lifecycle, ccrd_bootstrap_retention as bootstrap_retention
+    from . import ccrd_raw_staging_pin as raw_pin
     from .reader_bucket_store import HubBucketStore
     from .reader_gc_fence import assert_workflow_context
     from . import reader_gc_chm_window
 except ImportError:
     import ccrd_lifecycle as lifecycle
+    import ccrd_bootstrap_retention as bootstrap_retention
+    import ccrd_raw_staging_pin as raw_pin
     from reader_bucket_store import HubBucketStore
     from reader_gc_fence import assert_workflow_context
     import reader_gc_chm_window
@@ -45,6 +48,7 @@ IDS = "control/ocr-ids.json"
 AUTOMATION = "control/ocr-automation.json"
 CONSUMER = "control/ocr-consumer.json"
 JOURNAL_PREFIX = "reports/ccrd-ocr-gc/"
+BOOTSTRAP_REPORT_KIND = 'ccrd-bootstrap-pin-verification'
 LIVE_STATUS = "https://vomebook-search.hf.space/api/index-status"
 
 
@@ -69,7 +73,10 @@ def read_json(store, path, *, required=True, cached=False):
             raise Blocker(f"missing required control document: {path}")
         return None, None
     try:
-        payload = json.loads(raw)
+        if path.startswith(raw_pin.PIN_PREFIX):
+            payload = raw_pin._json(raw, raw_pin.MAX_PIN, 'pin', canonical=True)
+        else:
+            payload = json.loads(raw)
     except ValueError:
         raise Blocker(f"invalid JSON document: {path}")
     return payload, raw
@@ -861,6 +868,10 @@ def legacy_pointer(store):
     return payload, raw, refs, active_dirs
 
 
+def _index_identity(ref):
+    return ref['bytes'], ref['sha256']
+
+
 def legacy_manifest(store, directory, sizes):
     path = f"generations/{directory}/manifest.json"
     if path not in sizes:
@@ -883,7 +894,8 @@ def legacy_manifest(store, directory, sizes):
             created = datetime.min.replace(tzinfo=timezone.utc)
         return {'dir': directory, 'path': path, 'created': created, 'refs': members,
                 'missing': missing, 'databases': payload['databases'], 'raw_bytes': len(raw),
-                'sha256': digest(raw), 'previous_sha256': previous}
+                'sha256': digest(raw), 'previous_sha256': previous,
+                'member_identities': {ref['path']: _index_identity(ref) for ref in refs}}
     if payload.get("format") != 1 or payload.get("tokenizer_version") != lifecycle.TOKENIZER:
         raise Blocker(f"{path}: unknown legacy generation schema")
     if payload.get("created_at") is None:
@@ -897,7 +909,7 @@ def legacy_manifest(store, directory, sizes):
     databases = payload.get("databases")
     if not isinstance(databases, dict) or set(databases) != {"CCRD", "CW"}:
         raise Blocker(f"{path}: generation must name CCRD and CW")
-    refs, missing = {path}, set()
+    refs, missing, identities = {path}, set(), {}
     for name, item in databases.items():
         if not isinstance(item, dict):
             raise Blocker(f"{path}: invalid {name} identity")
@@ -910,12 +922,14 @@ def legacy_manifest(store, directory, sizes):
                "bytes": item.get("bytes"), "role": "runtime"}
         lifecycle.resource(ref)
         refs.add(db_path)
+        identities[db_path] = _index_identity(ref)
         if db_path not in sizes:
             missing.add(db_path)
         elif sizes[db_path] != ref["bytes"]:
             raise Blocker(f"{path}: {name} size differs from its manifest")
     return {"dir": directory, "path": path, "created": created, "refs": refs,
-            "missing": missing, "databases": databases, "raw_bytes": len(raw), 'sha256': digest(raw)}
+            "missing": missing, "databases": databases, "raw_bytes": len(raw), 'sha256': digest(raw),
+            'member_identities': identities}
 
 
 def legacy_tree(store):
@@ -923,7 +937,7 @@ def legacy_tree(store):
     try:
         files = store.list_files(BUCKET, INDEX_PREFIXES)
     except Exception as error:
-        raise Blocker(f"cannot inventory {LEGACY_PREFIX}: {error}")
+        raise Blocker(f"cannot inventory {LEGACY_PREFIX} ({type(error).__name__})") from None
     for path in files:
         known = getattr(store, "object_sizes", {}).get((BUCKET, path))
         if type(known) is int and known >= 0:
@@ -970,20 +984,31 @@ def legacy_live(client, pointer):
     return {"bucket": bucket, "counts": counts, "checked_at": now()}
 
 
-def index_control_pins(store):
-    """Rollouts and OCR control roots may pin an older base index or archive."""
+def index_control_pins(store, *, bootstrap_pins=None):
+    """Collect declared index refs; only a verification report may inspect v2 members."""
     paths = store.list_files(BUCKET, ('control/',))
     hashes, refs = {}, {}
     for path in sorted(paths):
-        payload, raw = read_json(store, path, cached=True)
+        is_pin = path.startswith(raw_pin.PIN_PREFIX)
+        payload, raw = read_json(store, path, cached=not is_pin)
         hashes[path] = digest(raw)
-        for ref in schema(payload, path):
-            if ref['bucket'] == BUCKET and ref['path'].startswith(INDEX_PREFIXES):
-                refs[ref['path']] = ref
+        declared = schema(payload, path)
+        if bootstrap_pins is not None and is_pin:
+            if payload['kind'] != raw_pin.BOOTSTRAP_KIND:
+                raise Blocker('raw staging pin member verification only supports v2 bootstrap pins')
+            bootstrap_pins[path] = len(raw), declared
+        for ref in declared:
+            key = ref['path']
+            if ref['bucket'] == BUCKET and key.startswith(INDEX_PREFIXES):
+                if (bootstrap_pins is not None and key in refs
+                        and _index_identity(refs[key]) != _index_identity(ref)):
+                    raise Blocker('conflicting index control pin member identity: ' + key)
+                refs[key] = ref
     return hashes, refs
 
 
-def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=True):
+def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=True,
+                verify_bootstrap_pins=False):
     if type(keep_generations) is not int or keep_generations < 1:
         raise ValueError("keep-generations must be a positive integer for legacy generations")
     if type(limit) is not int or limit < 0:
@@ -999,9 +1024,21 @@ def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=
     for directory, files in dirs.items():
         if f"generations/{directory}/manifest.json" in files:
             manifests[directory] = legacy_manifest(store, directory, sizes)
-    control_hashes, control_refs = index_control_pins(store)
+    bootstrap_pins = {} if verify_bootstrap_pins else None
+    control_hashes, control_refs = index_control_pins(store, bootstrap_pins=bootstrap_pins)
+    if bootstrap_pins is None and any(path.startswith(raw_pin.PIN_PREFIX) for path in control_hashes):
+        raise Blocker('raw staging pin member verification is report-only; collection remains blocked')
     for ref in control_refs.values():
         require_member(sizes, ref, 'index control pin')
+    pinned_identities = {ref['path']: _index_identity(ref)
+                         for _, refs in (bootstrap_pins or {}).values() for ref in refs}
+
+    def check_pin_identity(path, identity):
+        if path in pinned_identities and pinned_identities[path] != identity:
+            raise Blocker('conflicting bootstrap pin and retained index identity: ' + path)
+
+    for path in pinned_identities.keys() & active_refs.keys():
+        check_pin_identity(path, _index_identity(active_refs[path]))
     protected = set(active_refs)
     protected.update(control_refs)
     for directory in active_dirs:
@@ -1056,16 +1093,27 @@ def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=
         visited.add(item['path'])
         if item['missing']:
             raise Blocker('retained index manifest is incomplete: ' + item['path'])
+        check_pin_identity(item['path'], (item['raw_bytes'], item['sha256']))
+        for path in pinned_identities.keys() & item['member_identities'].keys():
+            check_pin_identity(path, item['member_identities'][path])
         protected.update(item['refs'])
         protected.update(dirs[item['dir']])
         pending.extend(other for other in manifests.values()
                        if other['path'] in protected and other['path'] not in visited)
 
-    generation_candidates = sorted(path for path in sizes
-                                   if path.startswith(INDEX_PREFIXES) and path not in protected)
+    # A verification receipt is diagnostic, not an actionable collection plan.
+    generation_candidates = [] if verify_bootstrap_pins else sorted(
+        path for path in sizes if path.startswith(INDEX_PREFIXES) and path not in protected)
     if any(path.startswith("control/") for path in generation_candidates):
         raise Blocker("legacy candidate list unexpectedly contains control documents")
     live = legacy_live(client, pointer) if verify_live else None
+    verification = {}
+    if bootstrap_pins is not None:
+        try:
+            verification['verified_bootstrap_pins'] = bootstrap_retention.verify_closure(store, bootstrap_pins)
+            verification['consistency'] = 'separate object observations, not an atomic snapshot'
+        except bootstrap_retention.VerificationError as error:
+            raise Blocker(str(error)) from None
     if store.read_bytes(BUCKET, LEGACY_CURRENT) != pointer_raw:
         raise Blocker("legacy CCRD pointer changed during planning")
 
@@ -1082,8 +1130,8 @@ def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=
                                "deferred" if directory in deferred else
                                "orphan")})
     return {
-        "version": 1, "kind": "ccrd-legacy-gc-plan", "scope": "legacy-generations",
-        "observed_at": now(), "bucket": BUCKET, "current_dirs": sorted(active_dirs),
+        "version": 1, "kind": BOOTSTRAP_REPORT_KIND if verify_bootstrap_pins else "ccrd-legacy-gc-plan",
+        "scope": "legacy-generations", "observed_at": now(), "bucket": BUCKET, "current_dirs": sorted(active_dirs),
         "pointer_sha256": digest(pointer_raw),
         "documents": {name: item['documents'] for name, item in pointer['databases'].items()},
         "live": live, "keep_generations": keep_generations,
@@ -1101,10 +1149,13 @@ def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=
         'manifest_hashes': {item['path']: item['sha256'] for item in manifests.values()},
         'control_hashes': control_hashes,
         "deletion_enabled": False,
+        **verification,
     }
 
 
 def legacy_apply(store, report, *, client=None, checkpoint=None, batch_size=500, chm_guard=None):
+    if report.get('kind') == BOOTSTRAP_REPORT_KIND or 'verified_bootstrap_pins' in report:
+        raise Blocker('bootstrap pin verification reports cannot authorize collection')
     if report.get("kind") != "ccrd-legacy-gc-plan" or report.get("bucket") != BUCKET:
         raise ValueError("not a legacy CCRD GC plan")
     reader_gc_chm_window.require_clear(store)
@@ -1144,7 +1195,10 @@ def legacy_apply(store, report, *, client=None, checkpoint=None, batch_size=500,
         for path, expected in report['manifest_hashes'].items():
             if path not in deleted_paths and digest(read_json(store, path, cached=True)[1]) != expected:
                 raise Blocker('legacy generation manifest changed during deletion: ' + path)
-        if index_control_pins(store)[0] != report['control_hashes']:
+        observed_control = index_control_pins(store)[0]
+        if any(path.startswith(raw_pin.PIN_PREFIX) for path in observed_control):
+            raise Blocker('raw staging pin member verification is report-only; collection remains blocked')
+        if observed_control != report['control_hashes']:
             raise Blocker('index control references changed during deletion')
     def remove(paths):
         nonlocal deleted_bytes
@@ -1193,6 +1247,8 @@ def legacy_apply(store, report, *, client=None, checkpoint=None, batch_size=500,
 
 
 def write_legacy_journal(store, report):
+    if report.get('kind') == BOOTSTRAP_REPORT_KIND or 'verified_bootstrap_pins' in report:
+        raise Blocker('bootstrap pin verification reports cannot be written as collection journals')
     stamp = report["observed_at"].replace(":", "").replace("-", "")
     run = os.environ.get("GITHUB_RUN_ID", "local")
     current = "-".join(report["current_dirs"])[:12]
@@ -1214,6 +1270,8 @@ def main(argv=None):
                         help="ocr: retired OCR releases; legacy-generations: old CCRD/CW indexes")
     parser.add_argument("--apply", action="store_true",
                         help="delete after planning; default is plan only")
+    parser.add_argument("--verify-bootstrap-pins", action="store_true",
+                        help="legacy plan only: stream and verify v2 pin members without authorizing collection")
     parser.add_argument("--keep-generations", type=int, default=2,
                         help="total retained generations including current; OCR minimum 2, legacy minimum 1")
     parser.add_argument("--limit", type=int, default=0,
@@ -1235,40 +1293,52 @@ def main(argv=None):
         parser.error("legacy scope must retain at least the current generation")
     if args.scope != "ocr" and (args.include_staging or args.verify_contents):
         parser.error("--include-staging/--verify-contents only apply to OCR scope")
+    if args.verify_bootstrap_pins and (args.apply or args.scope != 'legacy-generations'):
+        parser.error('--verify-bootstrap-pins requires a read-only legacy-generations plan')
     if args.skip_live and os.environ.get("GITHUB_ACTIONS") == "true":
         parser.error("--skip-live is not allowed in Actions")
     if args.apply:
         assert_workflow_context(".github/workflows/reader-gc-ccrd.yml")
 
-    plan_kind = "ccrd-legacy-gc-plan" if args.scope == "legacy-generations" else "ccrd-ocr-gc-plan"
-    if args.storage == 's3':
-        try:
-            from .reader_gc_store import CcrdCollectionStore
-        except ImportError:
-            from reader_gc_store import CcrdCollectionStore
-        store = CcrdCollectionStore()
-    else:
-        store = HubBucketStore()
-    if args.apply:
-        reader_gc_chm_window.require_clear(store)
+    plan_kind = (BOOTSTRAP_REPORT_KIND if args.verify_bootstrap_pins else
+                 "ccrd-legacy-gc-plan" if args.scope == "legacy-generations" else "ccrd-ocr-gc-plan")
     with httpx.Client() as client:
         try:
+            if args.storage == 's3':
+                try:
+                    from .reader_gc_store import CcrdCollectionStore
+                except ImportError:
+                    from reader_gc_store import CcrdCollectionStore
+                store = CcrdCollectionStore()
+            else:
+                store = HubBucketStore()
+            if args.apply:
+                reader_gc_chm_window.require_clear(store)
             if args.scope == "legacy-generations":
                 report = legacy_plan(store, keep_generations=args.keep_generations,
                                      limit=args.limit, client=client,
-                                     verify_live=not args.skip_live)
+                                     verify_live=not args.skip_live,
+                                     verify_bootstrap_pins=args.verify_bootstrap_pins)
             else:
                 report = plan(store, keep_generations=args.keep_generations, limit=args.limit,
                               include_staging=args.include_staging, client=client,
                               verify_live=not args.skip_live, verify_contents=args.verify_contents)
-        except Blocker as error:
+        except Exception as error:
+            if not isinstance(error, Blocker) and not args.verify_bootstrap_pins:
+                raise
+            # Leave a blocked report, not a prior success at the same path.
+            # Raw provider errors can include signed URLs or request details.
+            reason = str(error) if isinstance(error, Blocker) else (
+                f'bootstrap pin verification could not complete ({type(error).__name__})')
             report = {"version": 1, "kind": plan_kind, "scope": args.scope,
-                      "observed_at": now(), "bucket": BUCKET, "blockers": [str(error)],
+                      "observed_at": now(), "bucket": BUCKET, "blockers": [reason],
                       "deletion_enabled": False, "applied": False}
+            if args.verify_bootstrap_pins:
+                report['verified_bootstrap_pins'] = []
             write_output(args.output, report)
             print(json.dumps({"scope": args.scope, "blockers": report["blockers"]},
                              ensure_ascii=False, indent=2))
-            return 2 if args.apply else 0
+            return 2 if args.apply or args.verify_bootstrap_pins else 0
         write_output(args.output, report)
         if args.apply:
             journal = write_legacy_journal if args.scope == "legacy-generations" else write_journal
@@ -1303,7 +1373,7 @@ def main(argv=None):
                 write_output(args.output, report)
     write_output(args.output, report)
     keys = ("scope", "current", "current_dirs", "kept", "expiring", "deferred", "objects",
-            "deleted", "blockers", "journal", "phase", "error")
+            "deleted", "blockers", "journal", "phase", "error", "verified_bootstrap_pins")
     print(json.dumps({key: report[key] for key in keys if key in report},
                      ensure_ascii=False, indent=2))
     return 0

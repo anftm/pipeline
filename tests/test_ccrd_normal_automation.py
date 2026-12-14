@@ -17,4 +17,5 @@ class CcrdNormalAutomationTests(unittest.TestCase):
         self.assertIn('--known-writers-coordinated',publish['run'])
         self.assertIn('ccrd-stage/bundle',publish['run'])
         self.assertNotIn('--resume',publish['run'])
-        self.assertEqual(next(s for s in steps if s.get('name')=='Preserve stage report')['if'],'always()')
+        report=next(s for s in steps if s.get('name')=='Preserve stage report')
+        self.assertEqual(report['if'], "always() && steps.producer_context.outcome == 'success'")

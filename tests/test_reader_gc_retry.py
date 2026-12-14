@@ -30,6 +30,27 @@ class ReaderGcRetryTests(unittest.TestCase):
             self.assertEqual(report['buckets'], {})
             self.assertTrue(any('deadline' in blocker for blocker in report['blockers']))
 
+    def test_bootstrap_deadline_forwards_read_only_mode_and_discards_success(self):
+        def timeout(command, *, timeout, check):
+            self.assertEqual(timeout, 60)
+            self.assertFalse(check)
+            self.assertIn('--verify-bootstrap-pins', command)
+            self.assertNotIn('--record-observations', command)
+            raise subprocess.TimeoutExpired(command, timeout)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'report.json'
+            output.write_text('{"verified_bootstrap_pins":["prior-success"]}')
+            with patch('sys.argv', ['reader_gc_graph.py', '--output', str(output), '--deadline-minutes', '1',
+                                    '--verify-bootstrap-pins']), patch('subprocess.run', side_effect=timeout), \
+                    patch.object(gc, 'HubBucketStore') as store:
+                self.assertEqual(gc.main(), 1)
+            store.assert_not_called()
+            report = json.loads(output.read_text())
+        self.assertEqual(report['verified_bootstrap_pins'], [])
+        self.assertFalse(report['graph_complete'])
+        self.assertFalse(report['deletion_authorized'])
+        self.assertEqual(report['buckets'], {})
+
     def test_completed_child_report_only_parent_records_observations(self):
         complete = {'version': 1, 'mode': 'report-only', 'graph_complete': True, 'blockers': [], 'buckets': {}}
         def child(command, **_kwargs):
@@ -57,22 +78,38 @@ class ReaderGcRetryTests(unittest.TestCase):
         incomplete = {"graph_complete": False, "blockers": ["root inventory did not stabilize after 6 rounds"],
                       "buckets": {}, "missing": []}
         complete = {"graph_complete": True, "blockers": [], "buckets": {}, "missing": []}
-        with patch.object(gc, "HubBucketStore", return_value=Mock()), \
+        with tempfile.TemporaryDirectory() as directory, patch.object(gc, "HubBucketStore", return_value=Mock()), \
                 patch.object(gc.ReferenceGraph, "build", side_effect=[incomplete, complete]), \
                 patch.object(gc.time, "sleep") as sleep, \
                 patch.object(gc, "read_gc_state", return_value={"version": 1, "kind": "reader-gc-state", "orphans": {}}), \
                 patch.object(gc, "plan_retention", return_value=({}, {})):
-            with patch("sys.argv", ["reader_gc_graph.py", "--output", "/tmp/gc-retry.json"]):
+            with patch("sys.argv", ["reader_gc_graph.py", "--output", str(Path(directory) / 'report.json')]):
                 self.assertEqual(gc.main(), 0)
         sleep.assert_called_once_with(1)
 
     def test_structural_blocker_is_not_retried(self):
         incomplete = {"graph_complete": False, "blockers": ["unknown root schema: bucket:path"],
                       "buckets": {}, "missing": []}
-        with patch.object(gc, "HubBucketStore", return_value=Mock()), \
+        with tempfile.TemporaryDirectory() as directory, patch.object(gc, "HubBucketStore", return_value=Mock()), \
                 patch.object(gc.ReferenceGraph, "build", return_value=incomplete) as build, \
                 patch.object(gc.time, "sleep") as sleep:
-            with patch("sys.argv", ["reader_gc_graph.py", "--output", "/tmp/gc-no-retry.json"]):
+            with patch("sys.argv", ["reader_gc_graph.py", "--output", str(Path(directory) / 'report.json')]):
                 self.assertEqual(gc.main(), 1)
         build.assert_called_once()
         sleep.assert_not_called()
+
+    def test_bootstrap_report_keeps_first_failure_instead_of_retrying_graph(self):
+        incomplete = {'graph_complete': False, 'blockers': ['root inventory recheck failed (PermissionError)'],
+                      'buckets': {}, 'verified_bootstrap_pins': []}
+        store = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'report.json'
+            with patch('sys.argv', ['reader_gc_graph.py', '--output', str(output), '--verify-bootstrap-pins']), \
+                    patch.object(gc, 'HubBucketStore', return_value=store), \
+                    patch.object(gc.ReferenceGraph, 'build', return_value=incomplete) as build, \
+                    patch.object(gc.time, 'sleep') as sleep:
+                self.assertEqual(gc.main(), 1)
+            self.assertEqual(json.loads(output.read_text()), incomplete)
+        build.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual(store.mock_calls, [])

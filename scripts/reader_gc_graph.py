@@ -22,7 +22,7 @@ from pathlib import Path
 try:
     from .reader_bucket_store import HubBucketStore, S3BucketStore
     from .shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
-    from . import reader_lifecycle, ccrd_lifecycle
+    from . import reader_lifecycle, ccrd_lifecycle, ccrd_bootstrap_retention, ccrd_raw_staging_pin
     from .reader_gc_stream import catalog_json
     from .reader_image_avif import avif_pages
 except ImportError:
@@ -30,6 +30,8 @@ except ImportError:
     from shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
     import reader_lifecycle
     import ccrd_lifecycle
+    import ccrd_bootstrap_retention
+    import ccrd_raw_staging_pin
     from reader_gc_stream import catalog_json
     from reader_image_avif import avif_pages
 
@@ -106,7 +108,7 @@ class ReferenceGraph:
     def __init__(self, store, include_input: bool = True, generation_grace_days: int = 0,
                  progress=None, workers: int = 8, max_rounds: int = 20, full_passes: int = 3,
                  deadline: float | None = None, processing_supersessions=None,
-                 consumer_resources=()):
+                 consumer_resources=(), *, verify_bootstrap_pins=False):
         self.store = store
         self.include_input = include_input
         self.files = {}
@@ -146,6 +148,8 @@ class ReferenceGraph:
         self.fingerprints = {}
         self.root_names = {}
         self.expected_resources = {}
+        self.bootstrap_pins = {} if verify_bootstrap_pins else None
+        self.observed_bootstrap_pin_paths = set()
         self.loaded_digests = {}
         self.resource_warnings = []
         self.external_pins = set()
@@ -168,12 +172,14 @@ class ReferenceGraph:
                 payload, digest = self.read_catalog(ref)
             elif (ref[0] == ccrd_lifecycle.BUCKET
                   and (ref[1] == 'control/cw0-publication-head.json'
-                       or ref[1].startswith('control/cw0-publications/'))):
-                # Transaction validators authenticate the entire canonical
-                # document. The graph projection drops fields such as source
-                # and observations, so it cannot validate content addresses.
+                       or ref[1].startswith(('control/cw0-publications/', ccrd_raw_staging_pin.PIN_PREFIX)))):
+                # These validators need complete documents, not graph projections.
                 raw = self.store.read_bytes(*ref)
-                payload, digest = decode(raw), hashlib.sha256(raw).hexdigest()
+                if ref[1].startswith(ccrd_raw_staging_pin.PIN_PREFIX):
+                    payload = ccrd_raw_staging_pin._json(raw, ccrd_raw_staging_pin.MAX_PIN, 'pin', canonical=True)
+                else:
+                    payload = decode(raw)
+                digest = hashlib.sha256(raw).hexdigest()
             elif hasattr(self.store, "read_graph_json"):
                 payload, digest = self.store.read_graph_json(*ref)
             else:
@@ -572,10 +578,17 @@ class ReferenceGraph:
                 return False
         if bucket == ccrd_lifecycle.BUCKET:
             try:
-                ccrd_lifecycle.references(payload, path)
+                declared = ccrd_lifecycle.references(payload, path)
             except (ValueError, KeyError, TypeError) as error:
                 self.blockers.add(f"invalid CCRD lifecycle schema: {path} ({type(error).__name__})")
                 return False
+            if path.startswith(ccrd_raw_staging_pin.PIN_PREFIX):
+                if self.bootstrap_pins is None:
+                    self.blockers.add('raw staging pin member verification is report-only; collection remains blocked')
+                elif payload['kind'] != ccrd_raw_staging_pin.BOOTSTRAP_KIND:
+                    self.blockers.add('raw staging pin member verification only supports v2 bootstrap pins')
+                else:
+                    self.bootstrap_pins[path] = len(ccrd_lifecycle.canonical(payload)), declared
             return True
         if is_root(path, bucket):
             if payload.get("kind") == "reader-v3-retirement":
@@ -737,10 +750,16 @@ class ReferenceGraph:
         self.progress("inventory-complete", bucket=bucket, objects=len(files))
         return files
 
+    def remember_bootstrap_paths(self, bucket, roots):
+        if self.bootstrap_pins is not None and bucket == ccrd_lifecycle.BUCKET:
+            self.observed_bootstrap_pin_paths.update(
+                path for path in roots if path.startswith(ccrd_raw_staging_pin.PIN_PREFIX))
+
     def set_inventory(self, bucket, files):
         self.files[bucket] = files
         self.ordered[bucket] = sorted(files)
         self.root_names[bucket] = {path for path in files if is_root(path, bucket)}
+        self.remember_bootstrap_paths(bucket, self.root_names[bucket])
 
     def drain(self, pool):
         # Keep every reader busy: one slow object must not stall a whole batch.
@@ -839,6 +858,7 @@ class ReferenceGraph:
             self.progress("root-inventory-recheck", bucket=bucket, round=round_number)
             roots = self.list_roots(bucket)
             self.root_names[bucket] = roots
+            self.remember_bootstrap_paths(bucket, roots)
             for path in sorted(roots):
                 ref = (bucket, path)
                 if ref in self.retired_roots:
@@ -875,6 +895,7 @@ class ReferenceGraph:
                 if protected_bucket == bucket:
                     self.protect_historical_djvu_visuals(bucket, source)
             roots = {path for path in latest if is_root(path, bucket)}
+            self.remember_bootstrap_paths(bucket, roots)
             new_roots |= bool(roots - known)
             self.root_names[bucket] = known | roots
         for ref in list(self.deferred):
@@ -997,15 +1018,29 @@ class ReferenceGraph:
         # A timed-out worker may still finish a network call and mutate graph
         # bookkeeping. Do not touch shared graph state until it has stopped.
         if timed_out:
-            return {'version': 1, 'mode': 'report-only', 'graph_complete': False,
-                    'blockers': ['GC scan deadline reached; partial inventory discarded'],
-                    'buckets': {}, 'deletion_authorized': False, 'workers_may_still_be_running': True,
-                    'consistency': 'deadline reached; partial inventory discarded'}
+            report = {'version': 1, 'mode': 'report-only', 'graph_complete': False,
+                      'blockers': ['GC scan deadline reached; partial inventory discarded'],
+                      'buckets': {}, 'deletion_authorized': False, 'workers_may_still_be_running': True,
+                      'consistency': 'deadline reached; partial inventory discarded'}
+            if self.bootstrap_pins is not None:
+                report['verified_bootstrap_pins'] = []
+            return report
         self.finalize()
         self.missing.update(ref for ref in self.consumer_resources if not self.input_retired(ref)
                             and ref[1] not in self.files.get(ref[0], ()))
         if self.missing:
             self.blockers.add("referenced objects are missing")
+        verification = {}
+        if self.bootstrap_pins is not None:
+            verification['verified_bootstrap_pins'] = []
+            if self.observed_bootstrap_pin_paths != self.bootstrap_pins.keys():
+                self.blockers.add('not every observed raw staging pin was validated as a v2 bootstrap root')
+            if not self.blockers:
+                try:
+                    verification['verified_bootstrap_pins'] = ccrd_bootstrap_retention.verify_closure(
+                        self.store, self.bootstrap_pins, deadline=self.deadline)
+                except ccrd_bootstrap_retention.VerificationError as error:
+                    self.blockers.add(str(error))
         buckets = {}
         complete = not self.blockers
         for bucket, files in self.files.items():
@@ -1035,13 +1070,15 @@ class ReferenceGraph:
                 "unreferenced": unreferenced,
                 "retired": retired,
                 "retained": retained,
-                "candidates": reclaimed if complete else [],
+                "candidates": reclaimed if complete and self.bootstrap_pins is None else [],
                 "unmanaged": unmanaged,
             }
         return {
             "version": 1, "mode": "report-only", "graph_complete": complete,
-            "consistency": "converged: every current root read at its latest listed version; "
-                           "references from earlier root versions unioned conservatively",
+            "consistency": ("read-only v2 retention report: separate object observations, not an atomic snapshot"
+                            if self.bootstrap_pins is not None else
+                            "converged: every current root read at its latest listed version; "
+                            "references from earlier root versions unioned conservatively"),
             "scanned_at": datetime.now(timezone.utc).isoformat(),
             "deletion_enabled": False,
             "warnings": sorted(set(self.resource_warnings)),
@@ -1053,6 +1090,7 @@ class ReferenceGraph:
                 for (bucket, path), evidence in sorted(self.released_processing.items())
                 if (bucket, path) in self.retired_roots and (bucket, path) not in self.references],
             "roots": [f"{b}:{p}" for b, p in sorted(self.root_hashes)],
+            **verification,
         }
 
 
@@ -1068,6 +1106,8 @@ def read_gc_state(store) -> dict:
 
 
 def orphan_observations(state, report):
+    if 'verified_bootstrap_pins' in report:
+        raise RuntimeError('bootstrap pin verification reports cannot authorize orphan observations')
     if not report.get("graph_complete"):
         raise RuntimeError("reference graph is incomplete; refusing orphan observations")
     current = {f"{bucket}:{path}" for bucket, data in report["buckets"].items()
@@ -1140,6 +1180,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--skip-input-bucket", action="store_true")
     parser.add_argument("--record-observations", action="store_true")
+    parser.add_argument("--verify-bootstrap-pins", action="store_true",
+                        help="stream and verify v2 pin members in a read-only report with no collection candidates")
     parser.add_argument("--storage", choices=("hub", "s3"), default="hub")
     parser.add_argument("--grace-days", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
@@ -1159,6 +1201,8 @@ def main() -> int:
             or args.deadline_minutes < 0 or args.snapshot_retries < 0 or args.snapshot_retries > 5
             or not 1 <= args.workers <= 128 or not 1 <= args.max_rounds <= 60):
         parser.error("grace periods, deadline and limit must be non-negative")
+    if args.verify_bootstrap_pins and (args.record_observations or args.allow_incomplete):
+        parser.error('--verify-bootstrap-pins cannot record observations or allow an incomplete report')
     if args.deadline_minutes:
         # Run a bounded scan in a child process: Python joins thread-pool
         # workers at interpreter exit even after shutdown(wait=False). A hung
@@ -1175,6 +1219,8 @@ def main() -> int:
                        '--snapshot-retries', str(args.snapshot_retries)]
             if args.skip_input_bucket:
                 command.append('--skip-input-bucket')
+            if args.verify_bootstrap_pins:
+                command.append('--verify-bootstrap-pins')
             try:
                 result = subprocess.run(command, timeout=args.deadline_minutes * 60, check=False)
             except subprocess.TimeoutExpired:
@@ -1182,6 +1228,8 @@ def main() -> int:
                           'blockers': ['GC scan exceeded wall-clock deadline; child process terminated'],
                           'buckets': {}, 'deletion_authorized': False,
                           'consistency': 'deadline reached; partial inventory discarded'}
+                if args.verify_bootstrap_pins:
+                    report['verified_bootstrap_pins'] = []
             else:
                 if not partial.is_file():
                     raise RuntimeError('GC scan child failed without a report')
@@ -1205,8 +1253,11 @@ def main() -> int:
     deadline = time.monotonic() + args.deadline_minutes * 60 if args.deadline_minutes > 0 else None
     for attempt in range(args.snapshot_retries + 1):
         report = ReferenceGraph(store, not args.skip_input_bucket, args.generation_grace_days,
-                                workers=args.workers, max_rounds=args.max_rounds, deadline=deadline).build()
-        if report.get('workers_may_still_be_running') or any(
+                                workers=args.workers, max_rounds=args.max_rounds, deadline=deadline,
+                                verify_bootstrap_pins=args.verify_bootstrap_pins).build()
+        # A new graph could forget an unreadable pin that disappeared in the
+        # first scan. In verification mode report that failure, not a retry.
+        if args.verify_bootstrap_pins or report.get('workers_may_still_be_running') or any(
                 "deadline reached" in blocker for blocker in report.get("blockers", [])):
             break
         if report["graph_complete"] or not any(
@@ -1218,7 +1269,7 @@ def main() -> int:
               f"({attempt + 2}/{args.snapshot_retries + 1})", flush=True)
         time.sleep(delay)
     assert report is not None
-    if report["graph_complete"]:
+    if report["graph_complete"] and not args.verify_bootstrap_pins:
         state, report["retention"] = plan_retention(read_gc_state(store), report, args.grace_days, args.limit)
         if args.record_observations:
             store.put_json(READER_ASSETS_BUCKET, "reader-index/reader_gc_state.json", state)

@@ -1,5 +1,6 @@
 """Release driver never repeats a Space or pointer mutation after interruption."""
 import unittest
+from functools import partial
 from unittest.mock import Mock, patch
 
 from scripts import ccrd_release_driver as driver
@@ -67,6 +68,25 @@ class ReleaseDriverTests(AutoActivateTests):
                 journal=journal,pointer_store=pointer,timeout=2,poll=1,
                 sleep=sleep,clock=lambda:now[0],step=Mock(side_effect=ValueError('foreign runtime')))
 
+    def test_runtime_pending_does_not_carry_write_authorization_into_next_poll(self):
+        bundle, journal, pointer, claimed = self.setup_transaction()
+        now = [0]
+
+        def sleep(seconds):
+            now[0] += seconds
+            self.hub.cutover()
+
+        with patch.object(driver.finalization.coordinator, 'observe_space',
+                          side_effect=driver.recovery.RuntimePending('starting')) as observe:
+            with self.assertRaisesRegex(RuntimeError, 'raw activation path exists'):
+                driver.resume(bundle, '1' * 32, token='fixture', api=self.api,
+                              journal=journal, pointer_store=pointer, timeout=10, poll=1, sleep=sleep,
+                              clock=lambda: now[0], step=partial(driver.finalization.step,
+                                                                store_factory=lambda **_k: self.store))
+        observe.assert_called_once()
+        self.assertEqual(journal.head, claimed.head_raw); self.assertEqual(pointer.writes, 0)
+        self.api.create_commit.assert_not_called()
+
     def test_claimed_unknown_never_replays_and_timeout_preserves_state(self):
         bundle, journal, pointer, _ = self.setup_transaction(); calls = []; clock = iter([0, 0, 1, 3])
         def step(mode, *_a, **_k):
@@ -125,10 +145,13 @@ class ReleaseDriverTests(AutoActivateTests):
         c = tx.advance(journal, c, 'space-verified', space_revision=CHILD, evidence=proof)
         c = tx.advance(journal, c, 'pointer-intent'); c = tx.claim_write(journal, c, operation='pointer')
         c = tx.advance(journal, c, 'pointer-verified'); tx.advance(journal, c, 'complete')
+        self.hub.cutover(); self.api.token = None
+        step = Mock()
         result = driver.resume(bundle, '1' * 32, token='fixture', api=self.api, journal=journal,
                                pointer_store=pointer, timeout=60, poll=1, sleep=lambda _: None,
-                               clock=lambda: 0, step=Mock())
+                               clock=lambda: 0, step=step)
         self.assertEqual(result['status'], 'already-complete-unchecked')
+        step.assert_not_called(); self.assertEqual(self.hub.calls, [])
         self.assertEqual(pointer.writes, 0)
 
     def test_workflow_keeps_explicit_writer_coordination_and_single_staged_run(self):

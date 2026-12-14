@@ -2,7 +2,8 @@
 
 Only immutable candidate generation objects and its manifest may be created.
 This does not activate Space, change current.json, or fence external writers.
-An unchanged source exits without a build or any remote writes.
+An unchanged source exits without a build or any remote writes. With --stage,
+even that result requires an authenticated pre-cutover Space and quiet journal.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from urllib.request import Request, urlopen
 try:
     from . import ccrd_candidate_assembly as assembly
     from . import ccrd_consumer_inspection as consumer
+    from . import ccrd_legacy_write_guard as legacy
     from . import ccrd_lifecycle as lifecycle
     from . import ccrd_local_candidate as local
     from . import ccrd_source_snapshot as snapshot
@@ -29,6 +31,7 @@ try:
 except ImportError:
     import ccrd_candidate_assembly as assembly
     import ccrd_consumer_inspection as consumer
+    import ccrd_legacy_write_guard as legacy
     import ccrd_lifecycle as lifecycle
     import ccrd_local_candidate as local
     import ccrd_source_snapshot as snapshot
@@ -85,9 +88,13 @@ def _source(token: str) -> tuple[bytes, dict]:
     return snapshot.capture(token)
 
 
-def run(work: Path, *, apply: bool, token: str, read_pointer=_read_pointer, capture=_source,
-        download=_download, observe=consumer.observe, get=consumer.get_bytes,
-        store_factory=objects.S3Store, journal_factory=journal_s3.S3Store) -> dict:
+def _head(current):
+    return None if current is None else (current.head_raw, current.etag)
+
+
+def run(work: Path, *, apply: bool, token: str, hf_token: str | None = None,
+        read_pointer=_read_pointer, capture=_source, download=_download, observe=consumer.observe,
+        get=consumer.get_bytes, store_factory=objects.S3Store, journal_factory=journal_s3.S3Store) -> dict:
     if type(apply) is not bool:
         raise ValueError('CCRD staging mode must be explicit')
     if not isinstance(work, Path) or work.exists() or work.is_symlink() or not work.parent.is_dir():
@@ -97,6 +104,28 @@ def run(work: Path, *, apply: bool, token: str, read_pointer=_read_pointer, capt
     refs = assembly._metadata_parent(parent)
     expected_text = {key: parent['source_overrides'][str(space.source.CORPUS_PATH)][key]
                      for key in ('bytes', 'sha256')}
+    if apply:
+        revision = legacy.require_index_only_space(hf_token)
+        journal_store = journal_factory()
+        journal = tx.load(journal_store)
+        if journal is not None:
+            tx.audit(journal_store, journal)
+            state = journal.record['state']
+            if state not in {'complete', 'rolled-back'}:
+                raise ValueError('CCRD publication journal has unfinished work')
+            pointer_digest = 'candidate_manifest_sha256' if state == 'complete' else 'parent_sha256'
+            if journal.record[pointer_digest] != hashlib.sha256(parent_raw).hexdigest():
+                raise ValueError('CCRD parent pointer differs from the audited terminal journal')
+        # Pin the audited head for this run. The head and pointer are not locks.
+        expected_head = _head(journal)
+
+        def check_journal(when):
+            if _head(tx.load(journal_store)) != expected_head:
+                raise ValueError('CCRD publication journal changed ' + when)
+
+        def check_space():
+            legacy.require_index_only_space(hf_token, expected_revision=revision)
+
     upstream, source_info = capture(token)
     actual = {'bytes': len(upstream), 'sha256': hashlib.sha256(upstream).hexdigest()}
     if (not isinstance(source_info, dict) or any(source_info.get(key) != value for key, value in actual.items())
@@ -105,16 +134,13 @@ def run(work: Path, *, apply: bool, token: str, read_pointer=_read_pointer, capt
     prior_consumer = observe(parent['generation'], expected_text)
     if read_pointer() != parent_raw:
         raise ValueError('CCRD parent changed during source inspection')
+    if apply:
+        check_journal('during source inspection')
+        check_space()
     if actual == expected_text:
         return {'kind': 'ccrd-auto-stage', 'status': 'unchanged', 'parent': parent['generation'],
                 'remote_writes': 0, 'pointer_written': False, 'consumer_switched': False,
                 'publication_ready': False, 'external_writers_verified': False}
-    journal_store = journal_factory() if apply else None
-    journal = tx.load(journal_store) if journal_store is not None else None
-    if journal is not None:
-        tx.audit(journal_store, journal)
-        if journal.record['state'] not in {'complete', 'rolled-back'}:
-            raise ValueError('CCRD publication journal has unfinished work')
     old = get(consumer.BASE + '/api/download/CW:0', consumer.MAX_TEXT_BYTES)
     if {'bytes': len(old), 'sha256': hashlib.sha256(old).hexdigest()} != expected_text:
         raise ValueError('CCRD parent consumer text differs before building')
@@ -157,26 +183,20 @@ def run(work: Path, *, apply: bool, token: str, read_pointer=_read_pointer, capt
         output.write('\n')
     if not apply:
         return {**result, 'kind': 'ccrd-auto-stage', 'status': 'built-local-only'}
-    journal_store = journal_factory(); current = tx.load(journal_store)
-    if current is not None:
-        tx.audit(journal_store, current)
-        if current.record['state'] not in {'complete', 'rolled-back'}:
-            raise ValueError('CCRD publication journal became active before staging')
+    check_journal('before staging')
+    check_space()
     store = store_factory(generation=plan['generation'])
     if store.parent_pointer() != parent_raw:
         raise ValueError('CCRD S3 parent differs from verified parent')
-    # Pin the exact terminal journal head for the duration of this candidate's
-    # writes. The head and pointer are not locks against outside writers.
-    expected_head = None if current is None else (current.head_raw, current.etag)
+
     def write_guard():
-        observed = tx.load(journal_store)
-        if (None if observed is None else (observed.head_raw, observed.etag)) != expected_head:
-            raise ValueError('CCRD publication journal changed during staging')
         raw, info = capture(token)
         if raw != upstream or info != source_info:
             raise ValueError('CCRD source changed during staging')
+        check_journal('during staging')
         if store.parent_pointer() != parent_raw:
             raise ValueError('CCRD parent pointer changed during staging')
+        check_space()
     staged = objects.stage(plan, approved_description=description, parent_root=metadata_root,
                            candidate_root=work / 'candidate/metadata', candidate_cw=work / 'candidate/cw/CW.sqlite3',
                            store=store, before_create=write_guard)
@@ -203,10 +223,14 @@ def run(work: Path, *, apply: bool, token: str, read_pointer=_read_pointer, capt
     # The candidate is only eligible for handoff while the original source,
     # pointer and actual consumer still agree; staging remains non-activation.
     final_raw, final_info = capture(token)
-    if final_raw != upstream or final_info != source_info or read_pointer() != parent_raw:
-        raise ValueError('CCRD source or parent changed during candidate packaging')
+    if final_raw != upstream or final_info != source_info:
+        raise ValueError('CCRD source changed during candidate packaging')
     if observe(parent['generation'], expected_text) != prior_consumer:
         raise ValueError('CCRD consumer changed during candidate packaging')
+    if read_pointer() != parent_raw:
+        raise ValueError('CCRD parent changed during candidate packaging')
+    check_journal('during candidate packaging')
+    check_space()
     with (work / 'bundle-ready').open('x', encoding='utf-8') as output:
         output.write(plan['manifest_sha256'] + '\n')
     return {'kind': 'ccrd-auto-stage', 'status': 'staged', 'parent': parent['generation'],
@@ -225,7 +249,8 @@ def main(argv=None) -> int:
     if (args.report.exists() or args.report.is_symlink() or args.report.resolve() == args.work.resolve()
             or args.work.resolve() in args.report.resolve().parents):
         raise ValueError('CCRD report must be a new path outside the work directory')
-    result = run(args.work, apply=args.stage, token=os.environ.get('GITHUB_TOKEN', ''))
+    result = run(args.work, apply=args.stage, token=os.environ.get('GITHUB_TOKEN', ''),
+                 hf_token=os.environ.get('HF_TOKEN') if args.stage else None)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open('x', encoding='utf-8') as stream:
         json.dump(result, stream, sort_keys=True, ensure_ascii=False); stream.write('\n')

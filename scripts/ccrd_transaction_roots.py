@@ -1,11 +1,12 @@
 """Fail-closed retention roots for an in-flight CCRD CW:0 transaction.
 
-The durable intent contains both full manifests.  A graph must retain the
-union of their qualified resources; malformed or incomplete journal objects
-must block collection rather than silently discard provenance.
+The durable intent contains both full manifests. A graph must retain the
+union of their qualified resources and, for a raw-backed intent, both exact
+raw staging pins. A retention edge is not proof that a pin exists or is approved.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -24,14 +25,9 @@ def _json_bytes(value):
     return lifecycle.canonical(value)
 
 
-def _intent_references(value: dict, path: str) -> list[dict]:
-    match = PATH.fullmatch(path)
-    if not match or match.group(2) != 'intents':
-        raise ValueError('invalid CCRD durable intent path')
-    raw = _json_bytes(value)
-    import hashlib
-    if hashlib.sha256(raw).hexdigest() != match.group(3):
-        raise ValueError('CCRD durable intent content address differs')
+def _intent_references(value: dict, raw: bytes, digest: str) -> list[dict]:
+    if len(raw) > transaction.MAX_BYTES:
+        raise ValueError('CCRD durable intent retention root is oversized')
     try:
         parent_raw = bytes.fromhex(value['parent_pointer_hex'])
         candidate_raw = bytes.fromhex(value['candidate_manifest_hex'])
@@ -41,16 +37,23 @@ def _intent_references(value: dict, path: str) -> list[dict]:
         candidate = json.loads(candidate_raw)
         identity = {'parent_sha256': parent_sha, 'candidate_generation': candidate['generation'],
                     'candidate_manifest_sha256': candidate_sha, 'activation_plan_sha256': plan['plan_sha256'],
-                    'parent_space_revision': plan['parent_revision']}
-        transaction._intent(raw, identity)
+                    'parent_space_revision': plan['parent_revision'], 'durable_intent_sha256': digest}
+        raw_intent = value.get('version') == 2
+        if raw_intent:
+            transaction.decode_raw_intent(raw, identity)
+        else:
+            transaction._intent(raw, identity)
         refs = [*lifecycle.references(json.loads(parent_raw), 'current.json'),
                 *lifecycle.references(candidate, 'current.json')]
-    except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (KeyError, TypeError, ValueError, RecursionError) as error:
         raise ValueError('invalid CCRD durable intent retention roots') from error
     # The immutable generation manifest itself is a rollback/activation root.
     refs.append({'bucket': lifecycle.BUCKET,
                  'path': f"generations/{candidate['generation']}/manifest.json",
                  'bytes': len(candidate_raw), 'sha256': candidate_sha, 'role': 'runtime'})
+    if raw_intent:
+        for side in ('parent_pin', 'child_pin'):
+            refs.append({'bucket': lifecycle.BUCKET, **value['raw_binding'][side], 'role': 'runtime'})
     unique = {}
     for ref in refs:
         key = (ref['bucket'], ref['path'])
@@ -69,12 +72,11 @@ def references(value: dict, path: str) -> list[dict] | None:
     if not match:
         return None
     transaction_id, kind, digest = match.groups()
-    import hashlib
     raw = _json_bytes(value)
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError('CCRD journal content address differs')
     if kind == 'intents':
-        return _intent_references(value, path)
+        return _intent_references(value, raw, digest)
     if kind == 'records':
         record = transaction._record(raw)
         if record['transaction'] != transaction_id:

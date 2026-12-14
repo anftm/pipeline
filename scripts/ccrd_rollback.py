@@ -2,8 +2,12 @@
 
 Restores only the six paths from an exact durable activation intent. Candidate
 or parent is determined by reading the current revision, files, runtime and
-pointer; no retry is implied by absence. CAS and parent_commit do not fence an
-already in-flight or unknown external writer. Post-pointer rollback is refused.
+pointer. Every transition also reads the parent immutable manifest selected by
+the original activation. Callers supply its exact-generation read adapter (with
+``generation`` and ``read_manifest()``); current.json is not a substitute.
+The caller still owns live index-only writer guards. CAS and parent_commit do
+not fence external writers. Post-pointer rollback is refused, and an uncertain
+commit is observed, not retried.
 """
 from __future__ import annotations
 
@@ -37,6 +41,12 @@ def _pointer(pointer_store, parent: bytes) -> str:
     return tx.strong_etag(etag)
 
 
+def _immutable_parent(parent_store, parent: bytes, plan: dict, parent_sha256: str) -> None:
+    reference = activation.decode(bytes.fromhex(plan['parent_activation_hex']),
+                                  plan['parent_generation'], parent_sha256)
+    coordinator._immutable_parent(parent_store, parent, reference)
+
+
 def _read_parent(plan: dict, *, get) -> dict[str, bytes]:
     expected = recovery._parent_map(plan)
     files = {}
@@ -50,8 +60,8 @@ def _read_parent(plan: dict, *, get) -> dict[str, bytes]:
     return files
 
 
-def start(store, pointer_store, *, api, get=space._get, child_of=recovery.direct_child) -> tx.Current:
-    """Record rollback intent only while pointer is still the exact parent."""
+def start(store, pointer_store, *, api, parent_store, get=space._get, child_of=recovery.direct_child) -> tx.Current:
+    """Record rollback intent only while the exact parent pointer and manifest agree."""
     current = coordinator._current(store, *sorted(ROLLBACK_ALLOWED))
     intent = coordinator._intent(store, current)
     parent = bytes.fromhex(intent['parent_pointer_hex']); plan = intent['activation_plan']
@@ -66,13 +76,14 @@ def start(store, pointer_store, *, api, get=space._get, child_of=recovery.direct
     space._revision(api, observed['revision'])
     if _pointer(pointer_store, parent) != etag:
         raise ValueError('CCRD parent pointer changed during rollback inspection')
+    _immutable_parent(parent_store, parent, plan, current.record['parent_sha256'])
     result = tx.advance(store, current, 'rollback-intent')
     if _pointer(pointer_store, parent) != etag:
         raise ValueError('CCRD parent pointer changed after rollback intent; halt and inspect')
     return result
 
 
-def apply_once(store, pointer_store, *, api, get=space._get, child_of=recovery.direct_child) -> dict:
+def apply_once(store, pointer_store, *, api, parent_store, get=space._get, child_of=recovery.direct_child) -> dict:
     """Restore the exact six parent paths with one parent-commit-guarded write."""
     current = coordinator._current(store, 'rollback-intent')
     intent = coordinator._intent(store, current)
@@ -88,6 +99,7 @@ def apply_once(store, pointer_store, *, api, get=space._get, child_of=recovery.d
     space._revision(api, observed['revision'])
     if _pointer(pointer_store, parent) != etag:
         raise ValueError('CCRD parent pointer changed before rollback claim')
+    _immutable_parent(parent_store, parent, plan, current.record['parent_sha256'])
     claimed = tx.claim_write(store, current, operation='rollback')
     from huggingface_hub import CommitOperationAdd
     operations = [CommitOperationAdd(path_in_repo=path, path_or_fileobj=raw) for path, raw in sorted(files.items())]
@@ -95,6 +107,9 @@ def apply_once(store, pointer_store, *, api, get=space._get, child_of=recovery.d
     if _pointer(pointer_store, parent) != etag:
         raise ValueError('CCRD parent pointer changed after rollback claim')
     tx.check_write_claim(store, claimed, operation='rollback')
+    # Direct callers need this check too; finalization repeats it after its
+    # outer Space guard and action-owned claim check, at the actual dispatch.
+    _immutable_parent(parent_store, parent, plan, current.record['parent_sha256'])
     commit = api.create_commit(repo_id=space.SPACE, repo_type='space', parent_commit=observed['revision'],
                                commit_message='Restore verified CCRD parent activation', operations=operations)
     revision = getattr(commit, 'oid', None)
@@ -107,9 +122,9 @@ def apply_once(store, pointer_store, *, api, get=space._get, child_of=recovery.d
             'external_writers_verified': False}
 
 
-def observe(store, pointer_store, *, api, get=space._get, child_of=recovery.direct_child,
+def observe(store, pointer_store, *, api, parent_store, get=space._get, child_of=recovery.direct_child,
             observe_activation=activation.observe, observe_consumer=consumer.observe) -> dict:
-    """Verify actual restored paths, Space activation, consumer and exact pointer."""
+    """Verify restored paths, activation, consumer, pointer and immutable parent."""
     current = coordinator._current(store, 'rollback-intent', 'rollback-claimed')
     intent = coordinator._intent(store, current)
     parent_raw = bytes.fromhex(intent['parent_pointer_hex']); parent = json.loads(parent_raw)
@@ -159,6 +174,7 @@ def observe(store, pointer_store, *, api, get=space._get, child_of=recovery.dire
                                  'consumer_parent_verified': True, 'activation_parent_verified': True,
                                  'pointer_parent_verified': True, 'activation': activated, 'consumer': consumed,
                                  'restored_paths': sorted(recovery._parent_map(plan)), 'status': status})
+    _immutable_parent(parent_store, parent_raw, plan, current.record['parent_sha256'])
     result = tx.advance(store, current, 'rolled-back', space_revision=observed_revision, evidence=proof)
     if _pointer(pointer_store, parent_raw) != etag:
         raise ValueError('CCRD parent pointer changed after rollback acceptance; halt and inspect')

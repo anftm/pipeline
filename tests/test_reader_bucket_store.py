@@ -1,10 +1,11 @@
+import hashlib
 import io
 import json
 import unittest
 import os
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from scripts.reader_bucket_store import HubBucketStore, S3BucketStore
 
@@ -96,7 +97,6 @@ class ReaderBucketStoreTests(unittest.TestCase):
         sleep.assert_not_called()
 
     def test_root_digest_retries_partial_reads_from_a_fresh_hash(self):
-        import hashlib
         import httpx
         from contextlib import contextmanager
         payload = b'complete root'
@@ -123,6 +123,123 @@ class ReaderBucketStoreTests(unittest.TestCase):
             self.assertEqual(store.digest('vomebook/reader-assets-v2', 'reader-index/root.json'),
                              hashlib.sha256(payload).hexdigest())
         self.assertEqual(calls, 2)
+
+    def hub_digest_response(self, chunks, *, status=200, headers=None):
+        import httpx
+        body = MagicMock(spec=httpx.SyncByteStream)
+        body.__iter__.return_value = iter(chunks)
+        response = httpx.Response(status, headers=headers, stream=body)
+        response.iter_bytes = Mock(side_effect=AssertionError('exact GET must read raw bytes'))
+        return response, body
+
+    def hub_digest_store(self, *responses):
+        import httpx
+        handler = Mock(side_effect=responses)
+        client = self.enterContext(httpx.Client(transport=httpx.MockTransport(handler), trust_env=False))
+        self.enterContext(patch('huggingface_hub.utils.get_session', return_value=client))
+        with patch('huggingface_hub.HfApi'):
+            store = HubBucketStore()
+        store.pace_resolver = Mock()
+        return store, handler
+
+    def test_hub_exact_digest_hashes_each_fresh_same_length_body(self):
+        first, first_body = self.hub_digest_response([b'ab', b'cd'], headers={'Content-Length': '4', 'ETag': 'same'})
+        second, second_body = self.hub_digest_response([b'wx', b'yz'],
+                                                       headers={'ETag': 'same', 'Transfer-Encoding': 'chunked'})
+        store, handler = self.hub_digest_store(first, second)
+        store.object_sizes[('vomebook/ccrd-index', 'a b/file')] = 99
+        for payload, body in [(b'abcd', first_body), (b'wxyz', second_body)]:
+            self.assertEqual(store.digest('vomebook/ccrd-index', 'a b/file', expected_bytes=4),
+                             hashlib.sha256(payload).hexdigest())
+            body.close.assert_called_once()
+        self.assertEqual(handler.call_count, 2)
+        for entry in handler.call_args_list:
+            request = entry.args[0]
+            self.assertEqual(request.method, 'GET')
+            self.assertEqual(request.url.raw_path, b'/buckets/vomebook/ccrd-index/resolve/a%20b/file')
+            self.assertEqual(request.headers['Accept-Encoding'], 'identity')
+            self.assertEqual(request.headers['Cache-Control'], 'no-cache')
+            self.assertNotIn('Range', request.headers)
+
+    def test_hub_exact_digest_rejects_invalid_response_before_reading(self):
+        for status, headers, error in [
+            (200, {'Content-Length': '3'}, 'Content-Length'),
+            (200, {'Content-Length': 'not a length'}, 'Content-Length'),
+            (206, {}, 'full unencoded'),
+            (200, {'Content-Range': ''}, 'full unencoded'),
+            (200, {'Content-Type': 'multipart/byteranges; boundary=part'}, 'full unencoded'),
+            (200, {'Content-Encoding': 'gzip'}, 'full unencoded'),
+            (200, {'Transfer-Encoding': 'gzip, chunked'}, 'full unencoded'),
+        ]:
+            with self.subTest(status=status, headers=headers):
+                response, body = self.hub_digest_response([b'abcd'], status=status, headers=headers)
+                store, handler = self.hub_digest_store(response)
+                with self.assertRaisesRegex(ValueError, error):
+                    store.digest('vomebook/ccrd-index', 'key', expected_bytes=4)
+                handler.assert_called_once()
+                body.__iter__.assert_not_called()
+                body.close.assert_called_once()
+
+    def test_hub_exact_digest_retries_transient_http_errors_without_reading_their_bodies(self):
+        throttled, throttle_body = self.hub_digest_response([b'not read'], status=429, headers={'Retry-After': '7'})
+        unavailable, unavailable_body = self.hub_digest_response([b'not read'], status=503)
+        good, good_body = self.hub_digest_response([b'abcd'])
+        store, handler = self.hub_digest_store(throttled, unavailable, good)
+        with patch('scripts.reader_bucket_store.time.sleep') as sleep, \
+                patch('scripts.reader_bucket_store.random.uniform', return_value=0):
+            self.assertEqual(store.digest('vomebook/ccrd-index', 'key', expected_bytes=4),
+                             hashlib.sha256(b'abcd').hexdigest())
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [7, 2])
+        self.assertEqual(handler.call_count, 3)
+        for body in (throttle_body, unavailable_body):
+            body.__iter__.assert_not_called()
+            body.close.assert_called_once()
+        good_body.close.assert_called_once()
+
+    def test_hub_exact_digest_does_not_retry_denied_or_missing_reads(self):
+        from httpx import HTTPStatusError
+        for status in (403, 404):
+            with self.subTest(status=status):
+                response, body = self.hub_digest_response([b'not read'], status=status)
+                store, handler = self.hub_digest_store(response)
+                with patch('scripts.reader_bucket_store.time.sleep') as sleep, self.assertRaises(HTTPStatusError):
+                    store.digest('vomebook/ccrd-index', 'key', expected_bytes=4)
+                handler.assert_called_once()
+                sleep.assert_not_called()
+                body.__iter__.assert_not_called()
+                body.close.assert_called_once()
+
+    def test_hub_exact_digest_counts_body_and_stops_at_oversize_chunk(self):
+        def oversized():
+            yield b'abcd'
+            yield b'e'
+            self.fail('read past the first excess chunk')
+
+        for chunks, error in [([b'abc'], 'shorter'), (oversized(), 'exceeds')]:
+            with self.subTest(error=error):
+                response, body = self.hub_digest_response(chunks, headers={'Content-Length': '4'})
+                store, handler = self.hub_digest_store(response)
+                with self.assertRaisesRegex(ValueError, error):
+                    store.digest('vomebook/ccrd-index', 'key', expected_bytes=4)
+                handler.assert_called_once()
+                body.close.assert_called_once()
+
+    def test_hub_exact_digest_retries_transport_failure_with_a_fresh_hash(self):
+        import httpx
+
+        def interrupted():
+            yield b'ab'
+            raise httpx.ReadError('interrupted')
+
+        first, first_body = self.hub_digest_response(interrupted())
+        second, second_body = self.hub_digest_response([b'wxyz'])
+        store, handler = self.hub_digest_store(first, second)
+        with patch('scripts.reader_bucket_store.time.sleep'):
+            self.assertEqual(store.digest('vomebook/ccrd-index', 'key', expected_bytes=4),
+                             hashlib.sha256(b'wxyz').hexdigest())
+        self.assertEqual(handler.call_count, 2)
+        first_body.close.assert_called_once()
+        second_body.close.assert_called_once()
 
     def test_hub_read_bytes_retries_resolver_429_and_honors_retry_after(self):
         import httpx
@@ -206,6 +323,98 @@ class ReaderBucketStoreTests(unittest.TestCase):
         client = Mock()
         client.get_object.return_value = {"Body": body, "ContentLength": 4}
         self.assertEqual(self.store(client).read_bytes("bucket", "path"), b"json")
+        self.assertTrue(body.closed)
+
+    def test_s3_exact_digest_hashes_each_fresh_same_length_body(self):
+        first, second = Mock(wraps=io.BytesIO(b'abcd')), Mock(wraps=io.BytesIO(b'wxyz'))
+        metadata = {'HTTPStatusCode': 200, 'HTTPHeaders': {'content-encoding': 'Identity'}}
+        client = Mock()
+        client.get_object.side_effect = [
+            {'Body': first, 'ResponseMetadata': metadata, 'ContentLength': 4, 'ETag': 'same'},
+            {'Body': second, 'ResponseMetadata': metadata, 'ETag': 'same'},
+        ]
+        store = self.store(client)
+        store.object_sizes = {('bucket', 'path'): 99}
+        for payload, body in [(b'abcd', first), (b'wxyz', second)]:
+            self.assertEqual(store.digest('bucket', 'path', expected_bytes=4), hashlib.sha256(payload).hexdigest())
+            self.assertEqual(body.read.call_args_list, [call(5), call(1)])
+            body.close.assert_called_once()
+        self.assertEqual(client.mock_calls, [call.get_object(Bucket='reader-assets-v2', Key='path')] * 2)
+        self.assertEqual(store._client.call_args_list, [call('vomebook')] * 2)
+
+    def test_s3_exact_digest_rejects_invalid_response_before_reading(self):
+        for fields, error in [
+            ({'ContentLength': 5}, 'ContentLength'),
+            ({'ContentLength': '4'}, 'ContentLength'),
+            ({'ResponseMetadata': {'HTTPStatusCode': 200, 'HTTPHeaders': {'Content-Length': '3'}},
+              'ContentLength': 4}, 'Content-Length'),
+            ({'ResponseMetadata': {'HTTPStatusCode': 206}}, 'full unencoded'),
+            ({'ResponseMetadata': {}}, 'full unencoded'),
+            ({'ContentRange': 'bytes 0-3/9'}, 'full unencoded'),
+            ({'ContentEncoding': 'gzip'}, 'full unencoded'),
+            ({'ResponseMetadata': {'HTTPStatusCode': 200, 'HTTPHeaders': {'content-encoding': 'gzip'}}},
+             'full unencoded'),
+        ]:
+            with self.subTest(fields=fields):
+                body = Mock()
+                client = Mock()
+                client.get_object.return_value = {'Body': body, 'ResponseMetadata': {'HTTPStatusCode': 200}, **fields}
+                store = self.store(client)
+                with self.assertRaisesRegex(ValueError, error):
+                    store.digest('bucket', 'path', expected_bytes=4)
+                self.assertEqual(client.mock_calls, [call.get_object(Bucket='reader-assets-v2', Key='path')])
+                store._client.assert_called_once_with('vomebook')
+                body.read.assert_not_called()
+                body.close.assert_called_once()
+
+    def test_s3_exact_digest_counts_body_and_caps_reads(self):
+        for payload, error, reads in [(b'abc', 'shorter', [call(5), call(2)]),
+                                      (b'abcdefgh', 'exceeds', [call(5)])]:
+            with self.subTest(error=error):
+                body = Mock(wraps=io.BytesIO(payload))
+                client = Mock()
+                client.get_object.return_value = {'Body': body, 'ResponseMetadata': {'HTTPStatusCode': 200},
+                                                  'ContentLength': 4}
+                with self.assertRaisesRegex(ValueError, error):
+                    self.store(client).digest('bucket', 'path', expected_bytes=4)
+                client.get_object.assert_called_once()
+                self.assertEqual(body.read.call_args_list, reads)
+                body.close.assert_called_once()
+
+    def test_s3_exact_digest_retries_transport_failure_with_a_fresh_hash(self):
+        from botocore.exceptions import ResponseStreamingError
+        first, second = Mock(), Mock(wraps=io.BytesIO(b'wxyz'))
+        first.read.side_effect = [b'ab', ResponseStreamingError(error='interrupted')]
+        client = Mock()
+        client.get_object.side_effect = [{'Body': body, 'ResponseMetadata': {'HTTPStatusCode': 200}}
+                                         for body in (first, second)]
+        store = self.store(client)
+        with patch('scripts.reader_bucket_store.time.sleep'):
+            self.assertEqual(store.digest('bucket', 'path', expected_bytes=4), hashlib.sha256(b'wxyz').hexdigest())
+        self.assertEqual(client.mock_calls, [call.get_object(Bucket='reader-assets-v2', Key='path')] * 2)
+        self.assertEqual(store._client.call_args_list, [call('vomebook')] * 2)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    def test_exact_digest_rejects_invalid_expected_bytes_without_a_request(self):
+        hub, handler = self.hub_digest_store()
+        s3 = self.store(Mock())
+        for store in (hub, s3):
+            for bad in (0, -1, True, False, 1.0, '1'):
+                with self.subTest(store=type(store).__name__, expected_bytes=bad):
+                    with self.assertRaisesRegex(ValueError, 'positive int'):
+                        store.digest('bucket', 'path', expected_bytes=bad)
+            with self.assertRaises(TypeError):
+                store.digest('bucket', 'path', 1)
+        handler.assert_not_called()
+        hub.pace_resolver.assert_not_called()
+        s3._client.assert_not_called()
+
+    def test_s3_default_digest_does_not_require_http_metadata(self):
+        body = io.BytesIO(b'abcd')
+        client = Mock()
+        client.get_object.return_value = {'Body': body, 'ContentLength': 4}
+        self.assertEqual(self.store(client).digest('bucket', 'path'), hashlib.sha256(b'abcd').hexdigest())
         self.assertTrue(body.closed)
 
     def test_s3_graph_read_retries_interrupted_streams_but_not_missing_objects(self):

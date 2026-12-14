@@ -3,6 +3,7 @@
 This command is deliberately manual. It checks exact staged objects, the live
 source and Space before recording an intent, then performs one parent-guarded
 commit. Unknown outcomes are left in the journal and never replayed here.
+This is an index-only writer and refuses a raw or unverified Space.
 """
 from __future__ import annotations
 
@@ -11,9 +12,11 @@ import json
 import os
 import secrets
 from pathlib import Path
+from urllib.parse import quote
 
 try:
     from . import ccrd_auto_stage as stage
+    from . import ccrd_legacy_write_guard as legacy
     from . import ccrd_lifecycle as lifecycle
     from . import ccrd_local_candidate as local
     from . import ccrd_pointer_transition as pointer
@@ -23,6 +26,7 @@ try:
     from . import ccrd_transaction_s3 as journal_s3
 except ImportError:
     import ccrd_auto_stage as stage
+    import ccrd_legacy_write_guard as legacy
     import ccrd_lifecycle as lifecycle
     import ccrd_local_candidate as local
     import ccrd_pointer_transition as pointer
@@ -94,9 +98,44 @@ def _materialize_metadata(root: Path, plan: dict, description: dict, *, download
             raise ValueError('CCRD staged candidate metadata readback differs')
 
 
+def _pinned_index_activation(token: str, revision: str) -> bytes:
+    """Fetch the small ordinary activation at the authenticated, exact revision.
+
+    Use the immutable Hub cache route directly, not a branch alias, a local
+    cache, or credentials forwarded through an arbitrary redirect.
+    """
+    if not isinstance(token, str) or not token.strip() or not isinstance(revision, str) or not space.SHA.fullmatch(revision):
+        raise ValueError('CCRD pinned index activation requires authenticated Space identity')
+    from huggingface_hub.utils import get_session
+    url = f'https://huggingface.co/api/resolve-cache/spaces/{space.SPACE}/{revision}/{quote(space.ACTIVATION, safe="")}'
+    try:
+        with get_session().stream('GET', url, timeout=20, follow_redirects=False,
+                                  headers={'Authorization': f'Bearer {token}', 'Cache-Control': 'no-cache',
+                                           'Accept-Encoding': 'identity'}) as response:
+            if (response.status_code != 200 or 'Location' in response.headers or 'Content-Range' in response.headers
+                    or response.headers.get('X-Repo-Commit') != revision
+                    or response.headers.get('Content-Encoding', 'identity') != 'identity'):
+                raise ValueError('unexpected pinned activation response')
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                if len(raw) + len(chunk) > space.MAX_ACTIVATION:
+                    raise ValueError('oversized pinned activation')
+                raw.extend(chunk)
+            length = response.headers.get('Content-Length')
+            if not raw or (length is not None and int(length) != len(raw)):
+                raise ValueError('empty or truncated pinned activation')
+            return bytes(raw)
+    except Exception:
+        raise ValueError('CCRD authenticated pinned index activation read failed') from None
+
+
 def start(bundle: Path, *, token: str, api, journal, pointer_store, store_factory=objects.S3Store,
           capture=stage._source, get=space._get, download=stage._download, metadata_root: Path) -> dict:
-    """Check the actual candidate and request exactly one Space activation."""
+    """Check the actual candidate and request exactly one Space activation.
+
+    The store factory must provide confined readers for both the candidate
+    and the parent generation named by the pinned Space activation.
+    """
     parent_raw, description, plan, new_text = _bundle(bundle)
     existing = coordinator.tx.load(journal)
     if existing is not None:
@@ -114,13 +153,30 @@ def start(bundle: Path, *, token: str, api, journal, pointer_store, store_factor
     immutable = store.read_manifest()
     if immutable != target:
         raise ValueError('CCRD staged immutable manifest is missing or changed')
-    info = api.space_info(space.SPACE, timeout=20)
-    revision = getattr(info, 'sha', None)
+    hf_token = getattr(api, 'token', None)
+    admitted = None
+
+    def check_dispatch():
+        if admitted is None:
+            raise ValueError('CCRD Space dispatch lacks an admitted action')
+        coordinator._immutable_parent(parent_store, parent_raw, reference)
+        admitted.check_dispatch('space')
+
+    # Recheck the parent and claim after the legacy guard's last live reads.
+    # The coordinator also checks them in its own pre-commit callback.
+    api = legacy._Guarded(api, check_dispatch,
+                          reads=('endpoint', 'token', 'space_info', 'get_space_runtime', 'get_space_variables'),
+                          writes=('create_commit',))
+    writers = legacy.PublicationWriters(journal, pointer_store, api)
+    journal, pointer_store, api = writers.journal, writers.pointer_store, writers.api
     source_capture = lambda: capture(token)[1]
     text = parent['source_overrides'][str(space.source.CORPUS_PATH)]
     expected = {key: text[key] for key in ('bytes', 'sha256')}
     consume = lambda: stage.consumer.observe(parent['generation'], expected)
-    parent_manifest = stage._read_pointer()
+    activated = _pinned_index_activation(hf_token, writers.revision)
+    reference = space.activation.decode(activated, parent['generation'], lifecycle.digest(parent_raw))
+    parent_store = store_factory(generation=reference['path'].split('/')[1])
+    parent_manifest = coordinator._immutable_parent(parent_store, parent_raw, reference)
     # Fetch the four exact immutable members before claiming any write.
     _materialize_metadata(metadata_root, plan, description, download=download)
     provisional = {'new_text': description['new_text'],
@@ -129,22 +185,30 @@ def start(bundle: Path, *, token: str, api, journal, pointer_store, store_factor
                                   'sha256': plan['manifest_sha256']},
                    'candidate_metadata': {path: description['metadata'][path] for path in space.metadata.PATHS}}
     space._local_changes(provisional, metadata_root, new_text)
-    plan_space = space.plan(parent_raw, plan, description, api=api, space_revision=revision, store=store,
+    plan_space = space.plan(parent_raw, plan, description, api=api, space_revision=writers.revision, store=store,
                             capture=source_capture, observe=consume, get=get,
                             current_manifest=parent_manifest, candidate_manifest=immutable)
+    if bytes.fromhex(plan_space['parent_activation_hex']) != activated:
+        raise ValueError('CCRD Space plan differs from the authenticated pinned index activation')
+    coordinator._immutable_parent(parent_store, parent_raw, reference)
     transaction = secrets.token_hex(16)
     print(json.dumps({'kind': 'ccrd-activation-intent-start', 'transaction': transaction,
                       'candidate': plan['generation'], 'external_writers_verified': False}, sort_keys=True), flush=True)
     current = coordinator.prepare(journal, parent_pointer=parent_raw, candidate_plan=plan, description=description,
                                   activation_plan=plan_space, pointer_store=pointer_store, transaction=transaction)
+    writers.raise_if_refused()
     print(json.dumps({'kind': 'ccrd-activation-intent', 'transaction': current.record['transaction'],
                       'candidate': plan['generation'], 'pointer_written': False,
                       'external_writers_verified': False}, sort_keys=True), flush=True)
-    coordinator.start_space(journal)
-    result = coordinator.apply_space_once(journal, candidate_plan=plan, description=description, api=api,
-                                          staging_store=store, capture=source_capture, observe=consume,
-                                          candidate_root=metadata_root, new_text=new_text,
-                                          current_manifest=parent_manifest, candidate_manifest=immutable, get=get)
+    current = coordinator.start_space(coordinator._AdmittedJournal(journal, current))
+    writers.raise_if_refused()
+    admitted = coordinator._AdmittedJournal(journal, current)
+    result = coordinator.apply_space_once(admitted, candidate_plan=plan, description=description,
+                                          api=api, staging_store=store, capture=source_capture, observe=consume,
+                                          candidate_root=metadata_root, new_text=new_text, current_manifest=parent_manifest,
+                                          candidate_manifest=immutable, get=get, parent_store=parent_store)
+    writers.raise_if_refused()
+    admitted.check()
     return {'kind': 'ccrd-activation-request', 'transaction': current.record['transaction'],
             'generation': plan['generation'], 'space_revision': result['revision'],
             'consumer_verified': False, 'pointer_written': False, 'external_writers_verified': False}

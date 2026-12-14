@@ -4,8 +4,12 @@ run-name: CCRD ${{ inputs.mode }} / transaction ${{ inputs.transaction }}
 on:
   workflow_dispatch:
     inputs:
+      execution_sha:
+        description: Independently approved 40-character execution commit on pipeline main
+        type: string
+        required: true
       stage_run:
-        description: Exact successful CCRD staging workflow run ID
+        description: Exact first-attempt run with successful CCRD stage and upload steps
         type: string
         required: true
       stage_sha:
@@ -45,11 +49,33 @@ concurrency:
 
 jobs:
   reconcile:
-    if: github.repository == 'anftm/pipeline'
+    if: github.repository == 'anftm/pipeline' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
+      - name: Check approved execution context before checkout
+        env:
+          APPROVED_EXECUTION_SHA: ${{ inputs.execution_sha }}
+          STAGE_RUN: ${{ inputs.stage_run }}
+          STAGE_SHA: ${{ inputs.stage_sha }}
+          TRANSACTION: ${{ inputs.transaction }}
+          WRITERS: ${{ inputs.known_writers_coordinated }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == anftm/pipeline && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_WORKFLOW_REF" == anftm/pipeline/.github/workflows/ccrd-finalize-staged.yml@refs/heads/main ]]
+          [[ "$APPROVED_EXECUTION_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$APPROVED_EXECUTION_SHA" && "$GITHUB_SHA" == "$APPROVED_EXECUTION_SHA" ]]
+          [[ "$WRITERS" == true && "$STAGE_RUN" =~ ^[1-9][0-9]{0,18}$ && "$STAGE_SHA" =~ ^[0-9a-f]{40}$ && "$TRANSACTION" =~ ^[0-9a-f]{32}$ ]]
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.execution_sha }}
+          persist-credentials: false
+      - name: Check approved checkout before running repository code
+        env:
+          APPROVED_EXECUTION_SHA: ${{ inputs.execution_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify HEAD)" == "$APPROVED_EXECUTION_SHA" ]]
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -57,37 +83,52 @@ jobs:
         run: pip install -r scripts/requirements.txt PyYAML==6.0.3
       - name: Exercise action and recovery contracts
         run: python -B -m unittest -v tests.test_ccrd_auto_finalize tests.test_ccrd_stage_provenance tests.test_ccrd_publication_coordinator tests.test_ccrd_rollback
-      - name: Verify staging workflow run provenance
+      - name: Authenticate and download the original staging artifact
+        id: stage_provenance
         env:
           GH_TOKEN: ${{ github.token }}
+          APPROVED_EXECUTION_SHA: ${{ inputs.execution_sha }}
           STAGE_RUN: ${{ inputs.stage_run }}
           STAGE_SHA: ${{ inputs.stage_sha }}
-          TRANSACTION: ${{ inputs.transaction }}
-          WRITERS: ${{ inputs.known_writers_coordinated }}
         run: |
           set -euo pipefail
-          [[ "$WRITERS" == 'true' && "$STAGE_RUN" =~ ^[0-9]+$ && "$STAGE_SHA" =~ ^[0-9a-f]{40}$ && "$TRANSACTION" =~ ^[0-9a-f]{32}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN" > "$RUNNER_TEMP/stage-run.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN/attempts/1/jobs?per_page=100" > "$RUNNER_TEMP/stage-jobs.json"
-          python -B scripts/ccrd_stage_provenance.py \
-            --run "$RUNNER_TEMP/stage-run.json" --jobs "$RUNNER_TEMP/stage-jobs.json" \
-            --run-id "$STAGE_RUN" --sha "$STAGE_SHA"
-      - name: Download exact staged candidate
-        uses: actions/download-artifact@v8
-        with:
-          name: ccrd-staged-candidate
-          path: ${{ runner.temp }}/ccrd-candidate
-          run-id: ${{ inputs.stage_run }}
-          github-token: ${{ github.token }}
+          [[ "$(git rev-parse --verify HEAD)" == "$APPROVED_EXECUTION_SHA" ]]
+          proof_dir=$(mktemp -d "$RUNNER_TEMP/ccrd-provenance.XXXXXXXX")
+          api_to_file() {
+            # Bash's file size limit is in KiB. Do not log API bodies or signed redirect URLs.
+            if ! (ulimit -c 0 && ulimit -f "$1" && timeout 120s gh api --hostname github.com -H 'Cache-Control: no-cache' "$3") > "$2" 2>/dev/null; then
+              echo 'Could not read bounded GitHub staging evidence' >&2
+              return 1
+            fi
+          }
+          run_api="repos/anftm/pipeline/actions/runs/$STAGE_RUN"
+          api_to_file 2048 "$proof_dir/run.json" "$run_api"
+          api_to_file 2048 "$proof_dir/jobs.json" "$run_api/attempts/1/jobs?per_page=100"
+          api_to_file 2048 "$proof_dir/artifacts.json" "$run_api/artifacts?per_page=100"
+          evidence=(--run "$proof_dir/run.json" --jobs "$proof_dir/jobs.json" --run-id "$STAGE_RUN"
+                    --sha "$STAGE_SHA" --artifacts "$proof_dir/artifacts.json")
+          artifact_id=$(python -IB scripts/ccrd_stage_provenance.py "${evidence[@]}")
+          [[ "$artifact_id" =~ ^[1-9][0-9]{0,18}$ ]]
+          api_to_file 65536 "$proof_dir/artifact.zip" "repos/anftm/pipeline/actions/artifacts/$artifact_id/zip"
+          # Do not admit a run that moved to another attempt during the download.
+          api_to_file 2048 "$proof_dir/run.json" "$run_api"
+          python -IB scripts/ccrd_stage_provenance.py "${evidence[@]}" \
+            --archive "$proof_dir/artifact.zip" --bundle "$RUNNER_TEMP/ccrd-candidate"
+          [[ "$(git rev-parse --verify HEAD)" == "$APPROVED_EXECUTION_SHA" ]]
       - name: Perform one journal-identified action
+        if: steps.stage_provenance.outcome == 'success'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          APPROVED_EXECUTION_SHA: ${{ inputs.execution_sha }}
           MODE: ${{ inputs.mode }}
           TRANSACTION: ${{ inputs.transaction }}
         run: |
           set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == anftm/pipeline && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_WORKFLOW_REF" == anftm/pipeline/.github/workflows/ccrd-finalize-staged.yml@refs/heads/main ]]
+          [[ "$APPROVED_EXECUTION_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$APPROVED_EXECUTION_SHA" && "$GITHUB_SHA" == "$APPROVED_EXECUTION_SHA" && "$(git rev-parse --verify HEAD)" == "$APPROVED_EXECUTION_SHA" ]]
           python -B scripts/ccrd_auto_finalize.py --known-writers-coordinated \
             --bundle "$RUNNER_TEMP/ccrd-candidate" --mode "$MODE" --transaction "$TRANSACTION"

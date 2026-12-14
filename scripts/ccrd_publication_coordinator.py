@@ -16,6 +16,7 @@ try:
     from . import ccrd_lifecycle as lifecycle
     from . import ccrd_pointer_transition as pointer
     from . import ccrd_space_activation as space
+    from . import ccrd_stage_objects as objects
     from . import ccrd_staging_plan as planning
     from . import ccrd_transaction as tx
 except ImportError:
@@ -25,8 +26,92 @@ except ImportError:
     import ccrd_lifecycle as lifecycle
     import ccrd_pointer_transition as pointer
     import ccrd_space_activation as space
+    import ccrd_stage_objects as objects
     import ccrd_staging_plan as planning
     import ccrd_transaction as tx
+
+
+class _AdmittedJournal:
+    """Bind one legacy action to its audited Current and at most its own next head.
+
+    Helpers (including rollback) may reload the journal, but cannot adopt an
+    otherwise eligible replacement head. Only the exact next head submitted
+    by this action can be accepted, including on an uncertain CAS readback.
+    This is a fresh observation and CAS guard, not a fence on other writers.
+    """
+
+    def __init__(self, store, current: tx.Current, *, before_write=None):
+        self._store, self._current = store, current
+        self._before_write = before_write
+        self._submitted = None
+        self._accepted = False
+        self._refusal = None
+
+    def check(self) -> tx.Current:
+        if self._refusal is not None:
+            raise self._refusal
+        try:
+            actual = tx.load(self._store)
+            if actual == self._current:
+                return actual
+            if (not self._accepted and self._submitted is not None and actual is not None
+                    and actual.head_raw == self._submitted
+                    and actual.record['prior'] == self._current.head['record']):
+                # load validated the exact record and head, including the new
+                # strong ETag. Pin that readback, not just its sequence/state.
+                self._current, self._accepted = actual, True
+                return actual
+            raise ValueError('CCRD admitted journal Current changed (head, record or ETag differs)')
+        except Exception as error:
+            self._refusal = error
+            raise
+
+    def read_head(self):
+        current = self.check()
+        return current.head_raw, current.etag
+
+    def check_dispatch(self, operation: str) -> None:
+        current = self.check()
+        if not self._accepted or current.record['state'] != f'{operation}-claimed':
+            self._refusal = ValueError('CCRD action does not own the exact current write claim')
+            raise self._refusal
+
+    def _check_write_boundary(self):
+        if self._before_write is not None:
+            try:
+                self._before_write()
+            except Exception as error:
+                # A legacy write may reconcile an exception by reading exact
+                # bytes. That never overrides this action's boundary refusal.
+                self._refusal = error
+                raise
+
+    def __getattr__(self, name):
+        if name in {'read_record', 'read_intent', 'read_evidence'}:
+            return getattr(self._store, name)
+        if name not in {'put_record', 'put_evidence'}:
+            raise AttributeError(name)
+
+        def put(*args, **kwargs):
+            self.check()
+            if self._submitted is not None:
+                self._refusal = ValueError('CCRD action cannot write another journal transition')
+                raise self._refusal
+            self._check_write_boundary()
+            return getattr(self._store, name)(*args, **kwargs)
+        return put
+
+    def put_head(self, raw, expected_etag):
+        current = self.check()
+        head = tx._head(raw)
+        if (self._submitted is not None or expected_etag != current.etag
+                or head['transaction'] != current.record['transaction']
+                or head['sequence'] != current.record['sequence'] + 1):
+            self._refusal = ValueError('CCRD action must write one exact successor of its admitted journal Current')
+            raise self._refusal
+        self._check_write_boundary()
+        self._submitted = raw
+        self._store.put_head(raw, expected_etag)
 
 
 def _current(store, *expected_states: str) -> tx.Current:
@@ -83,10 +168,25 @@ def start_space(store) -> tx.Current:
     return tx.advance(store, _current(store, 'prepared'), 'space-intent')
 
 
+def _immutable_parent(parent_store, parent_raw: bytes, reference: dict) -> bytes:
+    """Read the exact immutable manifest named by the validated index activation."""
+    if reference['path'] != f"generations/{getattr(parent_store, 'generation', None)}/manifest.json":
+        raise ValueError('CCRD parent immutable manifest reader points to a different generation')
+    raw = parent_store.read_manifest()
+    if not isinstance(raw, bytes) or raw != parent_raw or lifecycle.digest(raw) != reference['sha256']:
+        raise ValueError('CCRD parent immutable manifest is missing or differs from the pinned activation and pointer')
+    return raw
+
+
 def apply_space_once(store, *, candidate_plan: dict, description: dict, api, staging_store, capture, observe,
                      candidate_root, new_text: bytes, current_manifest: bytes, candidate_manifest: bytes,
-                     get=space._get) -> dict:
-    """Claim once, then request one parent-guarded Space commit; never replay."""
+                     get=space._get, parent_store=None) -> dict:
+    """Claim once, then request one parent-guarded Space commit; never replay.
+
+    Production activation supplies a confined parent store. Direct S3 callers
+    also re-read the immutable parent; lower-level injected stores without a
+    parent adapter retain the caller's independent manifest-read contract.
+    """
     current = _current(store, 'space-intent')
     intent = _intent(store, current)
     parent_raw = bytes.fromhex(intent['parent_pointer_hex'])
@@ -97,17 +197,29 @@ def apply_space_once(store, *, candidate_plan: dict, description: dict, api, sta
             or current_manifest != parent_raw or candidate_manifest != target_raw
             or description.get('candidate_identity') != plan.get('candidate_description_sha256')):
         raise ValueError('CCRD Space apply does not match the durable transaction intent')
+    reference = activation.decode(bytes.fromhex(plan['parent_activation_hex']), plan['parent_generation'],
+                                  current.record['parent_sha256'])
+    if parent_store is None and isinstance(staging_store, objects.S3Store):
+        parent_store = objects.S3Store(generation=plan['parent_generation'], store=staging_store.store)
+    if parent_store is not None:
+        current_manifest = _immutable_parent(parent_store, parent_raw, reference)
     claimed = tx.claim_write(store, current, operation='space')
+
+    def before_commit():
+        if parent_store is not None:
+            _immutable_parent(parent_store, parent_raw, reference)
+        tx.check_write_claim(store, claimed, operation='space')
+
     return space.apply(plan, parent_raw, candidate_plan, description, api=api, store=staging_store,
                        capture=capture, observe=observe, candidate_root=candidate_root, new_text=new_text,
                        current_manifest=current_manifest, candidate_manifest=candidate_manifest,
                        confirm_plan_sha256=current.record['activation_plan_sha256'], get=get,
-                       before_commit=lambda: tx.check_write_claim(store, claimed, operation='space'))
+                       before_commit=before_commit)
 
 
 def observe_space(store, *, api, get=space._get, child_of=recovery.direct_child,
                   observe_activation=activation.observe, observe_consumer=consumer.observe) -> dict:
-    """Reconcile a possibly-sent Space commit; never performs a write."""
+    """Reconcile a possibly-sent Space commit; only journal evidence can be written."""
     current = _current(store, 'space-intent', 'space-claimed'); intent = _intent(store, current)
     plan = intent['activation_plan']
     observed = recovery.observe(plan, api=api, get=get, child_of=child_of)
