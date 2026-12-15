@@ -61,6 +61,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-source-bytes", type=int, default=0,
                         help="maximum source bytes; 0 means unlimited")
     parser.add_argument("--extension", default="all")
+    parser.add_argument("--codec", choices=("avif", "webp"), default="avif",
+                        help="output codec for ordinary image batches (default: avif)")
+    parser.add_argument("--upgrade-profiles", action="store_true",
+                        help="rebuild existing non-AVIF entries under the target profile")
     parser.add_argument("--bucket", default=TARGET_BUCKET)
     parser.add_argument("--boost-canary", action="store_true")
     parser.add_argument("--apply", action="store_true")
@@ -285,7 +289,8 @@ def _validate_avif_still_frames(codec, frames):
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
               legacy_source_addressed: bool = False, boost_canary: bool = False,
               codec: str = 'webp', previous_source_sha256: str | None = None,
-              max_tiff_pages: int = avif.MAX_PAGES) -> tuple[dict, dict[str, str]]:
+              max_tiff_pages: int = avif.MAX_PAGES,
+              allow_animated_first_frame: bool = False) -> tuple[dict, dict[str, str]]:
     extension = item['extension']
     _validate_codec(extension, codec, legacy_source_addressed)
     work.mkdir(parents=True, exist_ok=True)
@@ -299,6 +304,8 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
             raise ValueError("image has invalid dimensions")
         _validate_frame_format(image, extension, codec)
         frames = _image_frames(image, extension, codec)
+        if codec == 'avif' and allow_animated_first_frame and extension not in avif.TIFF:
+            frames = 1
         if extension in avif.TIFF and frames > 1:
             _validate_avif_tiff_pages(codec, frames, max_tiff_pages)
             return build_pages(item, source, image, work, extension, source_digest, bucket,
@@ -449,7 +456,14 @@ def _load_plan_inputs(args):
     return revisions, extension
 
 
-def _completed_map(previous, retry_failures):
+def _completed_map(previous, retry_failures, *, upgrade_profiles=False, codec='avif'):
+    if upgrade_profiles:
+        completed = {entry['key']: entry.get('source_revision') for entry in previous['files']
+                     if _target_entry(entry, upgrade_profiles=True, codec=codec)}
+        if not retry_failures:
+            completed.update({entry['key']: entry.get('source_revision')
+                              for entry in previous.get('failures', [])})
+        return completed
     completed = {entry['key']: entry.get('source_revision') for entry in previous['files']}
     if not retry_failures:
         completed.update({entry['key']: entry.get('source_revision') for entry in previous.get('failures', [])})
@@ -469,20 +483,33 @@ def _pending_for_shard(selected, completed, shard_count, shard_index):
             if completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
 
 
-def _filter_reusable(selected, previous, token):
+def _target_entry(entry, *, upgrade_profiles, codec):
+    if not upgrade_profiles:
+        return True
+    if codec == 'avif' and entry.get('extension') != 'gif':
+        return avif.is_avif_entry(entry)
+    return not avif.is_avif_entry(entry)
+
+
+def _filter_reusable(selected, previous, token, *, upgrade_profiles=False, codec='avif'):
     # Dataset commits often advance because unrelated files changed. Reuse an
     # existing image only when the source's pinned LFS SHA-256 still matches;
     # absent/unknown hashes continue through normal download and conversion.
     failed_keys = {entry['key'] for entry in previous.get('failures', [])}
-    reuse = {**previous, 'files': [e for e in previous['files'] if e['key'] not in failed_keys]}
+    reuse_files = [e for e in previous['files'] if e['key'] not in failed_keys
+                   and _target_entry(e, upgrade_profiles=upgrade_profiles, codec=codec)]
+    reuse = {**previous, 'files': reuse_files}
     unchanged = unchanged_sources(selected, reuse, token)
     selected = [item for item in selected if f"{item['repo']}\0{item['path']}" not in unchanged]
     return selected, unchanged
 
 
 def _build_item_entries(item, folder, token, bucket, **options):
+    item_options = dict(options)
+    if item_options.get('codec') == 'avif' and item.get('extension') == 'gif':
+        item_options['codec'] = 'webp'
     try:
-        result, files = build_one(item, folder / 'bundle', token, bucket, **options)
+        result, files = build_one(item, folder / 'bundle', token, bucket, **item_options)
         return [result], [], files, True
     except Exception as error:
         failure = source_failure(item, error)
@@ -492,7 +519,9 @@ def _build_item_entries(item, folder, token, bucket, **options):
 
 def _convert_selected(selected, args, token, index_name, previous):
     converted = failed = 0
+    codec = getattr(args, "codec", "avif")
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
+    options.update(codec=codec, allow_animated_first_frame=codec == 'avif')
     existing_avif = {e['key']: e.get('source_sha256') for e in previous['files'] if avif.is_avif_entry(e)}
     with tempfile.TemporaryDirectory(prefix="reader-image-v2-") as directory:
         work_root = Path(directory)
@@ -502,7 +531,8 @@ def _convert_selected(selected, args, token, index_name, previous):
             entries, failures, files, success = _build_item_entries(item, folder, token, args.bucket, **options)
             if success:
                 result = entries[0]
-                if result['key'] in existing_avif and result.get('source_sha256') == existing_avif[result['key']]:
+                if (codec == 'avif' and result['key'] in existing_avif
+                        and result.get('source_sha256') == existing_avif[result['key']]):
                     # The LFS fast path is not available for pinned Git blobs.
                     # Confirmed equal bytes are not a reason to downgrade AVIF.
                     continue
@@ -526,9 +556,13 @@ def main() -> int:
     shard = existing_index(args.bucket, token, index_name)
     canonical = shard if args.shard_count == 1 else existing_index(args.bucket, token, INDEX_NAME)
     previous = shard_baseline(shard, canonical, args.shard_index, args.shard_count)
-    completed = _completed_map(previous, getattr(args, 'retry_failures', False))
+    codec = getattr(args, 'codec', 'avif')
+    upgrade_profiles = getattr(args, 'upgrade_profiles', False)
+    completed = _completed_map(previous, getattr(args, 'retry_failures', False),
+                               upgrade_profiles=upgrade_profiles, codec=codec)
     selected = _pending_for_shard(selected, completed, args.shard_count, args.shard_index)
-    selected, unchanged = _filter_reusable(selected, previous, token)
+    selected, unchanged = _filter_reusable(selected, previous, token,
+                                           upgrade_profiles=upgrade_profiles, codec=codec)
     print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
     if args.limit:
         selected = selected[:args.limit]

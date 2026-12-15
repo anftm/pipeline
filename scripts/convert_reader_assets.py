@@ -45,15 +45,15 @@ from PIL import Image, ImageSequence
 
 try:
     from .reader_assets import (
-        EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT, NATIVE_MEDIA_PROFILE,
-        SPREADSHEET_HTML_PROFILE,
+        AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
+        NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
         PASSWORD_RE, canonical_json, load_json, needs_epub_chapters,
         object_profile_path, reusable_object_key, source_password, validate_storage_path,
     )
 except ImportError:
     from reader_assets import (
-        EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT, NATIVE_MEDIA_PROFILE,
-        SPREADSHEET_HTML_PROFILE,
+        AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
+        NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
         PASSWORD_RE, canonical_json, load_json, needs_epub_chapters,
         object_profile_path, reusable_object_key, source_password, validate_storage_path,
     )
@@ -765,10 +765,11 @@ def _media_format_names(media_format: dict) -> set[str]:
 
 def _validate_transcoded_video(video: dict, audio: list, format_names: set[str]) -> None:
     width, height = int(video.get("width") or 0), int(video.get("height") or 0)
-    if (video.get("codec_name") != "h264" or video.get("pix_fmt") != "yuv420p" or "mp4" not in format_names
+    if (video.get("codec_name") != "av1" or video.get("pix_fmt") != "yuv420p"
+            or "mp4" not in format_names
             or not 0 < width <= 1920 or not 0 < height <= 1080
             or (audio and audio[0].get("codec_name") != "aac")):
-        raise RuntimeError("conversion output is not compatible H.264/AAC video")
+        raise RuntimeError("conversion output is not compatible AV1/AAC MP4 video")
 
 
 def validate_media_output(path: Path, reader_mode: str) -> None:
@@ -780,8 +781,8 @@ def validate_media_output(path: Path, reader_mode: str) -> None:
     if unexpected:
         raise RuntimeError("media output contains unsupported streams")
     if reader_mode == "audio":
-        if len(audio) != 1 or video or audio[0].get("codec_name") != "mp3" or "mp3" not in format_names:
-            raise RuntimeError("conversion output is not compatible MP3 audio")
+        if len(audio) != 1 or video or audio[0].get("codec_name") != "opus" or "webm" not in format_names:
+            raise RuntimeError("conversion output is not compatible Opus WebM audio")
         return
     if reader_mode != "video" or len(video) != 1 or len(audio) > 1:
         raise RuntimeError("conversion output has invalid video streams")
@@ -817,9 +818,9 @@ def prepare_native_media_item(item: dict, source: Path) -> dict:
         return item
     prepared = dict(item)
     if item["reader_mode"] == "audio":
-        prepared.update(profile="ffmpeg-audio-mp3-v1", output_name="audio.mp3", transcode_media=True)
+        prepared.update(profile=AUDIO_OPUS_PROFILE, output_name="audio.webm", transcode_media=True)
     else:
-        prepared.update(profile="ffmpeg-video-mp4-h264-aac-v1", output_name="video.mp4", transcode_media=True)
+        prepared.update(profile=VIDEO_AV1_PROFILE, output_name="video.mp4", transcode_media=True)
     return prepared
 
 
@@ -2461,16 +2462,18 @@ def _run_ffmpeg(args: list[str], target: Path) -> None:
 def _transcode_audio(source: Path, target: Path) -> None:
     _run_ffmpeg([
         "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
-        "-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "3",
+        "-map_metadata", "-1", "-c:a", "libopus", "-b:a", "96k", "-vbr", "on",
+        "-compression_level", "10", "-application", "audio", "-ar", "48000", "-ac", "2",
     ], target)
 
 
 def _transcode_video(source: Path, target: Path) -> None:
     _run_ffmpeg([
         "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-        "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-map_metadata", "-1", "-c:v", "libsvtav1", "-preset", "8", "-crf", "34",
         "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart",
     ], target)
 
 
@@ -2478,14 +2481,15 @@ def _transcode_audio_with_black_video(source: Path, target: Path) -> None:
     _run_ffmpeg([
         "-f", "lavfi", "-i", "color=c=black:s=640x360:r=1",
         "-i", str(source), "-map", "0:v:0", "-map", "1:a:0", "-shortest",
-        "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-map_metadata", "-1", "-c:v", "libsvtav1", "-preset", "8", "-crf", "34",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart",
     ], target)
 
 
 def _convert_legacy_media(item: dict, source: Path, target: Path) -> None:
     ext = item["extension"]
-    if ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx"} and (
+    if ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "mp3", "asx"} and (
             ext != "asx" or item.get("source_media_mode") == "audio"):
         _transcode_audio(source, target)
     elif ext in {"asx", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv", "mov", "mp4"}:
@@ -2847,9 +2851,9 @@ def _prepare_conversion_item(item: dict, source: Path, source_bytes: int) -> dic
         item["source_media_mode"] = source_media_mode(source)
         if item["extension"] == "asx":
             if item["source_media_mode"] == "audio":
-                item.update(profile="ffmpeg-audio-mp3-v1", reader_mode="audio", output_name="audio.mp3")
+                item.update(profile=AUDIO_OPUS_PROFILE, reader_mode="audio", output_name="audio.webm")
             else:
-                item.update(profile="ffmpeg-video-mp4-h264-aac-v1", reader_mode="video", output_name="video.mp4")
+                item.update(profile=VIDEO_AV1_PROFILE, reader_mode="video", output_name="video.mp4")
     if item["extension"] in {"mht", "mhtml"} and source_bytes > MAX_MHTML_SOURCE_BYTES:
         raise RuntimeError("MHTML source exceeds size limit")
     return item

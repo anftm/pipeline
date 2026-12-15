@@ -47,10 +47,13 @@ def main() -> int:
             artifact = Path(uploads[entry["object"]])
             assert (entry["source_sha256"] == entry["sha256"]) is native, entry
             assert (entry["profile"] == converter.NATIVE_MEDIA_PROFILE) is native, entry
-            assert Path(entry["object"]).name == (f"audio.{extension}" if native and extension == "mp3"
-                else "audio.mp3" if entry["mode"] == "audio" else "video.mp4"), entry
+            expected_profile = (converter.AUDIO_OPUS_PROFILE if entry["mode"] == "audio"
+                                else converter.VIDEO_AV1_PROFILE)
             if not native:
+                assert entry["profile"] == expected_profile, entry
                 converter.validate_media_output(artifact, entry["mode"])
+            assert Path(entry["object"]).name == (f"audio.{extension}" if native and extension == "mp3"
+                else "audio.webm" if entry["mode"] == "audio" else "video.mp4"), entry
             results.append({"fixture": name, "native": native, "entry": entry,
                             "probe": converter.media_probe(artifact), "passed": True})
             print(f"{name}: native={native} object={entry['object']} passed", flush=True)

@@ -72,13 +72,13 @@ class ReaderAssetContractTests(unittest.TestCase):
             "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
             "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
             "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
-            "ape": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-            "wma": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-            "amr": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-            "aac": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
+            "ape": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
+            "wma": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
+            "amr": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
+            "aac": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
             "asx": ("ffmpeg-media-auto-v1", "video", "video.mp4"),
             "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
-            **{extension: ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4") for extension in (
+            **{extension: ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4") for extension in (
                 "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv",
             )},
         }
@@ -927,26 +927,26 @@ class ConverterTests(unittest.TestCase):
     def test_audio_conversion_uses_bounded_mp3_contract(self):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root)
-            source, target = work / "source.ape", work / "audio.mp3"
+            source, target = work / "source.ape", work / "audio.webm"
             source.write_bytes(b"audio")
             with patch.object(convert_reader_assets, "run_checked") as run:
                 convert_reader_assets.convert_file({"extension": "ape"}, source, target, work)
             command = run.call_args.args[0]
             self.assertEqual(command[0:6], ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
-            self.assertIn("libmp3lame", command)
+            self.assertIn("libopus", command)
             self.assertIn("0:a:0", command)
             self.assertEqual(run.call_args.kwargs["timeout_seconds"], convert_reader_assets.MEDIA_COMMAND_TIMEOUT_SECONDS)
 
     def test_aac_is_transcoded_to_the_same_validated_mp3_contract(self):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root)
-            source, target = work / "source.aac", work / "audio.mp3"
+            source, target = work / "source.aac", work / "audio.webm"
             source.write_bytes(b"aac-fixture")
             with patch.object(convert_reader_assets, "run_checked") as run:
                 convert_reader_assets.convert_file({"extension": "aac"}, source, target, work)
             command = run.call_args.args[0]
             self.assertIn("0:a:0", command)
-            self.assertIn("libmp3lame", command)
+            self.assertIn("libopus", command)
             self.assertEqual(command[-1], str(target))
             self.assertEqual(run.call_args.kwargs["timeout_seconds"], convert_reader_assets.MEDIA_COMMAND_TIMEOUT_SECONDS)
 
@@ -975,7 +975,7 @@ class ConverterTests(unittest.TestCase):
                 "output_name": "video.mp4"}
         with tempfile.TemporaryDirectory() as root, patch.object(convert_reader_assets, "media_probe", return_value=probe):
             converted = convert_reader_assets.prepare_native_media_item(item, Path(root) / "source.mp4")
-        self.assertEqual(converted["profile"], "ffmpeg-video-mp4-h264-aac-v1")
+        self.assertEqual(converted["profile"], "ffmpeg-video-mp4-av1-aac-v2")
         self.assertEqual(converted["output_name"], "video.mp4")
         self.assertTrue(converted["transcode_media"])
 
@@ -998,7 +998,7 @@ class ConverterTests(unittest.TestCase):
             with patch.object(convert_reader_assets, "run_checked") as run:
                 convert_reader_assets.convert_file({"extension": "flv"}, source, target, work)
             command = run.call_args.args[0]
-            for value in ("libx264", "yuv420p", "aac", "+faststart", "0:v:0", "0:a:0?"):
+            for value in ("libsvtav1", "-preset", "8", "-crf", "34", "yuv420p", "aac", "+faststart", "0:v:0", "0:a:0?"):
                 self.assertIn(value, command)
             self.assertEqual(run.call_args.kwargs["timeout_seconds"], convert_reader_assets.MEDIA_COMMAND_TIMEOUT_SECONDS)
 
@@ -1015,7 +1015,7 @@ class ConverterTests(unittest.TestCase):
             self.assertIn("color=c=black:s=640x360:r=1", command)
             self.assertIn("0:v:0", command)
             self.assertIn("1:a:0", command)
-            self.assertIn("libx264", command)
+            self.assertIn("libsvtav1", command)
             self.assertIn("aac", command)
 
     def test_static_image_conversion_outputs_webp(self):
@@ -1275,18 +1275,18 @@ aW1hZ2U=
             self.assertEqual(run.call_args.kwargs["timeout_seconds"], convert_reader_assets.POSTSCRIPT_COMMAND_TIMEOUT_SECONDS)
 
     def test_media_validation_requires_browser_compatible_streams(self):
-        audio = {"format": {"format_name": "mp3", "duration": "10"}, "streams": [
-            {"codec_type": "audio", "codec_name": "mp3"},
+        audio = {"format": {"format_name": "matroska,webm", "duration": "10"}, "streams": [
+            {"codec_type": "audio", "codec_name": "opus"},
         ]}
         video = {"format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "20"}, "streams": [
-            {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1920, "height": 1080},
+            {"codec_type": "video", "codec_name": "av1", "pix_fmt": "yuv420p", "width": 1920, "height": 1080},
             {"codec_type": "audio", "codec_name": "aac"},
         ]}
         with patch.object(convert_reader_assets, "media_probe", return_value=audio):
-            convert_reader_assets.validate_media_output(Path("audio.mp3"), "audio")
+            convert_reader_assets.validate_media_output(Path("audio.webm"), "audio")
         with patch.object(convert_reader_assets, "media_probe", return_value=video):
             convert_reader_assets.validate_media_output(Path("video.mp4"), "video")
-        video["streams"][0]["codec_name"] = "hevc"
+        video["streams"][0]["codec_name"] = "h264"
         with patch.object(convert_reader_assets, "media_probe", return_value=video), self.assertRaises(RuntimeError):
             convert_reader_assets.validate_media_output(Path("video.mp4"), "video")
 

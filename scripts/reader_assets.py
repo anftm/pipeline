@@ -24,6 +24,8 @@ SPREADSHEET_HTML_PROFILE = "libreoffice-native-html-spreadsheet-v1"
 SPREADSHEET_PAGE_PROFILE = "libreoffice-html-pages-spreadsheet-v6"
 SPREADSHEET_EXTENSIONS = frozenset({"xls", "xlsx", "csv", "ods"})
 NATIVE_MEDIA_PROFILE = "native-media-cdn-v1"
+AUDIO_OPUS_PROFILE = "ffmpeg-audio-opus-webm-v2"
+VIDEO_AV1_PROFILE = "ffmpeg-video-mp4-av1-aac-v2"
 BUCKET_NATIVE_MEDIA_EXTENSIONS = {
     **{extension: (NATIVE_MEDIA_PROFILE, "audio", f"audio.{extension}") for extension in (
         "mp3", "wav", "m4a", "flac", "mpga",
@@ -70,29 +72,29 @@ CONVERTIBLE_EXTENSIONS = {
     "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
     "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
     "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
-    "ape": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "aac": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "wma": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "amr": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
+    "ape": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "aac": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "wma": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "amr": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
     "asx": ("ffmpeg-media-auto-v1", "video", "video.mp4"),
-    "flac": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "m4a": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "mpga": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "wav": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
-    "flv": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "f4v": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "rm": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "rmvb": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "mkv": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "avi": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "mpg": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "mpeg": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "mts": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "ts": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "wmv": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
+    "flac": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "m4a": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "mpga": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "wav": (AUDIO_OPUS_PROFILE, "audio", "audio.webm"),
+    "flv": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "f4v": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "rm": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "rmvb": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "mkv": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "avi": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "mpg": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "mpeg": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "mts": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "ts": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "wmv": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
     "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
-    "mov": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
-    "mp4": ("ffmpeg-video-mp4-h264-aac-v1", "video", "video.mp4"),
+    "mov": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
+    "mp4": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
 }
 PROTECTED_PDF_CONTRACT = ("qpdf-decrypted-v1", "pdf", "document.pdf")
 GBK_PDF_CONTRACT = ("gbk-font-repair-v2", "pdf", "document.pdf")

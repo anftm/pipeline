@@ -13,13 +13,15 @@ from pathlib import Path
 
 try:
     from .convert_reader_assets import convert_item
-    from .reader_assets import bucket_conversion_contract, decode_search_payload, relative_path, source_url
+    from .reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
+                                bucket_conversion_contract, decode_search_payload, relative_path, source_url)
     from .reader_stream_index import (
         completed_revisions, merge_indexes, publish_checkpoint, read_index, source_failure, unchanged_sources,
     )
 except ImportError:
     from convert_reader_assets import convert_item
-    from reader_assets import bucket_conversion_contract, decode_search_payload, relative_path, source_url
+    from reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
+                               bucket_conversion_contract, decode_search_payload, relative_path, source_url)
     from reader_stream_index import (
         completed_revisions, merge_indexes, publish_checkpoint, read_index, source_failure, unchanged_sources,
     )
@@ -47,6 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--boost-canary", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--retry-failures", action="store_true")
+    parser.add_argument("--upgrade-profiles", action="store_true",
+                        help="re-encode previously native or legacy media into the modern profile")
     parser.add_argument("--strict", action="store_true")
     return parser.parse_args()
 
@@ -109,11 +113,22 @@ def select_records(path: Path, revisions: dict, kind: str, extension: str = "all
     return selected
 
 
-def build_one(item: dict, work: Path, bucket: str, *, boost_canary: bool = False) -> tuple[dict, dict[str, str]]:
+def modern_contract(kind: str) -> tuple[str, str, str] | None:
+    if kind == "audio":
+        return AUDIO_OPUS_PROFILE, "audio", "audio.webm"
+    if kind == "video":
+        return VIDEO_AV1_PROFILE, "video", "video.mp4"
+    return None
+
+
+def build_one(item: dict, work: Path, bucket: str, *, boost_canary: bool = False,
+              force_contract: tuple[str, str, str] | None = None) -> tuple[dict, dict[str, str]]:
     extension = item["extension"]
     contract = bucket_conversion_contract(item["repo"], item["path"], extension, item["source_bytes"])
     if contract is None:
         raise ValueError(f"no media contract for {extension}")
+    if force_contract is not None:
+        contract = force_contract
     profile, mode, output_name = contract
     source_url_value = source_url(item["repo"], item["revision"], item["path"])
     queue_item = {
@@ -169,11 +184,23 @@ def _shard_index(bucket: str, token: str | None, root: str, index_name: str,
 def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
                    token: str | None) -> tuple[list[dict], set]:
     completed = completed_revisions(previous, args.retry_failures)
+    failed_keys = {entry['key'] for entry in previous.get('failures', [])}
+    reuse_files = [entry for entry in previous.get('files', []) if entry['key'] not in failed_keys]
+    if getattr(args, "upgrade_profiles", False):
+        target = modern_contract(args.kind)
+        if target is not None:
+            profile = target[0]
+            completed = {entry['key']: entry.get('source_revision') for entry in previous.get('files', [])
+                         if entry.get('profile') == profile}
+            if not args.retry_failures:
+                completed.update({entry['key']: entry.get('source_revision')
+                                  for entry in previous.get('failures', [])})
+            reuse_files = [entry for entry in previous.get('files', [])
+                           if entry['key'] not in failed_keys and entry.get('profile') == profile]
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,
                                                  getattr(args, "extension", "all"))
                   if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
-    failed_keys = {entry['key'] for entry in previous.get('failures', [])}
-    reuse = {**previous, 'files': [entry for entry in previous.get('files', []) if entry['key'] not in failed_keys]}
+    reuse = {**previous, 'files': reuse_files}
     unchanged = unchanged_sources(candidates, reuse, token)
     selected = [item for item in candidates if f"{item['repo']}\0{item['path']}" not in unchanged
                 and completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
@@ -184,6 +211,10 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
                       root: str, index_name: str, token: str | None) -> int:
     converted, failed = 0, 0
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
+    if getattr(args, "upgrade_profiles", False):
+        force_contract = modern_contract(args.kind)
+        if force_contract is not None:
+            options["force_contract"] = force_contract
     with tempfile.TemporaryDirectory(prefix=f"reader-{args.kind}-") as directory:
         work = Path(directory)
         # A large or broken later source must not lose earlier successful work.

@@ -114,7 +114,7 @@ gh() {
                               cwd=ROOT, env=values, capture_output=True, text=True, timeout=5)
 
     def test_input_shape_and_actual_manual_automatic_run_names(self):
-        labels = {'image-stream': 'Reader/桶 · Build Image WebP Assets',
+        labels = {'image-stream': 'Reader/桶 · Build Image AVIF Assets',
                   'media-stream': 'Media streams {mode} (all)',
                   'ebook-stream': 'Ebook chapters {mode} (all)',
                   'office-chapters': 'Office chapters {mode}',
@@ -136,7 +136,7 @@ gh() {
                     self.assertFalse(schema[key].get('required', False))
                     self.assertEqual(schema[key].get('default', ''), '')
             else:
-                self.assertLessEqual(len(schema), 11 if name == 'image-stream' else 10)
+                self.assertLessEqual(len(schema), 12 if name == 'image-stream' else 11)
             for key, kind, default in (('automation_id', 'string', ''), ('defer_unify', 'boolean', False),
                                        ('search_generation', 'string', ''), ('expected_sha', 'string', '')):
                 self.assertEqual(schema[key]['type'], kind)

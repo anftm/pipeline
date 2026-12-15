@@ -31,7 +31,7 @@ _SPACE_FILENAMES = {
     't': {'document.txt', 'document.vcf', 'document.ini'}, 'k': {'document.md'},
     'i': {'document.webp', 'document.jpg', 'document.jpeg', 'document.png',
           'document.gif', 'document.bmp', 'page-manifest.json'},
-    'a': {'audio.mp3', 'audio.wav', 'audio.m4a', 'audio.flac', 'audio.mpga'},
+    'a': {'audio.mp3', 'audio.wav', 'audio.m4a', 'audio.flac', 'audio.mpga', 'audio.webm'},
     'v': {'video.mp4', 'video.mov'}, 'f': {'document.swf'},
 }
 _IMAGE_ROOT = r'pages/image/(?:jpg|jpeg|png|bmp|tif|tiff|webp|gif)/[0-9a-f]{64}/'

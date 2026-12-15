@@ -61,7 +61,9 @@ def shard_for(key: str, count: int) -> int:
 
 def reusable_entry(entry: dict) -> bool:
     expected = {"ffmpeg-audio-mp3-v1": "audio.mp3",
-                "ffmpeg-video-mp4-h264-aac-v1": "video.mp4"}.get(entry.get("profile"))
+                "ffmpeg-audio-opus-webm-v2": "audio.webm",
+                "ffmpeg-video-mp4-h264-aac-v1": "video.mp4",
+                "ffmpeg-video-mp4-av1-aac-v2": "video.mp4"}.get(entry.get("profile"))
     return expected is None or str(entry.get("object") or "").endswith("/" + expected)
 
 

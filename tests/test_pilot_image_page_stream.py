@@ -32,8 +32,9 @@ class ImageAssetStreamTests(unittest.TestCase):
                                    revisions=revisions, extension="all", bucket=stream.TARGET_BUCKET, retry_failures=False,
                                    search_data=root / "search.json", apply=False, strict=True)
             built = []
-            def build(item, work, _token, _bucket):
+            def build(item, work, _token, _bucket, **kwargs):
                 built.append(item['path'])
+                self.assertEqual(kwargs.get('codec'), 'avif')
                 image_root = 'pages/image/jpg/' + 'f' * 64
                 return {'key': f"repo\0{item['path']}", 'root': image_root,
                         'source_revision': item['revision'], 'path': image_root + '/document.webp'}, {}

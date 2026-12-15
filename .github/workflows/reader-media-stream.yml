@@ -56,6 +56,11 @@ on:
         required: true
         default: false
         type: boolean
+      upgrade_profiles:
+        description: Re-encode existing native/legacy media into AV1/Opus WebM/MP4
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -177,6 +182,7 @@ jobs:
           APPLY: ${{ inputs.apply }}
           BOOST_CANARY: ${{ inputs.boost_canary }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          UPGRADE_PROFILES: ${{ inputs.upgrade_profiles }}
         run: |
           if [[ "${BOOST_CANARY:-false}" != 'true' && "$APPLY" == 'true' && ! "$LIMIT" =~ ^[1-3]$ ]]; then
             echo 'apply requires 1-3 attempts per shard without canary intent' >&2; exit 1
@@ -184,6 +190,7 @@ jobs:
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo 'limit must be non-negative' >&2; exit 1; }
           args=(--kind media --extension "$KIND" --media-extension "$EXTENSION" --output output/media-matrix.json --verify-source-sha --report output/media-report.json)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
+          if [[ "${UPGRADE_PROFILES:-false}" == "true" ]]; then args+=(--profile-upgrade); fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/media-matrix.json)" >> "$GITHUB_OUTPUT"
       - run: tar -czf output/media-plan.tgz output/search_data.json state/commits.json output/media-matrix.json output/media-report.json
@@ -237,6 +244,7 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           BOOST_CANARY: ${{ inputs.boost_canary }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          UPGRADE_PROFILES: ${{ inputs.upgrade_profiles }}
         run: |
           [[ "${BOOST_CANARY:-false}" == 'true' || "$LIMIT" =~ ^[1-3]$ ]] || exit 1
           [[ "$SHARD" =~ ^[0-7]$ ]] || exit 1
@@ -244,6 +252,7 @@ jobs:
                 --shard-count 8 --shard-index "$SHARD" --apply --strict)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
           if [[ "$BOOST_CANARY" == 'true' ]]; then args+=(--boost-canary); fi
+          if [[ "${UPGRADE_PROFILES:-false}" == "true" ]]; then args+=(--upgrade-profiles); fi
           python scripts/pilot_media_stream.py "${args[@]}"
 
   finalize:

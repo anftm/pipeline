@@ -13,15 +13,19 @@ import re
 from huggingface_hub import HfFileSystem
 
 try:
-    from .reader_assets import bucket_conversion_contract, decode_search_payload, relative_path
+    from .reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
+                                bucket_conversion_contract, decode_search_payload, relative_path)
     from .reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from .reader_bucket_store import retry_read
     from .pilot_media_stream import MEDIA_EXTENSIONS
+    from . import reader_image_avif as avif
 except ImportError:
-    from reader_assets import bucket_conversion_contract, decode_search_payload, relative_path
+    from reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
+                               bucket_conversion_contract, decode_search_payload, relative_path)
     from reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from reader_bucket_store import retry_read
     from pilot_media_stream import MEDIA_EXTENSIONS
+    import reader_image_avif as avif
 
 
 KINDS = {
@@ -510,6 +514,11 @@ def main() -> int:
         candidates = [item for item in records if item["extension"] == extension]
         expected = (chapter_profile(extension, getattr(a, 'profile_upgrade', False))
                     if chapter_profile else None)
+        if getattr(a, 'profile_upgrade', False) and chapter_profile is None:
+            if a.kind == 'image':
+                expected = None if extension == 'gif' else avif.PROFILE
+            elif a.kind == 'media':
+                expected = {'audio': AUDIO_OPUS_PROFILE, 'video': VIDEO_AV1_PROFILE}.get(extension)
         if config["sharded"]:
             summary = _plan_sharded(fs, a, extension, candidates, expected, token, shard_index, include)
         else:

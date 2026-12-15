@@ -1,5 +1,5 @@
-name: Reader/桶 · Build Image WebP Assets
-run-name: ${{ inputs.automation_id && format('reader-auto/{0}', inputs.automation_id) || 'Reader/桶 · Build Image WebP Assets' }}
+name: Reader/桶 · Build Image AVIF Assets
+run-name: ${{ inputs.automation_id && format('reader-auto/{0}', inputs.automation_id) || 'Reader/桶 · Build Image AVIF Assets' }}
 
 on:
   # Manual bounded batches; no index reset and no automatic backlog run.
@@ -26,7 +26,7 @@ on:
         default: false
         type: boolean
       avif_canary:
-        description: 'Optional one-source AVIF canary JSON: {"repo":"owner/dataset","path":"file.png","reader_parent":"64 hex"}; leave empty for WebP'
+        description: 'Optional one-source AVIF canary JSON: {"repo":"owner/dataset","path":"file.png","reader_parent":"64 hex"}; leave empty for the normal AVIF batch'
         required: false
         type: string
         default: ''
@@ -54,6 +54,11 @@ on:
       retry_failures:
         description: Retry recorded image conversion failures
         required: true
+        default: false
+        type: boolean
+      upgrade_profiles:
+        description: Re-encode existing WebP entries into AVIF under a bounded profile upgrade
+        required: false
         default: false
         type: boolean
       apply:
@@ -202,6 +207,7 @@ jobs:
           APPLY: ${{ inputs.apply }}
           BOOST_CANARY: ${{ inputs.boost_canary }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          UPGRADE_PROFILES: ${{ inputs.upgrade_profiles }}
         run: |
           if [[ "${BOOST_CANARY:-false}" != 'true' && "$APPLY" == 'true' && ! "$LIMIT" =~ ^[1-3]$ ]]; then
             echo 'apply requires 1-3 attempts per shard without canary intent' >&2; exit 1
@@ -212,6 +218,7 @@ jobs:
                 --verify-source-sha --report output/image-report.json)
           if [[ "$SHARD" != 'all' ]]; then args+=(--shard-index "$SHARD"); fi
           if [[ "$RETRY_FAILURES" == 'true' ]]; then args+=(--retry-failures); fi
+          if [[ "${UPGRADE_PROFILES:-false}" == 'true' ]]; then args+=(--profile-upgrade); fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/image-matrix.json)" >> "$GITHUB_OUTPUT"
       - run: tar -czf output/image-plan.tgz output/search_data.json state/commits.json output/image-matrix.json output/image-report.json
@@ -260,12 +267,14 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           BOOST_CANARY: ${{ inputs.boost_canary }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          UPGRADE_PROFILES: ${{ inputs.upgrade_profiles }}
         run: |
           [[ "${BOOST_CANARY:-false}" == 'true' || "$LIMIT" =~ ^[1-3]$ ]] || exit 1
           [[ "$SHARD" =~ ^[0-7]$ ]] || exit 1
-          args=(--extension "$EXTENSION" --limit "$LIMIT" --shard-count 8 --shard-index "$SHARD" --apply --strict)
+          args=(--extension "$EXTENSION" --limit "$LIMIT" --shard-count 8 --shard-index "$SHARD" --codec avif --apply --strict)
           if [[ "$RETRY_FAILURES" == 'true' ]]; then args+=(--retry-failures); fi
           if [[ "$BOOST_CANARY" == 'true' ]]; then args+=(--boost-canary); fi
+          if [[ "${UPGRADE_PROFILES:-false}" == 'true' ]]; then args+=(--upgrade-profiles); fi
           python scripts/pilot_image_page_stream.py "${args[@]}"
 
   finalize:
