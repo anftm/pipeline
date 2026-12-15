@@ -63,7 +63,7 @@ class ReaderProjectionSyncTests(unittest.TestCase):
         publish = next(item for item in steps if item.get('name') == 'Publish the pinned projection to Pages')
         ack = next(item for item in steps if item.get('id') == 'ack')
         for step in (publish, ack):
-            for operation in ('unify', 'withdraw', 'reset-documents', 'remove-route', 'restore-route',
+            for operation in ('unify', 'repair-gbk-pdf', 'optimize-caj-pdf', 'withdraw', 'reset-documents', 'remove-route', 'restore-route',
                               'migrate-derived', 'resume-derived', 'redirect-derived',
                               'finalize-derived-redirects', 'publish-generation'):
                 self.assertTrue(condition(step['if'], operation=operation, changed='true'))

@@ -55,7 +55,9 @@ def source_spec(value):
     _validate_source_identity(value)
     for field in ("source_sha256", "repaired_sha256"):
         publication.text.sha(value.get(field))
-    _validate_previous_pdf(value.get("previous_pdf"))
+    previous = value.get("previous_pdf")
+    if previous is not None:
+        _validate_previous_pdf(previous)
     return value
 
 
@@ -157,33 +159,60 @@ def _load_inputs(store):
 
 
 def _verify_repair_inputs(spec,entry,catalog,sidecar,pinned):
-    key,previous=spec["source_key"],spec["previous_pdf"]
+    key,previous=spec["source_key"],spec.get("previous_pdf")
     if key in catalog["files"]:
         raise ValueError("repair must not replace a published v3 book or accepted text")
     root=object_root(spec);path=root+"/document.pdf";manifest_path=root+"/derived-manifest.json"
-    old=entry.get("new_path")==previous["path"] and entry.get("derived_sha256")==previous["sha256"]
+    old=(previous is not None and entry.get("new_path")==previous["path"]
+         and entry.get("derived_sha256")==previous["sha256"])
     already=(entry.get("new_path")==path and entry.get("derived_sha256")==spec["repaired_sha256"]
              and entry.get("profile")==reader_assets.GBK_PDF_CONTRACT[0])
     if (not (old or already) or entry.get("source_revision")!=spec["source_revision"]
             or entry.get("source_sha256")!=spec["source_sha256"] or entry.get("source_extension")!="pdf"):
         raise ValueError("derived source changed since repair was planned")
+    allowed=[mapping(path)]
+    if previous is not None:
+        allowed.append(mapping(previous["path"]))
     for base in (sidecar,pinned):
-        if base["f"].get(key) not in (mapping(previous["path"]),mapping(path)):
+        if base["f"].get(key) not in allowed:
             raise ValueError("repair source has changed routing or separately published text")
     return key,previous,root,path,manifest_path
 
 
+def _verify_new_inputs(spec,entry,catalog,sidecar,pinned):
+    key=spec["source_key"]
+    if entry or spec.get("previous_pdf") is not None:
+        raise ValueError("new repair source already has a derived PDF")
+    if key in catalog["files"]:
+        raise ValueError("repair must not replace a published v3 book or accepted text")
+    for base in (sidecar,pinned):
+        if key in base["f"]:
+            raise ValueError("new repair source already has a Reader route")
+    root=object_root(spec);path=root+"/document.pdf";manifest_path=root+"/derived-manifest.json"
+    return key,None,root,path,manifest_path
+
+
 def _prepare_book(store,spec,number,entry,catalog,sidecar,pinned,workspace,download):
-    key,previous,root,path,manifest_path=_verify_repair_inputs(spec,entry,catalog,sidecar,pinned)
+    if entry:
+        key,previous,root,path,manifest_path=_verify_repair_inputs(spec,entry,catalog,sidecar,pinned)
+    else:
+        key,previous,root,path,manifest_path=_verify_new_inputs(spec,entry,catalog,sidecar,pinned)
     repaired,verification=build(spec,(download or download_source)(spec,workspace/str(number)),workspace/str(number))
     resource=publication.metadata(shared.PDF_PAGES_BUCKET,path,repaired)
-    old_pdf=publication.v3.verified_read(previous,lambda ref:store.read_bytes(ref["bucket"],ref["path"]))
-    if len(PdfReader(io.BytesIO(old_pdf)).pages)!=spec["page_count"]:
-        raise ValueError("previous repair page count mismatch")
-    updated={**entry,"profile":reader_assets.GBK_PDF_CONTRACT[0],"derived_sha256":resource["sha256"],
-        "derived_bytes":resource["bytes"],"path":path,"new_path":path,"manifest_path":manifest_path,
-        "generation":reader_assets.GBK_PDF_CONTRACT[0],"bucket":shared.PDF_PAGES_BUCKET,
-        "previous_pdf":{**previous,"role":"provenance"},"verification":verification}
+    if previous is not None:
+        old_pdf=publication.v3.verified_read(previous,lambda ref:store.read_bytes(ref["bucket"],ref["path"]))
+        if len(PdfReader(io.BytesIO(old_pdf)).pages)!=spec["page_count"]:
+            raise ValueError("previous repair page count mismatch")
+    identity=None if entry else {"repo":key.split("\0")[0],"source_path":key.split("\0")[1]}
+    identity=identity or {}
+    identity.update({"source_revision":spec["source_revision"],
+                     "source_sha256":spec["source_sha256"],"source_extension":"pdf"})
+    updated={**entry,**identity,"key":key,"profile":reader_assets.GBK_PDF_CONTRACT[0],
+        "derived_sha256":resource["sha256"],"derived_bytes":resource["bytes"],"path":path,
+        "new_path":path,"manifest_path":manifest_path,"generation":reader_assets.GBK_PDF_CONTRACT[0],
+        "bucket":shared.PDF_PAGES_BUCKET,"verification":verification}
+    if previous is not None:
+        updated["previous_pdf"]={**previous,"role":"provenance"}
     manifest=publication.encode({**updated,"version":1,"kind":"pdf-derived-source"})
     return {"key":key,"root":root,"resource":resource,"bytes":repaired,
         "manifest_path":manifest_path,"manifest_bytes":manifest,"entry":updated}
@@ -224,7 +253,9 @@ def _write_prepared_objects(store,prepared):
 def _updated_indexes(derived,sidecar,prepared):
     updated_derived,updated_sidecar=copy.deepcopy(derived),copy.deepcopy(sidecar)
     replacements={book["key"]:book["entry"] for book in prepared}
+    existing={entry["key"] for entry in derived["files"]}
     updated_derived["files"]=[replacements.get(entry["key"],entry) for entry in derived["files"]]
+    updated_derived["files"].extend(book["entry"] for book in prepared if book["key"] not in existing)
     for book in prepared:
         updated_sidecar["f"][book["key"]]=mapping(book["resource"]["path"])
     return updated_derived,updated_sidecar

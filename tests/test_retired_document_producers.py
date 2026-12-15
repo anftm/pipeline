@@ -125,7 +125,7 @@ class RetiredDocumentProducerTests(unittest.TestCase):
                           'verify-exact-office-report', 'replace-exact-office-report', 'prepare-exact-ebook',
                           'replace-exact-ebook', 'recover-exact-ebook', 'prepare-single-chm',
                           'acknowledge-exact-promotion', 'stage-web-history', 'refresh-reader-consumers', 'reconcile-derived-index',
-                          'reconcile-sidecar', 'compact-legacy-history', 'publish-generation',
+                          'reconcile-sidecar', 'compact-legacy-history', 'repair-gbk-pdf', 'optimize-caj-pdf', 'publish-generation',
                           'verify-generation', 'verify-pages-lane'])
         self.assertEqual(inputs['operation']['default'], 'inspect')
         self.assertFalse(inputs['apply']['default'])

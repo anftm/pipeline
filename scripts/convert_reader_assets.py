@@ -1696,6 +1696,58 @@ def extract_kdh_pdf(source: Path, target: Path, work: Path) -> None:
     run_checked(["mutool", "clean", str(raw), str(target)])
 
 
+def _normalize_optimized_pdf(source: Path, target: Path) -> None:
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import ArrayObject, ByteStringObject
+    reader = PdfReader(source)
+    writer = PdfWriter(clone_from=reader)
+    metadata = {key: value for key, value in (reader.metadata or {}).items()
+                if key in ("/Title", "/Author", "/Subject", "/Keywords")}
+    metadata.update({"/Producer": "Reader CAJ PDF optimizer",
+                     "/CreationDate": "D:20000101000000Z", "/ModDate": "D:20000101000000Z"})
+    writer.add_metadata(metadata)
+    ident = ByteStringObject(b"\0" * 16)
+    writer._ID = ArrayObject([ident, ident])
+    with target.open("wb") as stream:
+        writer.write(stream)
+
+
+def optimize_caj_pdf(target: Path, work: Path) -> None:
+    """Keep CAJ/KDH page scans readable while stripping oversized print data.
+
+    Some caj2pdf and manual Print-to-PDF outputs carry 600 dpi tiles or
+    uncompressed page images that are tens to hundreds of times larger than
+    the source. Rewrite only the derivative, at ebook resolution, and keep the
+    original bytes whenever Ghostscript is unavailable, cannot preserve the
+    page count, or does not actually reduce the size. Normalize metadata and
+    the PDF ID so repeated conversions and reviewed repair candidates have the
+    same digest.
+    """
+    if not shutil.which("gs"):
+        return
+    optimized = work / "caj-optimized.pdf"
+    raw_optimized = work / "caj-optimized-gs.pdf"
+    try:
+        run_checked([
+            "gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.5", "-dPDFSETTINGS=/ebook",
+            "-dDetectDuplicateImages=true", "-dCompressFonts=true",
+            f"-sOutputFile={raw_optimized}", str(target),
+        ], timeout_seconds=1800)
+        if not raw_optimized.is_file():
+            return
+        _normalize_optimized_pdf(raw_optimized, optimized)
+        from pypdf import PdfReader
+        if (optimized.stat().st_size >= target.stat().st_size
+                or len(PdfReader(optimized).pages) != len(PdfReader(target).pages)):
+            return
+        shutil.move(optimized, target)
+    except Exception:
+        return
+    finally:
+        optimized.unlink(missing_ok=True)
+        raw_optimized.unlink(missing_ok=True)
+
 def convert_caj_family(source: Path, target: Path, work: Path) -> None:
     kind = detect_caj_family(source)
     if kind == "pdf":
@@ -1703,6 +1755,7 @@ def convert_caj_family(source: Path, target: Path, work: Path) -> None:
         return
     if kind == "kdh":
         extract_kdh_pdf(source, target, work)
+        optimize_caj_pdf(target, work)
         return
     converter = CAJ2PDF_DIR / "caj2pdf"
     if not converter.is_file():
@@ -1712,6 +1765,7 @@ def convert_caj_family(source: Path, target: Path, work: Path) -> None:
         if source_library.is_file():
             shutil.copyfile(source_library, work / library)
     run_checked(["python3", str(converter), "convert", str(source), "--output", str(target)], cwd=work)
+    optimize_caj_pdf(target, work)
 
 
 def validate_pdf_content(path: Path, work: Path) -> None:

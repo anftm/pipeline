@@ -71,6 +71,15 @@ class GbkPdfRepairTests(unittest.TestCase):
             self.assertFalse(reader_assets.known_gbk_pdf("Other/Teachers", folder + "/volume.pdf"))
         self.assertIsNone(reader_assets.source_conversion_contract(
             "VoiceOfML/Teachers", "A1 马克思&恩格斯/01-03 马克思恩格斯全集 林一章旧版（博览网版）/1上.pdf", "pdf"))
+        for volume in range(1, 12):
+            path = f"毛泽东著作/毛泽东著作 建国以来毛泽东文稿{volume}.pdf"
+            self.assertTrue(reader_assets.known_gbk_pdf("VoiceOfML/MZDBL-Library", path))
+            self.assertEqual(reader_assets.source_conversion_contract(
+                "VoiceOfML/MZDBL-Library", path, "pdf"), reader_assets.GBK_PDF_CONTRACT)
+        self.assertFalse(reader_assets.known_gbk_pdf(
+            "VoiceOfML/MZDBL-Library", "毛泽东著作/毛泽东著作 建国以来毛泽东文稿v2-1.pdf"))
+        self.assertFalse(reader_assets.known_gbk_pdf(
+            "VoiceOfML/MZDBL-Library", "毛泽东著作/毛泽东著作 毛泽东文集1.pdf"))
 
     def test_repair_keeps_pages_content_geometry_metadata_and_outline(self):
         with tempfile.TemporaryDirectory() as root:

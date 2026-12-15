@@ -1317,6 +1317,34 @@ def _inspect_command(store, _args, _parser):
     return {"pointer": pointer, "files": len(catalog["files"])}
 
 
+def _repair_gbk_pdf_command(store, args, _parser):
+    try:
+        from . import reader_gbk_repair as repair
+    except ImportError:
+        import reader_gbk_repair as repair
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or set(options) != {'sources'}:
+        raise ValueError('repair-gbk-pdf requires exactly one bounded sources list')
+    if args.apply:
+        assert_writer(store)
+    with tempfile.TemporaryDirectory(prefix='reader-gbk-repair-') as root:
+        return repair.run(store, options, Path(root), apply=args.apply)
+
+
+def _optimize_caj_pdf_command(store, args, _parser):
+    try:
+        from . import reader_caj_optimize as optimize
+    except ImportError:
+        import reader_caj_optimize as optimize
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or set(options) != {'sources'}:
+        raise ValueError('optimize-caj-pdf requires exactly one bounded sources list')
+    if args.apply:
+        assert_writer(store)
+    with tempfile.TemporaryDirectory(prefix='reader-caj-optimize-') as root:
+        return optimize.run(store, options, Path(root), apply=args.apply)
+
+
 def _project_command(store, _args, _parser):
     try:
         from .reader_bucket import read_bytes
@@ -1351,6 +1379,8 @@ _COMMANDS = {
     'reconcile-derived-index': _reconcile_derived_index_command,
     'reconcile-sidecar': _reconcile_sidecar_command,
     'compact-legacy-history': _compact_legacy_history_command,
+    'repair-gbk-pdf': _repair_gbk_pdf_command,
+    'optimize-caj-pdf': _optimize_caj_pdf_command,
     'publish-generation': _publish_generation_command,
     'verify-generation': _verify_generation_command,
     'check-page-window': _check_page_window_command,

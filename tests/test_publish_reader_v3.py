@@ -183,7 +183,7 @@ class V3PublicationTests(unittest.TestCase):
                           "verify-exact-office-report", "replace-exact-office-report",
                           "prepare-exact-ebook", "replace-exact-ebook", "recover-exact-ebook",
                           "prepare-single-chm", "acknowledge-exact-promotion", "stage-web-history", "refresh-reader-consumers", "reconcile-derived-index", "reconcile-sidecar",
-                          "compact-legacy-history", "publish-generation", "verify-generation", "verify-pages-lane"])
+                          "compact-legacy-history", "repair-gbk-pdf", "optimize-caj-pdf", "publish-generation", "verify-generation", "verify-pages-lane"])
         operation_step = next(step for step in workflow["jobs"]["publish"]["steps"]
                               if step.get("id") == "operation")
         # Detached OCR admission and correction are retired; retention remains

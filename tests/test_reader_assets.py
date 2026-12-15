@@ -70,8 +70,8 @@ class ReaderAssetContractTests(unittest.TestCase):
             "mht": ("sanitized-mhtml-v6", "html", "document.html"),
             "mhtml": ("sanitized-mhtml-v6", "html", "document.html"),
             "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
-            "caj": ("caj-family-pdf-v1", "pdf", "document.pdf"),
-            "kdh": ("caj-family-pdf-v1", "pdf", "document.pdf"),
+            "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
+            "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
             "ape": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
             "wma": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
             "amr": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
@@ -1341,10 +1341,12 @@ aW1hZ2U=
             for library in ("libjbigdec.so", "libjbig2codec.so"):
                 (converter.parent / library).write_bytes(library.encode())
             with patch.object(convert_reader_assets, "CAJ2PDF_DIR", converter.parent), \
-                    patch.object(convert_reader_assets, "run_checked") as run:
+                    patch.object(convert_reader_assets, "run_checked") as run, \
+                    patch.object(convert_reader_assets, "optimize_caj_pdf") as optimize:
                 convert_reader_assets.convert_caj_family(source, target, work)
             self.assertEqual(run.call_args.args[0], ["python3", str(converter), "convert", str(source), "--output", str(target)])
             self.assertEqual(run.call_args.kwargs["cwd"], work)
+            optimize.assert_called_once_with(target, work)
             self.assertEqual((work / "libjbigdec.so").read_bytes(), b"libjbigdec.so")
             self.assertEqual((work / "libjbig2codec.so").read_bytes(), b"libjbig2codec.so")
 

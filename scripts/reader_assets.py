@@ -68,8 +68,8 @@ CONVERTIBLE_EXTENSIONS = {
     "mht": ("sanitized-mhtml-v6", "html", "document.html"),
     "mhtml": ("sanitized-mhtml-v6", "html", "document.html"),
     "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
-    "caj": ("caj-family-pdf-v1", "pdf", "document.pdf"),
-    "kdh": ("caj-family-pdf-v1", "pdf", "document.pdf"),
+    "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
+    "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
     "ape": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
     "aac": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
     "wma": ("ffmpeg-audio-mp3-v1", "audio", "audio.mp3"),
@@ -97,6 +97,7 @@ CONVERTIBLE_EXTENSIONS = {
 PROTECTED_PDF_CONTRACT = ("qpdf-decrypted-v1", "pdf", "document.pdf")
 GBK_PDF_CONTRACT = ("gbk-font-repair-v2", "pdf", "document.pdf")
 GBK_PDF_FOLDER = "A4 毛泽东主席/03-03 建国以来毛泽东文稿 林一章版"
+GBK_PDF_MZDBL_FOLDER = "毛泽东著作"
 GBK_PDF_REPAIR_FOLDERS = (
     "A1 马克思&恩格斯/01-04 马克思恩格斯全集 林一章新版",
     "A1 马克思&恩格斯/02-05 马克思恩格斯选集 林一章版",
@@ -117,6 +118,10 @@ KNOWN_GBK_PDFS = {
         "第9册 (1960.1-1961.12)", "第10册 (1962.1-1963.12)",
         "第11册 (1964.1-1965.12)",
     )
+} | {
+    ("VoiceOfML/MZDBL-Library",
+     f"{GBK_PDF_MZDBL_FOLDER}/毛泽东著作 建国以来毛泽东文稿{volume}.pdf")
+    for volume in range(1, 12)
 }
 
 

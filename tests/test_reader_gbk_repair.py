@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import reader_gbk_repair as repair, repair_gbk_pdf, publish_reader_v3 as publication
+from scripts import reader_assets, reader_gbk_repair as repair, repair_gbk_pdf, publish_reader_v3 as publication
 from tests.test_repair_gbk_pdf import fixture
 from tests.test_publish_reader_v3 import Store
 
@@ -121,6 +121,32 @@ class GbkRepairPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "published v3 book"):
             self.run_repair(apply=True)
         self.assertEqual(self.store.writes, [])
+
+    def test_new_known_source_is_added_without_replacing_existing_route(self):
+        path = "毛泽东著作/毛泽东著作 建国以来毛泽东文稿7.pdf"
+        key = "VoiceOfML/MZDBL-Library\0" + path
+        spec = {k: v for k, v in self.spec.items() if k != "previous_pdf"}
+        spec["source_key"] = key
+        result = self.run_repair(apply=True, options={"sources": [spec]})
+        self.assertEqual(result["books"][0]["source_key"], key)
+        pointer, catalog = publication.current(self.store)
+        projected = publication.pinned_base(self.store, catalog, {})
+        self.assertEqual(projected["f"][self.key], self.sidecar["f"][self.key])
+        self.assertEqual(projected["f"][key], repair.mapping(result["books"][0]["pdf"]["path"]))
+        derived = json.loads(self.store.read_bytes(repair.shared.PDF_PAGES_BUCKET, repair.DERIVED))
+        entries = {entry["key"]: entry for entry in derived["files"]}
+        self.assertEqual(entries[self.key], self.old_entry)
+        self.assertEqual(entries[key]["profile"], reader_assets.GBK_PDF_CONTRACT[0])
+        self.assertEqual(entries[key]["source_path"], path)
+        self.assertEqual(entries[key]["source_revision"], spec["source_revision"])
+        self.assertEqual(entries[key]["derived_sha256"], spec["repaired_sha256"])
+        self.assertNotIn("previous_pdf", entries[key])
+        self.assertEqual(projected["f"][key], repair.mapping(entries[key]["new_path"]))
+        # Reapplying the same new-source plan is idempotent.
+        before = dict(self.store.objects)
+        second = self.run_repair(apply=True, options={"sources": [spec]})
+        self.assertEqual(second["generation"], result["generation"])
+        self.assertEqual(self.store.objects, before)
 
     def test_failed_readback_retains_protection_without_promoting_indexes(self):
         previous = publication.current(self.store)[0]
