@@ -127,7 +127,7 @@ def _read_staged_manifest(read_bytes,action,member):
     return manifest
 
 
-def _validate_staged_objects(operation,plan,current,protections,objects,read_bytes,action,checkpointed_at,old):
+def _validate_staged_objects(operation,plan,preview,current,protections,objects,read_bytes,action,checkpointed_at,old):
     _strictly_newer(checkpointed_at,old.get('checkpointed_at') if old else None)
     member=_validate_protection_and_objects(operation,plan,current,protections,objects,action)
     return _read_staged_manifest(read_bytes,action,member)
