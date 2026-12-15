@@ -18,7 +18,7 @@ class ProofreadDeliveryContractTests(unittest.TestCase):
                                 ('proofread-submit-parse.yml', 'submit-parse')):
             workflow = yaml.load((ROOT / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
             self.assertEqual(workflow['on']['repository_dispatch']['types'], [event])
-            self.assertTrue(any(step.get('run') == 'python3 scripts/submit_proofread.py'
+            self.assertTrue(any(step.get('run') == 'python -B -m scripts.proofread_delivery --output output/proofread-delivery.json'
                                 for job in workflow['jobs'].values() for step in job.get('steps', [])))
 
     def test_invalid_segmented_request_is_rejected_before_github_blob_read(self):

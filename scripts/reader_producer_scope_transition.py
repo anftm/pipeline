@@ -22,6 +22,10 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 TRANSITION = ROOT / 'config/producer-isolation-scope-v2.json'
+# Owner-confirmed retirement reduced the live v1 inventory to anftm/pipeline.
+# Keep the archived eight-repository v1 bytes for prepared transition and
+# audit identity checks; the live fence reads reader_producer_scope.SCOPE.
+LEGACY_SCOPE = ROOT / 'config/producer-isolation-scope-v1.json'
 KIND = 'reader-producer-isolation-scope-transition'
 JOURNAL_FIELD = 'producer_scope'
 EXPECTED = {
@@ -82,7 +86,7 @@ def _transition_ids_match(value):
     return value.get('activation_receipt') is None
 
 
-def prepare(path=TRANSITION, legacy_path=legacy.SCOPE):
+def prepare(path=TRANSITION, legacy_path=LEGACY_SCOPE):
     """Load the entire fixed transition and bind it to exact v1 bytes."""
     raw = Path(path).read_bytes()
     try:

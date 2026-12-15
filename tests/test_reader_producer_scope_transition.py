@@ -21,16 +21,21 @@ class ScopeTransitionTests(unittest.TestCase):
         return path
 
     def test_prepared_scope_binds_original_eight_and_lists_both_discovered_forks(self):
-        self.assertEqual(self.value['legacy_repositories'], legacy.load_config()['repositories'])
+        historical = legacy.load_config(transition.LEGACY_SCOPE)
+        self.assertEqual(self.value['legacy_repositories'], historical['repositories'])
         self.assertEqual(len(self.value['legacy_repositories']), 8)
         self.assertEqual(self.value['additional_repository_ids'], transition.ADDITIONAL)
         self.assertEqual(self.value['retired_repository_ids'], transition.EXPECTED)
-        self.assertEqual(self.value['legacy_scope_sha256'], hashlib.sha256(legacy.SCOPE.read_bytes()).hexdigest())
+        self.assertEqual(self.value['legacy_scope_sha256'],
+                         hashlib.sha256(transition.LEGACY_SCOPE.read_bytes()).hexdigest())
+        self.assertEqual(legacy.load_config()['repositories'], ['anftm/pipeline'])
         self.assertEqual(self.prepared['status'], 'prepared-not-active')
         self.assertIsNone(self.value['activation_receipt'])
 
     def test_prepared_scope_never_changes_actual_legacy_inventory(self):
-        self.assertEqual(fence.producer_repositories(), sorted(self.value['legacy_repositories']))
+        historical = legacy.load_config(transition.LEGACY_SCOPE)
+        self.assertEqual(historical['repositories'], self.value['legacy_repositories'])
+        self.assertEqual(fence.producer_repositories(), ['anftm/pipeline'])
         with self.assertRaisesRegex(RuntimeError, 'not activated'):
             transition.require_activated(self.prepared)
 
