@@ -46,6 +46,8 @@ MAX_SECONDS = 5 * 60 * 60
 # Shared with the serial Web profile publisher. Identical and held outcomes
 # consume slots too; the existing managed bundle byte limits still apply.
 WEB_PROFILE_BATCH_ROWS = 200
+EBOOK_PROFILE_BATCH_LIMIT = 200
+EBOOK_PROFILE_WORKERS = 4
 PUBLICATION_ARTIFACT = 'v3-publication-report'
 MAX_ARCHIVE = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024 * 1024
@@ -133,7 +135,8 @@ def validate_summary(summary):
 
 
 # Accept durable receipts produced before the source-change policy was widened.
-SOURCE_CHANGE_SCOPES = frozenset({'explicit_source_changes', 'first_conversion_only','source_or_web_profile_upgrade'})
+SOURCE_CHANGE_SCOPES = frozenset({'explicit_source_changes', 'first_conversion_only',
+                                  'source_or_web_profile_upgrade', 'source_or_ebook_profile_upgrade'})
 
 
 def _supports_explicit_source_changes(ext):
@@ -176,42 +179,43 @@ def _dependency_blocked(row, triggered):
             and not explicit_source_changes(row, triggered=triggered))
 
 
-def blockers(row, *, source_changes_triggered=False, first_conversion_triggered=False):
+def blockers(row, *, source_changes_triggered=False, first_conversion_triggered=False,
+             ebook_profile_only=False):
     reasons = _uncertain_reasons(row)
     if row['sources'] and row['all_source_identities_checked'] is not True:
         reasons.append('all_source_identities_checked is not true')
     if _dependency_blocked(row, source_changes_triggered or first_conversion_triggered):
         reasons.append('conversion_dependencies_checked is not true')
-    if FORMATS[row['extension']][0] == 'ebook' and row['profile_outdated']:
-        # Ordinary checkpoint writers publish directly to live shards. A
-        # same-source batch must enter the verified serial publisher instead.
+    if FORMATS[row['extension']][0] == 'ebook' and row['profile_outdated'] and not ebook_profile_only:
         reasons.append('ebook profile upgrades require reviewed serial publication')
     if FORMATS[row['extension']][1] is None:
         reasons.append('no automatic workflow')
     return reasons
 
 
-def _completion_scope(row):
+def _completion_scope(row, *, ebook_profile_only=False):
     if row['sources'] == 0:
         return 'no_sources'
     if FORMATS[row['extension']][0] == 'web' and row['profile_outdated']:
         return 'source_or_web_profile_upgrade'
+    if (FORMATS[row['extension']][0] == 'ebook' or row['extension'] == 'chm') and ebook_profile_only and row['profile_outdated']:
+        return 'source_or_ebook_profile_upgrade'
     if not row['conversion_dependencies_checked'] and explicit_source_changes(row):
         return 'explicit_source_changes'
     return 'definite_backlog'
 
 
-def _plan_decision(ext, row):
-    reasons = blockers(row)
+def _plan_decision(ext, row, *, ebook_profile_only=False):
+    reasons = blockers(row, ebook_profile_only=ebook_profile_only)
     state = ('blocked' if reasons else 'triggered' if row['definite_backlog'] > 0
              else 'complete')
     return {'state': state, 'reasons': reasons,
             'counts': {key: row[key] for key in COUNTS}, 'workflow': FORMATS[ext][1],
-            'completion_scope': _completion_scope(row),
+            'completion_scope': _completion_scope(row, ebook_profile_only=ebook_profile_only),
             **dependency_report(row)}
 
 
-def plan(summary, *, boost_canary=None):
+def plan(summary, *, boost_canary=None, ebook_profile_only=False):
     rows = validate_summary(summary)
     decisions = {}
     for ext, row in sorted(rows.items()):
@@ -221,7 +225,7 @@ def plan(summary, *, boost_canary=None):
         if boost_canary is not None and ext != boost_canary:
             decisions[ext] = {'state': 'excluded', 'reasons': ['outside the requested boost canary']}
             continue
-        decisions[ext] = _plan_decision(ext, row)
+        decisions[ext] = _plan_decision(ext, row, ebook_profile_only=ebook_profile_only)
     return {'version': 1, 'kind': 'reader-format-daily', 'mode': 'plan',
             'search_generation': summary['search_generation'], 'reader_generation': summary['reader_generation'],
             'formats': decisions, 'blocked': {ext: decision['reasons'] for ext, decision in decisions.items()
@@ -229,12 +233,17 @@ def plan(summary, *, boost_canary=None):
             'batches': 0, 'operation_ids': [], 'operations': [], 'status': 'planned'}
 
 
-def producer_inputs(extension, automation_id, *, expected_sha, search_generation, boost_limit=None):
+def producer_inputs(extension, automation_id, *, expected_sha, search_generation, boost_limit=None,
+                    profile_upgrade=False):
     family, _workflow, limit = FORMATS[extension]
     if (not _workflow or not OPERATION_ID.fullmatch(automation_id)
             or not SHA.fullmatch(expected_sha) or not GENERATION.fullmatch(search_generation)):
         raise ValueError('invalid producer operation')
-    if boost_limit is not None:
+    if profile_upgrade:
+        if family not in {'ebook', 'chm'} or boost_limit is not None:
+            raise ValueError('ebook profile producer requires an ebook or CHM extension without boost')
+        limit = EBOOK_PROFILE_BATCH_LIMIT
+    elif boost_limit is not None:
         boost.byte_budget(extension, boost_limit)
         limit = boost_limit
     inputs = {'limit': str(limit), 'apply': 'true', 'automation_id': automation_id, 'defer_unify': 'true',
@@ -243,6 +252,10 @@ def producer_inputs(extension, automation_id, *, expected_sha, search_generation
         inputs.update(retry_failed='false', failed_only='false')
     else:
         inputs.update(extension=extension, retry_failures='false')
+    if profile_upgrade:
+        inputs['workers'] = str(EBOOK_PROFILE_WORKERS)
+        if family == 'ebook':
+            inputs['profile_upgrade'] = 'true'
     if boost_limit is not None:
         inputs['boost_canary'] = 'true'
     if family == 'image':
@@ -674,8 +687,10 @@ def _validate_triggered_formats(result, rows, pending, triggered):
     for ext in triggered:
         decision = result['formats'][ext]
         reasons = blockers(rows[ext], source_changes_triggered=
-                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
-        count='profile_outdated' if result.get('web_profile_only') is True else 'definite_backlog'
+                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES,
+                           ebook_profile_only=result.get('ebook_profile_only') is True)
+        count=('profile_outdated' if (result.get('web_profile_only') is True
+                                     or result.get('ebook_profile_only') is True) else 'definite_backlog')
         if reasons or bool(rows[ext][count]) != (ext in pending):
             raise ValueError('continuation contains blocked or inconsistent triggered formats')
     if any(rows[ext][field] for ext in FORMATS for field in UNCERTAIN):
@@ -782,6 +797,8 @@ def _continuation_dispatch_inputs(result, current_run_id, continuation):
               'continuation_run_id': str(current_run_id), 'continuation_id': continuation['id']}
     if result.get('web_profile_only') is True:
         inputs['web_profile_only'] = 'true'
+    if result.get('ebook_profile_only') is True:
+        inputs['ebook_profile_only'] = 'true'
     return inputs
 
 
@@ -839,7 +856,7 @@ def continue_dispatch(*, api, result, journal, expected_sha, current_run_id,
 class Controller:
     def __init__(self, *, api, refresh, verify, journal, expected_sha, enabled=False,
                  known_writers=False, parent_run_id=None, run_attempt=1, web_profile_only=False,
-                 max_batches=MAX_BATCHES, timeout_seconds=MAX_SECONDS, continuation=None, boost_canary=None,
+                 ebook_profile_only=False, max_batches=MAX_BATCHES, timeout_seconds=MAX_SECONDS, continuation=None, boost_canary=None,
                  clock=time.monotonic, sleep=time.sleep, new_id=lambda: uuid.uuid4().hex):
         if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
             raise ValueError('expected SHA must be the exact pipeline HEAD')
@@ -853,6 +870,7 @@ class Controller:
         self.journal, self.expected_sha = Path(journal), expected_sha
         self.enabled, self.known_writers = enabled, known_writers
         self.web_profile_only = web_profile_only
+        self.ebook_profile_only = ebook_profile_only
         self.parent_run_id, self.max_batches = parent_run_id, max_batches
         self.clock, self.sleep, self.new_id = clock, sleep, new_id
         self.deadline = clock() + timeout_seconds
@@ -935,13 +953,20 @@ class Controller:
         return summary
 
     def update_counts(self, summary, triggered):
-        latest = plan(summary, boost_canary=self.boost_canary)
+        latest = plan(summary, boost_canary=self.boost_canary,
+                      ebook_profile_only=self.ebook_profile_only)
         for ext, decision in latest['formats'].items():
             if ext not in triggered:
                 if self.web_profile_only and (FORMATS.get(ext,(None,))[0]!='web' or not decision.get('counts',{}).get('profile_outdated')):
                     self.result['blocked'].pop(ext,None)
                     if decision['state'] in {'triggered','blocked'}:
                         decision=dict(decision,state='deferred',reasons=['outside this web profile bump'])
+                    self.result['formats'][ext]=decision
+                    continue
+                if self.ebook_profile_only and ((FORMATS.get(ext,(None,))[0]!='ebook' and ext != 'chm') or not decision.get('counts',{}).get('profile_outdated')):
+                    self.result['blocked'].pop(ext,None)
+                    if decision['state'] in {'triggered','blocked'}:
+                        decision=dict(decision,state='deferred',reasons=['outside this ebook profile bump'])
                     self.result['formats'][ext]=decision
                     continue
                 self.result['formats'][ext] = decision
@@ -981,14 +1006,18 @@ class Controller:
         previous = self.continuation
         validate_continuation(previous, self.expected_sha, previous['parent_run_id'])
         self.web_profile_only = previous.get('web_profile_only') is True
+        self.ebook_profile_only = previous.get('ebook_profile_only') is True
         if self.web_profile_only:
             self.result['web_profile_only'] = True
+        if self.ebook_profile_only:
+            self.result['ebook_profile_only'] = True
         for field in ('search_generation', 'reader_generation'):
             if current[field] != previous[field]:
                 raise RuntimeError('continuation ' + field + ' changed')
         baseline = validate_summary(previous['current_summary'])
         rows = validate_summary(current)
-        compared = (ext for ext in rows if not self.web_profile_only or FORMATS[ext][0] == 'web')
+        compared = (ext for ext in rows if (not self.web_profile_only or FORMATS[ext][0] == 'web')
+                    and (not self.ebook_profile_only or FORMATS[ext][0] == 'ebook' or ext == 'chm'))
         if any(rows[ext] != baseline[ext] for ext in compared):
             raise RuntimeError('continuation source inventory or counts changed')
         triggered = previous['triggered_formats']
@@ -1016,7 +1045,8 @@ class Controller:
         producer_id = self.new_id()
         self.dispatch(FORMATS[ext][1], producer_inputs(
             ext, producer_id, expected_sha=self.expected_sha,
-            search_generation=summary['search_generation'], boost_limit=boost_limit), ext, 'producer')
+            search_generation=summary['search_generation'], boost_limit=boost_limit,
+            profile_upgrade=self.ebook_profile_only), ext, 'producer')
         self.dispatch(PUBLISH, {'operation': 'unify', 'apply': 'true',
                                 'automation_id': self.new_id()}, ext, 'unify')
 
@@ -1055,7 +1085,8 @@ class Controller:
 
     def _update_batch_state(self, ext, decision, after, queue):
         reasons = blockers(after, source_changes_triggered=
-                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
+                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES,
+                           ebook_profile_only=self.ebook_profile_only)
         if reasons:
             decision.update(state='blocked', reasons=reasons)
             self.result['blocked'][ext] = reasons
@@ -1064,7 +1095,8 @@ class Controller:
             decision['state'] = 'canary_remaining' if after['definite_backlog'] else 'complete'
             self.result['status'] = 'canary_complete'
             return True
-        if (after['profile_outdated'] if self.web_profile_only else after['definite_backlog']):
+        if (after['profile_outdated'] if (self.web_profile_only or self.ebook_profile_only)
+                else after['definite_backlog']):
             queue.append(ext)  # Round robin until the selected backlog reaches zero.
         else:
             decision['state'] = 'complete'
@@ -1076,7 +1108,8 @@ class Controller:
         decision = self.result['formats'][ext]
         decision['counts'] = {key: row[key] for key in COUNTS}
         reasons = blockers(row, source_changes_triggered=
-                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
+                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES,
+                           ebook_profile_only=self.ebook_profile_only)
         if reasons:
             decision.update(state='blocked', reasons=reasons)
             self.result['blocked'][ext] = reasons
@@ -1085,7 +1118,10 @@ class Controller:
         if row['definite_backlog'] == 0:
             decision['state'] = 'complete'
             return current, False
-        if self.web_profile_only and not row['profile_outdated']:
+        if (self.web_profile_only and not row['profile_outdated']):
+            decision['state'] = 'complete'
+            return current, False
+        if (self.ebook_profile_only and not row['profile_outdated']):
             decision['state'] = 'complete'
             return current, False
         started = self.clock()
@@ -1109,8 +1145,10 @@ class Controller:
         final_rows = validate_summary(current)
         for ext in triggered:
             reasons = blockers(final_rows[ext], source_changes_triggered=
-                               self.result['formats'][ext]['completion_scope'] in SOURCE_CHANGE_SCOPES)
-            if final_rows[ext]['profile_outdated' if self.web_profile_only else 'definite_backlog']:
+                               self.result['formats'][ext]['completion_scope'] in SOURCE_CHANGE_SCOPES,
+                               ebook_profile_only=self.ebook_profile_only)
+            if final_rows[ext]['profile_outdated' if (self.web_profile_only or self.ebook_profile_only)
+                    else 'definite_backlog']:
                 reasons.append('triggered format still has definite backlog')
             if reasons:
                 self.result['formats'][ext].update(state='blocked', reasons=reasons)
@@ -1125,6 +1163,10 @@ class Controller:
             # unrelated format migrations from a routine push.
             rows = validate_summary(current)
             triggered = [ext for ext in triggered if FORMATS[ext][0] == 'web' and rows[ext]['profile_outdated']]
+            queue = [ext for ext in queue if ext in triggered]
+        if self.ebook_profile_only:
+            rows = validate_summary(current)
+            triggered = [ext for ext in triggered if (FORMATS[ext][0] == 'ebook' or ext == 'chm') and rows[ext]['profile_outdated']]
             queue = [ext for ext in queue if ext in triggered]
         return triggered, queue
 
@@ -1162,11 +1204,14 @@ class Controller:
         self.checkpoint()
 
     def run(self, summary):
-        self.result = plan(summary, boost_canary=self.boost_canary)
+        self.result = plan(summary, boost_canary=self.boost_canary,
+                           ebook_profile_only=self.ebook_profile_only)
         self.result.update(mode='run', status='running', expected_sha=self.expected_sha,
                            parent_run_id=self.parent_run_id)
         if self.web_profile_only:
             self.result['web_profile_only']=True
+        if self.ebook_profile_only:
+            self.result['ebook_profile_only']=True
         if self.boost_canary is not None:
             self.result['boost_canary'] = self.boost_canary
         # Refuse reuse even when the previous controller crashed before its first POST.
@@ -1203,7 +1248,7 @@ class Controller:
         return self.result
 
 
-def live_callbacks(*, web_profile_only=False):
+def live_callbacks(*, web_profile_only=False, ebook_profile_only=False):
     # Keep plan/observation and unit tests independent of Hub conversion dependencies.
     import httpx
     from huggingface_hub import HfApi, HfFileSystem
@@ -1218,10 +1263,14 @@ def live_callbacks(*, web_profile_only=False):
     def refresh():
         with httpx.Client(timeout=30, follow_redirects=True) as client:
             return backlog.inspect(hub=hub, api=api, fs=fs, client=client, threshold=THRESHOLD,
-                                   scope='web' if web_profile_only else 'all',
+                                   scope=('web' if web_profile_only else
+                                          'ebook' if ebook_profile_only else 'all'),
                                    include_profile_upgrades=os.getenv('READER_CHM_PROFILE_REBUILD_ENABLED') == 'true',
                                    include_web_profile_upgrades=os.getenv('READER_WEB_PROFILE_REBUILD_ENABLED') == 'true',
-                                   include_ebook_profile_upgrades=os.getenv('READER_EBOOK_PROFILE_INVENTORY_ENABLED') == 'true')[0]
+                                   include_ebook_profile_upgrades=(
+                                       ebook_profile_only or
+                                       os.getenv('READER_EBOOK_PROFILE_REBUILD_ENABLED') == 'true' or
+                                       os.getenv('READER_EBOOK_PROFILE_INVENTORY_ENABLED') == 'true'))[0]
 
     def verify(generation, remaining):
         with httpx.Client(timeout=min(30, remaining), follow_redirects=True) as client:
@@ -1350,11 +1399,16 @@ def _controller_result(parser, args):
                                                args.expected_sha, os.environ.get('GITHUB_RUN_ID'))
     web_profile_only = (continuation.get('web_profile_only') is True if continuation is not None else
                         os.getenv('GITHUB_EVENT_NAME') == 'push' or os.getenv('WEB_PROFILE_ONLY') == 'true')
-    refresh, verify = live_callbacks(web_profile_only=web_profile_only) if args.command == 'run' else (None, None)
+    ebook_profile_only = (continuation.get('ebook_profile_only') is True if continuation is not None else
+                          os.getenv('EBOOK_PROFILE_ONLY') == 'true')
+    refresh, verify = (live_callbacks(web_profile_only=web_profile_only,
+                                      ebook_profile_only=ebook_profile_only)
+                       if args.command == 'run' else (None, None))
     controller = Controller(api=api, refresh=refresh, verify=verify, journal=args.journal,
                             expected_sha=args.expected_sha, enabled=args.enabled,
                             known_writers=args.known_writers_verified,
                             web_profile_only=web_profile_only,
+                            ebook_profile_only=ebook_profile_only,
                             parent_run_id=os.environ.get('GITHUB_RUN_ID'),
                             run_attempt=int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')),
                             max_batches=args.max_batches, timeout_seconds=args.timeout_seconds,
@@ -1372,7 +1426,8 @@ def _daily_result(parser, args):
     if args.continuation_id and (args.command != 'run' or not OPERATION_ID.fullmatch(args.continuation_id)):
         parser.error('continuation inputs require run and a 32hex ID')
     if args.command == 'plan':
-        return plan(json.loads(args.summary.read_text(encoding='utf8')))
+        return plan(json.loads(args.summary.read_text(encoding='utf8')),
+                    ebook_profile_only=getattr(args, 'ebook_profile_only', False))
     return _controller_result(parser, args)
 
 
@@ -1394,6 +1449,7 @@ def main(argv=None):
     parser.add_argument('--continuation-id')
     parser.add_argument('--summary', type=Path)
     parser.add_argument('--boost-canary', choices=tuple(boost.POLICIES))
+    parser.add_argument('--ebook-profile-only', action='store_true')
     parser.add_argument('--generation')
     parser.add_argument('--revisions', type=Path)
     parser.add_argument('--output', type=Path)

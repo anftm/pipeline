@@ -53,22 +53,27 @@ def _boosted_prefix(records, extension, limit, budget):
     return selected, skipped
 
 
-def _validate_profile_proof(profile_proof, web, extension, inputs, output):
+def _validate_profile_proof(profile_proof, web, extension, inputs, output, profile_upgrade=False):
     profile_proof = Path(profile_proof)
-    if (not (web or extension == 'chm') or profile_proof.exists() or profile_proof.is_symlink()
+    ebook = profile_upgrade and extension in {'epub', 'mobi', 'azw3', 'fb2'}
+    if (not (web or extension == 'chm' or ebook) or profile_proof.exists() or profile_proof.is_symlink()
             or profile_proof.resolve() in inputs | {output.resolve()}):
-        raise ValueError('profile proof requires a new distinct CHM or web output path')
+        raise ValueError('profile proof requires a new distinct profile output path')
     return profile_proof
 
 
 def _validate_inputs(extension, generation, search_data, revisions, output,
-                     profile_proof, boost_limit):
+                     profile_proof, boost_limit, profile_upgrade=False):
     if extension not in backlog.EXTENSIONS:
         raise ValueError('requires one supported Reader extension')
     web = extension in backlog.FAMILIES['web'][0]
     budget = boost.byte_budget(extension, boost_limit) if boost_limit is not None else None
     if budget is not None and profile_proof is not None:
         raise ValueError('ordinary boost cannot request profile work')
+    if profile_upgrade and extension not in {'epub', 'mobi', 'azw3', 'fb2'}:
+        raise ValueError('ebook profile upgrade requires epub, mobi, azw3 or fb2')
+    if profile_upgrade and profile_proof is None:
+        raise ValueError('ebook profile upgrade requires --profile-proof')
     if not isinstance(generation, str) or not backlog.SHA.fullmatch(generation):
         raise ValueError('invalid published search generation')
     search_data, revisions, output = Path(search_data), Path(revisions), Path(output)
@@ -76,11 +81,13 @@ def _validate_inputs(extension, generation, search_data, revisions, output,
     if output.exists() or output.is_symlink() or output.resolve() in inputs:
         raise ValueError('filtered output must be a new distinct path')
     if profile_proof is not None:
-        profile_proof = _validate_profile_proof(profile_proof, web, extension, inputs, output)
+        profile_proof = _validate_profile_proof(profile_proof, web, extension, inputs, output, profile_upgrade)
     return search_data, revisions, output, web, budget, profile_proof
 
 
-def _actionable_states(extension, web, budget, include_web_profile_upgrades):
+def _actionable_states(extension, web, budget, include_web_profile_upgrades, profile_upgrade=False):
+    if profile_upgrade:
+        return {'profile_outdated'}
     states = {'not_mapped', 'content_changed'}
     if budget is None and (extension == 'chm' or web and include_web_profile_upgrades):
         states.add('profile_outdated')
@@ -118,15 +125,16 @@ def _validate_source_identity(value, request):
     return lfs
 
 
-def _validate_pinned_identities(api, selected, details, web, budget):
+def _validate_pinned_identities(api, selected, details, web, budget, profile_upgrade=False):
     requests = {(row['repo'], row['revision'], row['path']): row for row in selected}
     metadata = backlog._metadata(api, requests)
     for request, record in requests.items():
         value = metadata.get(request)
         lfs = _validate_source_identity(value, request)
         row = details['rows'][record['key']]
-        if web and row['state'] == 'profile_outdated' and lfs and lfs != row['previous_source_sha256']:
-            raise ValueError('web profile rebuild differs from pinned source SHA-256: ' + request[2])
+        if ((web or profile_upgrade) and row['state'] == 'profile_outdated'
+                and lfs and lfs != row.get('previous_source_sha256')):
+            raise ValueError('profile rebuild differs from pinned source SHA-256: ' + request[2])
         if budget is not None:
             size = backlog._item_field(value, 'size')
             if type(size) is not int or size != record['bytes']:
@@ -182,10 +190,11 @@ def _write_profile_proof(profile_proof, details, selected_by_key, web,
 
 def prepare(*, extension, generation, search_data, revisions, output, hub, api, fs, client,
             profile_proof=None, include_profile_upgrades=True, boost_limit=None,
-            include_web_profile_upgrades=False):
+            include_web_profile_upgrades=False, include_ebook_profile_upgrades=False,
+            profile_upgrade=False):
     """Inspect once, validate the full fetch, and write a new compact subset."""
     search_data, revisions, output, web, budget, profile_proof = _validate_inputs(
-        extension, generation, search_data, revisions, output, profile_proof, boost_limit)
+        extension, generation, search_data, revisions, output, profile_proof, boost_limit, profile_upgrade)
     payload = backlog.search_generation._read_json_file(search_data)
     source_revisions = backlog.search_generation._read_json_file(revisions)
     records = backlog.source_records(payload, source_revisions)
@@ -193,10 +202,11 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
     summary, _epub = backlog.inspect(hub=hub, api=api, fs=fs, client=client,
                                      scope='all', details_out=details,
                                      include_profile_upgrades=include_profile_upgrades,
-                                     include_web_profile_upgrades=web and include_web_profile_upgrades)
+                                     include_web_profile_upgrades=web and include_web_profile_upgrades,
+                                     include_ebook_profile_upgrades=include_ebook_profile_upgrades)
     _validate_inspected_corpus(summary, details, generation, source_revisions, records)
 
-    actionable_states = _actionable_states(extension, web, budget, include_web_profile_upgrades)
+    actionable_states = _actionable_states(extension, web, budget, include_web_profile_upgrades, profile_upgrade)
     selected = _select_actionable_records(records, details, extension, actionable_states,
                                           web, profile_proof)
 
@@ -205,7 +215,7 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
         # Use exactly the sizes the producer will see in its plan artifact.
         selected, skipped = _boosted_prefix([details['records'][row['key']] for row in selected],
                                             extension, boost_limit, budget)
-    _validate_pinned_identities(api, selected, details, web, budget)
+    _validate_pinned_identities(api, selected, details, web, budget, profile_upgrade)
 
     selected_by_key = {record['key']: record for record in selected}
     # Preserve dictionaries and row order; never re-encode/split away repositories
@@ -235,13 +245,15 @@ def main(argv=None):
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--profile-proof', type=Path)
     parser.add_argument('--boost-limit', type=int)
+    parser.add_argument('--profile-upgrade', action='store_true')
     args = parser.parse_args(argv)
     token = os.environ.get('HF_TOKEN')
     with backlog.httpx.Client(timeout=90, follow_redirects=True) as client:
         result = prepare(**vars(args), hub=backlog.HubBucketStore(), api=backlog.HfApi(token=token),
                          fs=backlog.HfFileSystem(token=token), client=client,
                          include_profile_upgrades=os.getenv('READER_CHM_PROFILE_REBUILD_ENABLED') == 'true',
-                         include_web_profile_upgrades=os.getenv('READER_WEB_PROFILE_REBUILD_ENABLED') == 'true')
+                         include_web_profile_upgrades=os.getenv('READER_WEB_PROFILE_REBUILD_ENABLED') == 'true',
+                         include_ebook_profile_upgrades=os.getenv('READER_EBOOK_PROFILE_REBUILD_ENABLED') == 'true')
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
     return 0
 

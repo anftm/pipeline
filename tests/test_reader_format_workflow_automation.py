@@ -129,8 +129,8 @@ gh() {
             schema = triggers['workflow_dispatch']['inputs']
             if name == 'ebook-stream':
                 stage_inputs = {'preview_stage_repo', 'preview_stage_extension', 'preview_stage_shard'}
-                self.assertLessEqual(len(schema.keys() - stage_inputs), 11)
-                self.assertLessEqual(len(schema), 25)
+                self.assertLessEqual(len(schema.keys() - stage_inputs), 13)
+                self.assertLessEqual(len(schema), 27)
                 for key in stage_inputs:
                     self.assertEqual(schema[key]['type'], 'string')
                     self.assertFalse(schema[key].get('required', False))
@@ -191,6 +191,18 @@ gh() {
                         for env in invalid:
                             with self.subTest(env=env):
                                 self.assertNotEqual(self.shell(step['run'], name, **env).returncode, 0)
+
+    def test_ebook_profile_gate_requires_rebuild_flag_and_single_ebook_extension(self):
+        gate = next(step for job in workflow('ebook-stream')['jobs'].values()
+                    for step in job['steps'] if step.get('name') == GATE)
+        self.assertEqual(self.shell(gate['run'], 'ebook-stream', PROFILE_UPGRADE='true',
+                                    EBOOK_PROFILE_REBUILD_ENABLED='true', EXTENSION='epub').returncode, 0)
+        for changes in ({'EBOOK_PROFILE_REBUILD_ENABLED': ''},
+                        {'EXTENSION': 'all'}, {'EXTENSION': 'chm'}):
+            with self.subTest(changes=changes):
+                env = {'PROFILE_UPGRADE': 'true', 'EBOOK_PROFILE_REBUILD_ENABLED': 'true',
+                       'EXTENSION': 'epub', **changes}
+                self.assertNotEqual(self.shell(gate['run'], 'ebook-stream', **env).returncode, 0)
 
     def test_canary_gate_executes_in_plan_worker_and_finalizer(self):
         for name, worker, extension, flag, maximum in (
@@ -269,6 +281,9 @@ gh() {
                 'SEARCH_GENERATION': '${{ inputs.search_generation }}'}
             if name == 'chm-repair':
                 expected_env['READER_CHM_PROFILE_REBUILD_ENABLED'] = '${{ vars.READER_CHM_PROFILE_REBUILD_ENABLED }}'
+            if name == 'ebook-stream':
+                expected_env.update(PROFILE_UPGRADE='${{ inputs.profile_upgrade }}',
+                                    EBOOK_PROFILE_REBUILD_ENABLED='${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}')
             if name in {'image-stream', 'media-stream'}:
                 expected_env.update(BOOST_CANARY='${{ inputs.boost_canary }}', LIMIT="${{ inputs.limit || '1' }}")
             self.assertEqual(filtering['env'], expected_env)

@@ -1276,3 +1276,61 @@ class GitHubTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EbookProfileLaneTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.journal = Path(self.temp.name) / 'journal.json'
+        self.api, self.clock = FakeAPI(self.journal), Clock()
+        self.refresh = Mock()
+        self.verify = Mock(return_value=receipt())
+
+    def controller(self, **kwargs):
+        options = dict(api=self.api, refresh=self.refresh, verify=self.verify, journal=self.journal,
+                       expected_sha=HEAD, enabled=True, known_writers=True,
+                       clock=self.clock, sleep=self.clock.sleep, timeout_seconds=60)
+        options.update(kwargs)
+        return subject.Controller(**options)
+
+    def test_ebook_profile_lane_dispatches_bounded_epub_and_chm_batches(self):
+        before = summary(0, 'epub', profile_outdated=2, definite_backlog=2)
+        chm = next(row for row in before['formats'] if row['extension'] == 'chm')
+        chm.update(sources=30, source_content_unchanged=30,
+                   profile_outdated=2, definite_backlog=2)
+        mid = copy.deepcopy(before)
+        epub_mid = next(row for row in mid['formats'] if row['extension'] == 'epub')
+        epub_mid.update(profile_outdated=0, definite_backlog=0)
+        after = copy.deepcopy(mid)
+        next(row for row in after['formats'] if row['extension'] == 'chm').update(
+            profile_outdated=0, definite_backlog=0)
+        self.refresh.side_effect = [before, mid, after]
+        result = self.controller(ebook_profile_only=True, parent_run_id=123).run(before)
+        self.assertEqual(result['status'], 'complete')
+        self.assertTrue(result['ebook_profile_only'])
+        producers = [post for post in self.api.posts if post[0] != subject.PUBLISH]
+        self.assertEqual({workflow for workflow, _ in producers},
+                         {'reader-ebook-stream.yml', 'reader-chm-repair.yml'})
+        for workflow, inputs in producers:
+            self.assertEqual(inputs['limit'], '200')
+            self.assertEqual(inputs['workers'], '4')
+            self.assertEqual(inputs['defer_unify'], 'true')
+            if workflow == 'reader-ebook-stream.yml':
+                self.assertEqual(inputs['profile_upgrade'], 'true')
+                self.assertEqual(inputs['extension'], 'epub')
+            else:
+                self.assertEqual(inputs['retry_failed'], 'false')
+                self.assertEqual(inputs['failed_only'], 'false')
+        self.assertEqual(result['formats']['epub']['state'], 'complete')
+        self.assertEqual(result['formats']['chm']['state'], 'complete')
+
+    def test_ebook_profile_plan_requires_explicit_lane_for_predecessor_profiles(self):
+        report = summary(0, 'mobi', profile_outdated=1, definite_backlog=1)
+        self.assertEqual(subject.plan(report)['formats']['mobi']['state'], 'blocked')
+        decision = subject.plan(report, ebook_profile_only=True)['formats']['mobi']
+        self.assertEqual(decision['state'], 'triggered')
+        self.assertEqual(decision['completion_scope'], 'source_or_ebook_profile_upgrade')
+        self.assertEqual(subject.producer_inputs(
+            'mobi', 'a' * 32, expected_sha=HEAD, search_generation=SEARCH,
+            profile_upgrade=True)['profile_upgrade'], 'true')

@@ -51,6 +51,16 @@ on:
         required: true
         default: false
         type: boolean
+      profile_upgrade:
+        description: Rebuild reviewed ebook v10 navigation profiles (guarded automation only)
+        required: false
+        default: false
+        type: boolean
+      workers:
+        description: Conversion workers per shard (1-4)
+        required: false
+        default: "1"
+        type: string
       finalize_only:
         description: Finalize existing shard indexes without conversion (manual, current main, apply required)
         required: false
@@ -108,6 +118,8 @@ jobs:
           FINALIZE_ONLY: ${{ inputs.finalize_only }}
           APPLY: ${{ inputs.apply }}
           EXTENSION: ${{ inputs.extension }}
+          PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
+          EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           STAGE_REPO: ${{ inputs.preview_stage_repo }}
@@ -142,6 +154,9 @@ jobs:
             [[ "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
             [[ "$AUTOMATION_ID" =~ ^[0-9a-f]{32}$ ]] || { echo 'automation_id must be 32 lowercase hex characters' >&2; exit 1; }
             [[ "$AUTOMATION_ENABLED" == 'true' ]]
+            if [[ "${PROFILE_UPGRADE:-}" == 'true' ]]; then
+              [[ "${EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' && "$EXTENSION" =~ ^(epub|mobi|azw3|fb2)$ ]]
+            fi
           fi
           [[ "$GITHUB_REF" == 'refs/heads/main' ]]
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/reader-ebook-stream.yml@refs/heads/main" ]]
@@ -175,12 +190,19 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           EXTENSION: ${{ inputs.extension }}
           SEARCH_GENERATION: ${{ inputs.search_generation }}
+          PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
+          EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
         run: |
           set -euo pipefail
           [[ -n "$EXTENSION" && "$EXTENSION" != 'all' ]]
-          python scripts/reader_format_sources.py --extension "$EXTENSION" \
-            --generation "$SEARCH_GENERATION" --search-data output/search_data.json \
-            --revisions state/commits.json --output output/reader-actionable.json
+          args=(--extension "$EXTENSION" --generation "$SEARCH_GENERATION"
+                --search-data output/search_data.json --revisions state/commits.json
+                --output output/reader-actionable.json)
+          if [[ "${PROFILE_UPGRADE:-}" == 'true' ]]; then
+            [[ "${EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' ]]
+            args+=(--profile-upgrade --profile-proof output/ebook-profile-proof.json)
+          fi
+          python scripts/reader_format_sources.py "${args[@]}"
           mv output/reader-actionable.json output/search_data.json
       - name: Plan pending ebook workers
         if: inputs.scope == ''
@@ -190,13 +212,17 @@ jobs:
           EXTENSION: ${{ inputs.extension || 'all' }}
           LIMIT: ${{ inputs.limit || '1' }}
           MAX_SOURCE_BYTES: ${{ inputs.max_source_bytes || '0' }}
-          WORKERS: "1"
+          WORKERS: ${{ inputs.workers || '1' }}
           APPLY: ${{ inputs.apply }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ && "$MAX_SOURCE_BYTES" =~ ^[0-9]+$ && "$WORKERS" =~ ^[1-4]$ ]] || exit 1
-          if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^[1-3]$ ]]; then
-            echo 'apply requires 1-3 attempts per shard' >&2; exit 1
+          if [[ "$APPLY" == 'true' && "$PROFILE_UPGRADE" != 'true' && ! "$LIMIT" =~ ^[1-3]$ ]]; then
+            echo 'ordinary apply requires 1-3 attempts per shard' >&2; exit 1
+          fi
+          if [[ "$PROFILE_UPGRADE" == 'true' && ! "$LIMIT" =~ ^(200)$ ]]; then
+            echo 'profile upgrade requires limit=200 per shard' >&2; exit 1
           fi
           args=(--kind ebook --output output/ebook-matrix.json --verify-source-sha --report output/ebook-report.json)
           if [[ "$EXTENSION" == "all" ]]; then
@@ -205,9 +231,14 @@ jobs:
             args+=(--extension "$EXTENSION")
           fi
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
+          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then args+=(--profile-upgrade); fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/ebook-matrix.json)" >> "$GITHUB_OUTPUT"
-      - run: tar -czf output/ebook-plan.tgz output/search_data.json state/commits.json output/ebook-matrix.json output/ebook-report.json
+      - name: Ensure profile proof placeholder for the plan artifact
+        if: inputs.scope == ''
+        run: |
+          if [[ ! -f output/ebook-profile-proof.json ]]; then printf '{}\n' > output/ebook-profile-proof.json; fi
+      - run: tar -czf output/ebook-plan.tgz output/search_data.json state/commits.json output/ebook-matrix.json output/ebook-report.json output/ebook-profile-proof.json
         if: inputs.scope == ''
       - uses: actions/upload-artifact@v7
         if: inputs.scope == ''
@@ -416,6 +447,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends calibre
+      - name: Fetch audited KindleUnpack revision from upstream
+        if: (inputs.profile_upgrade == true) && (matrix.extension == 'mobi' || matrix.extension == 'azw3')
+        run: |
+          set -euo pipefail
+          revision=bf0ca6ece4e73494625e7950be3e259b6260774c
+          unpacker="$RUNNER_TEMP/KindleUnpack"
+          git init -q "$unpacker"
+          git -C "$unpacker" fetch --depth 1 --no-tags https://github.com/kevinhendricks/KindleUnpack.git "$revision"
+          git -C "$unpacker" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$unpacker" rev-parse HEAD)" == "$revision" && -f "$unpacker/lib/kindleunpack.py" ]]
       - uses: actions/download-artifact@v8
         with:
           name: reader-ebook-plan
@@ -432,13 +473,23 @@ jobs:
           SHARD: ${{ matrix.shard }}
           LIMIT: ${{ inputs.limit || '1' }}
           MAX_SOURCE_BYTES: ${{ inputs.max_source_bytes || '0' }}
-          WORKERS: "1"
+          WORKERS: ${{ inputs.workers || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
         run: |
-          [[ "$LIMIT" =~ ^[1-3]$ && "$MAX_SOURCE_BYTES" =~ ^[0-9]+$ && "$WORKERS" =~ ^[1-4]$ && "$SHARD" =~ ^[0-7]$ ]] || exit 1
+          LIMIT_OK=0
+          if [[ "$PROFILE_UPGRADE" == 'true' && "$LIMIT" == '200' ]]; then LIMIT_OK=1; fi
+          if [[ "$PROFILE_UPGRADE" != 'true' && "$LIMIT" =~ ^[1-3]$ ]]; then LIMIT_OK=1; fi
+          [[ "$LIMIT_OK" == 1 && "$MAX_SOURCE_BYTES" =~ ^[0-9]+$ && "$WORKERS" =~ ^[1-4]$ && "$SHARD" =~ ^[0-7]$ ]] || exit 1
           args=(--extension "$EXTENSION" --limit "$LIMIT"
                 --max-source-bytes "$MAX_SOURCE_BYTES" --workers "$WORKERS"
                 --shard-count 8 --shard-index "$SHARD" --apply --strict)
+          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then
+            args+=(--profile-upgrade --profile-proof output/ebook-profile-proof.json)
+            if [[ "$EXTENSION" == mobi || "$EXTENSION" == azw3 ]]; then
+              args+=(--kindle-unpacker "$RUNNER_TEMP/KindleUnpack/lib/kindleunpack.py")
+            fi
+          fi
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
           python scripts/pilot_epub_chapters.py "${args[@]}"
 

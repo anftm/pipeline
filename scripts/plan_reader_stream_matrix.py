@@ -57,6 +57,7 @@ def args() -> argparse.Namespace:
     p.add_argument("--shard-index", type=int, help="plan a single shard only")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--retry-failures", action="store_true")
+    p.add_argument("--profile-upgrade", action="store_true")
     p.add_argument("--verify-source-sha", action="store_true")
     p.add_argument("--report", type=Path)
     p.add_argument("--scope", help=f"read-only ebook rebuild scope: {LIBRARY_SCOPE} or {ALL_SEARCH_SCOPE}")
@@ -507,7 +508,8 @@ def main() -> int:
     summaries = []
     for extension in sorted(wanted):
         candidates = [item for item in records if item["extension"] == extension]
-        expected = chapter_profile(extension) if chapter_profile else None
+        expected = (chapter_profile(extension, getattr(a, 'profile_upgrade', False))
+                    if chapter_profile else None)
         if config["sharded"]:
             summary = _plan_sharded(fs, a, extension, candidates, expected, token, shard_index, include)
         else:

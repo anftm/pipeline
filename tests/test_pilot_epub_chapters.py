@@ -107,6 +107,15 @@ class ChmChapterPilotTests(unittest.TestCase):
         self.assertEqual({item["key"] for item in result["files"]}, {epub_key, docx_key})
         self.assertEqual(result["failures"], [retry])
 
+    def test_ebook_profile_targets_are_format_specific(self):
+        from scripts.reader_chapter_profiles import (EPUB_PROFILE, KINDLE_PROFILE,
+                                                     FB2_PROFILE, LEGACY_EBOOK_PROFILE)
+        self.assertEqual(pilot_epub_chapters.chapter_profile('epub', True), EPUB_PROFILE)
+        for extension in ('mobi', 'azw3'):
+            self.assertEqual(pilot_epub_chapters.chapter_profile(extension, True), KINDLE_PROFILE)
+        self.assertEqual(pilot_epub_chapters.chapter_profile('fb2', True), FB2_PROFILE)
+        self.assertEqual(pilot_epub_chapters.chapter_profile('epub'), LEGACY_EBOOK_PROFILE)
+
     def test_chm_source_text_profile_requeues_existing_chapter_streams_once(self):
         key = "VoiceOfML/Test\0legacy.chm"
         previous = {"files": [{"key": key, "source_revision": "same-revision",

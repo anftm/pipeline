@@ -9,6 +9,7 @@ on:
   # This is an independent, default-off cadence; Search-triggered runs are unchanged.
   schedule:
     - cron: '43 6 * * *'
+    - cron: '17 */6 * * *'
   workflow_run:
     workflows: ['搜索 · Daily Sync', '搜索 · Resume Daily Publication']
     types: [completed]
@@ -38,6 +39,10 @@ on:
         description: Run or inspect only the web profile upgrade lane
         type: boolean
         default: false
+      ebook_profile_only:
+        description: Run or inspect only the advertised ebook v10 navigation profile lane
+        type: boolean
+        default: false
       known_writers_coordinated:
         description: Known Reader producers and external writers are coordinated
         type: boolean
@@ -62,7 +67,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'push' && vars.READER_WEB_PROFILE_REBUILD_ENABLED == 'true' && vars.READER_WEB_PROFILE_PAGES_SCOPE_REVIEWED == 'true' &&
         vars.READER_FORMAT_AUTOMATION_ENABLED == 'true' && vars.READER_V3_AUTO_PAUSED != 'true') ||
-       (github.event_name == 'schedule' && vars.READER_FORMAT_RECHECK_ENABLED == 'true' &&
+       (github.event_name == 'schedule' && github.event.schedule == '17 */6 * * *' &&
+        vars.READER_FORMAT_AUTOMATION_ENABLED == 'true' && vars.READER_EBOOK_PROFILE_REBUILD_ENABLED == 'true') ||
+       (github.event_name == 'schedule' && github.event.schedule == '43 6 * * *' && vars.READER_FORMAT_RECHECK_ENABLED == 'true' &&
         vars.READER_FORMAT_AUTOMATION_ENABLED == 'true' && vars.READER_V3_AUTO_PAUSED != 'true') ||
        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
         !(github.event.workflow_run.path == '.github/workflows/search-daily-sync.yml' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.actor.login == 'github-actions[bot]')))
@@ -75,8 +82,10 @@ jobs:
       READER_CHM_PROFILE_REBUILD_ENABLED: ${{ vars.READER_CHM_PROFILE_REBUILD_ENABLED }}
       READER_WEB_PROFILE_REBUILD_ENABLED: ${{ vars.READER_WEB_PROFILE_REBUILD_ENABLED }}
       READER_EBOOK_PROFILE_INVENTORY_ENABLED: ${{ vars.READER_EBOOK_PROFILE_INVENTORY_ENABLED }}
+      READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
       REQUESTED_APPLY: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.search_source_run != '') || inputs.apply }}
       WEB_PROFILE_ONLY: ${{ github.event_name == 'push' || inputs.web_profile_only }}
+      EBOOK_PROFILE_ONLY: ${{ inputs.ebook_profile_only || (github.event_name == 'schedule' && github.event.schedule == '17 */6 * * *') || (github.event_name == 'workflow_run' && github.event.workflow_run.name == '搜索 · Daily Sync' && vars.READER_V3_AUTO_PAUSED == 'true' && vars.READER_EBOOK_PROFILE_REBUILD_ENABLED == 'true') }}
       WRITERS: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.search_source_run != '') || inputs.known_writers_coordinated }}
       EXPLICIT_SEARCH_HANDOFF: ${{ github.event_name == 'workflow_dispatch' && inputs.search_source_run != '' }}
     steps:
@@ -164,16 +173,20 @@ jobs:
           threshold=$(python -c 'from scripts.reader_format_daily import THRESHOLD; print(THRESHOLD)')
           scope=all
           if [[ "$WEB_PROFILE_ONLY" == true && "$EXPLICIT_SEARCH_HANDOFF" != true ]]; then scope=web; fi
+          if [[ "$EBOOK_PROFILE_ONLY" == true && "$EXPLICIT_SEARCH_HANDOFF" != true ]]; then scope=ebook; fi
           python -B scripts/reader_format_backlog.py --threshold "$threshold" --scope "$scope" \
             --output output/format-daily/summary.json --epub-details output/format-daily/epub-details.json
           if [[ "$EXPLICIT_SEARCH_HANDOFF" == 'true' ]]; then
             python -B -m scripts.search_reader_handoff check-backlog
           fi
-          python -B scripts/reader_format_daily.py plan --summary output/format-daily/summary.json \
-            --output output/format-daily/decision.json
+          plan_args=(plan --summary output/format-daily/summary.json --output output/format-daily/decision.json)
+          if [[ "$EBOOK_PROFILE_ONLY" == true ]]; then plan_args+=(--ebook-profile-only); fi
+          python -B scripts/reader_format_daily.py "${plan_args[@]}"
       - name: Convert and publish triggered formats to completion
         id: convert
-        if: env.HOLD_APPROVAL == '' && env.REQUESTED_APPLY == 'true' && env.READER_AUTOMATION_ENABLED == 'true' && env.READER_PAUSED != 'true'
+        if: >-
+          env.HOLD_APPROVAL == '' && env.READER_AUTOMATION_ENABLED == 'true' && env.REQUESTED_APPLY == 'true' &&
+          (env.READER_PAUSED != 'true' || (env.EBOOK_PROFILE_ONLY == 'true' && env.READER_EBOOK_PROFILE_REBUILD_ENABLED == 'true'))
         env:
           GH_TOKEN: ${{ github.token }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -188,6 +201,9 @@ jobs:
           if [[ "$WEB_PROFILE_ONLY" == true ]]; then
             [[ "$READER_WEB_PROFILE_REBUILD_ENABLED" == true ]]
           fi
+          if [[ "$EBOOK_PROFILE_ONLY" == true ]]; then
+            [[ "$READER_EBOOK_PROFILE_REBUILD_ENABLED" == true && "$READER_CHM_PROFILE_REBUILD_ENABLED" == true ]]
+          fi
           args=(run --summary output/format-daily/summary.json --output output/format-daily/result.json
                 --journal output/format-daily/operations.jsonl --expected-sha "$GITHUB_SHA"
                 --enabled --known-writers-verified --max-batches 20 --timeout-seconds 18000)
@@ -196,6 +212,9 @@ jobs:
           fi
           if [[ -n "$BOOST_CANARY" && "$BOOST_CANARY" != none ]]; then
             args+=(--boost-canary "$BOOST_CANARY")
+          fi
+          if [[ "$EBOOK_PROFILE_ONLY" == true ]]; then
+            args+=(--ebook-profile-only)
           fi
           python -B scripts/reader_format_daily.py "${args[@]}"
           status=$(python -c 'import json; print(json.load(open("output/format-daily/result.json"))["status"])')

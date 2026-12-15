@@ -33,7 +33,8 @@ try:
         converted_output, doc_to_html_fallback, looks_like_html, run_libreoffice,
     )
     from .reader_bucket import index_path, read_bytes
-    from .reader_chapter_profiles import CHM_PROFILE, EPUB_PROFILE as V10_EPUB_PROFILE, LEGACY_EBOOK_PROFILE, chm_profile_upgrade
+    from .reader_chapter_profiles import (CHM_PROFILE, EPUB_PROFILE as V10_EPUB_PROFILE, LEGACY_EBOOK_PROFILE,
+                                          chm_profile_upgrade, ebook_profile_upgrade, ebook_upgrade_profile)
     from .recover_chm import recover as recover_chm
     from . import reader_lifecycle
     from .reader_assets import (
@@ -48,7 +49,8 @@ except ImportError:
         converted_output, doc_to_html_fallback, looks_like_html, run_libreoffice,
     )
     from reader_bucket import index_path, read_bytes
-    from reader_chapter_profiles import CHM_PROFILE, EPUB_PROFILE as V10_EPUB_PROFILE, LEGACY_EBOOK_PROFILE, chm_profile_upgrade
+    from reader_chapter_profiles import (CHM_PROFILE, EPUB_PROFILE as V10_EPUB_PROFILE, LEGACY_EBOOK_PROFILE,
+                                     chm_profile_upgrade, ebook_profile_upgrade, ebook_upgrade_profile)
     from recover_chm import recover as recover_chm
     import reader_lifecycle
     from reader_assets import (
@@ -71,6 +73,10 @@ OFFICE_LARGE_DOC_BYTES = 3 * 1024 * 1024
 OFFICE_LARGE_DOC_TIMEOUT_SECONDS = 3600
 OFFICE_MAX_CHAPTER_BYTES = 7 * 1024 * 1024
 OFFICE_MAX_TOTAL_CHAPTER_BYTES = 500 * 1024 * 1024
+
+
+class ProfileValidationError(ValueError):
+    """A candidate failed the v10 navigation or bundle contract."""
 OFFICE_MAX_CHAPTERS = 10_000
 OFFICE_MAX_SEARCH_INDEX_BYTES = 64 * 1024 * 1024
 OFFICE_MAX_SEARCH_INDEX_EXPANDED_BYTES = 256 * 1024 * 1024
@@ -85,7 +91,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--revisions", type=Path, default=Path("state/commits.json"))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--max-source-bytes", type=int, default=0)
-    parser.add_argument("--chm-profile-proof", type=Path)
+    parser.add_argument("--chm-profile-proof", "--profile-proof", dest="chm_profile_proof", type=Path)
+    parser.add_argument("--profile-upgrade", action="store_true",
+                        help="build the verified v10 ebook navigation profile")
+    parser.add_argument("--kindle-unpacker", type=Path,
+                        help="pinned KindleUnpack script for native MOBI/AZW3 conversion")
     parser.add_argument("--retry-failures", action="store_true",
                          help="include previously failed sources in this extension's work queue")
     parser.add_argument("--failed-only", action="store_true",
@@ -257,19 +267,24 @@ def failed_keys(index: dict) -> set[str]:
             if isinstance(item, dict) and item.get("key")}
 
 
-def chapter_profile(extension: str) -> str:
+def chapter_profile(extension: str, profile_upgrade: bool = False) -> str:
     if extension == "chm":
         return CHM_PROFILE
     if extension in OFFICE_EXTENSIONS:
         return OFFICE_PROFILE
+    if profile_upgrade:
+        target = ebook_upgrade_profile(extension)
+        if target is None:
+            raise ValueError('unsupported ebook profile upgrade: ' + extension)
+        return target
     return EPUB_PROFILE
 
 
 def pending_chapter_sources(records: list[dict], previous: dict, extension: str,
                             token: str | None, *, retry_failures: bool = False,
-                            failed_only: bool = False) -> tuple[list[dict], dict]:
+                            failed_only: bool = False, profile_upgrade: bool = False) -> tuple[list[dict], dict]:
     """Reuse proven same-SHA chapters without hiding failures/profile upgrades."""
-    expected = chapter_profile(extension)
+    expected = chapter_profile(extension, profile_upgrade)
     failure_keys = failed_keys(previous)
     # A profile bump must rebuild entries: an old navigation or bundle version
     # cannot be reused just because the source bytes are unchanged.
@@ -650,11 +665,55 @@ def _bind_conversion_profile(bundle, manifest, profile):
     _write_chm_manifest(bundle, manifest)
     return manifest
 
+def _validate_profile_bundle(bundle, manifest, profile):
+    """Require a complete, locally verified bundle before profile publication."""
+    if manifest.get('conversion_profile') != profile:
+        raise ProfileValidationError('profile bundle lacks its exact conversion profile')
+    try:
+        from .report_office_chapter_coverage import verify_bundle_payload
+        from .reader_kindle_native import _document_anchors, _raw_html_anchors
+    except ImportError:
+        from report_office_chapter_coverage import verify_bundle_payload
+        from reader_kindle_native import _document_anchors, _raw_html_anchors
+    manifest_raw = (bundle / 'chapter-manifest.json').read_bytes()
+    search_ref = manifest.get('search_index')
+    if not isinstance(search_ref, dict):
+        raise ProfileValidationError('profile bundle lacks a complete search index')
+    search_raw = (bundle / search_ref['path']).read_bytes()
+    first_raw = (bundle / manifest['chapters'][0]['path']).read_bytes()
+    verify_bundle_payload({'chapter_count': len(manifest['chapters'])},
+                          manifest_raw, search_raw, first_raw)
+    for chapter in manifest['chapters']:
+        raw = (bundle / chapter['path']).read_bytes()
+        if len(raw) != chapter['bytes'] or hashlib.sha256(raw).hexdigest() != chapter['sha256']:
+            raise ProfileValidationError('profile bundle chapter bytes differ from manifest')
+    anchors = {}
+    for row in manifest.get('toc', []):
+        fragment = row.get('fragment', '')
+        if not fragment:
+            continue
+        chapter = manifest['chapters'][row['chapter'] - 1]
+        path = chapter['path']
+        if path not in anchors:
+            text = (bundle / path).read_text(encoding='utf-8')
+            try:
+                anchors[path] = _document_anchors(text)
+            except Exception:
+                anchors[path] = _raw_html_anchors(text)
+        if anchors[path].get(fragment) != 1:
+            raise ProfileValidationError('profile bundle TOC anchor is missing or ambiguous')
 
-def _build_profile(extension, pinned_digest, native_epub_profile):
-    if native_epub_profile and extension == 'epub' and pinned_digest is None:
+
+
+
+def _build_profile(extension, pinned_digest, native_epub_profile, profile_upgrade=False):
+    if (native_epub_profile or profile_upgrade) and extension == 'epub' and pinned_digest is None:
         raise ValueError('native EPUB candidate requires a pinned source')
-    return V10_EPUB_PROFILE if native_epub_profile and extension == 'epub' else chapter_profile(extension)
+    if native_epub_profile or profile_upgrade:
+        target = ebook_upgrade_profile(extension)
+        if target is not None:
+            return target
+    return chapter_profile(extension)
 
 
 def _bundle_uploads(bundle, root):
@@ -665,28 +724,45 @@ def _bundle_uploads(bundle, root):
 
 
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
-              kindle_unpacker: Path | None = None, native_epub_profile: bool = False) -> tuple[dict, dict[str, str]]:
+              kindle_unpacker: Path | None = None, native_epub_profile: bool = False,
+              profile_upgrade: bool = False) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     extension = item["extension"]
     source = work / f"source.{extension}"
     pinned_digest = item.get('source_sha256')
     source_digest, source_size = _download_build_source(item, source, token)
-    profile = _build_profile(extension, pinned_digest, native_epub_profile)
+    profile = _build_profile(extension, pinned_digest, native_epub_profile, profile_upgrade)
     bundle = work / "bundle"
     root_extension = extension
-    if kindle_unpacker is not None and extension in {'mobi', 'azw3'}:
-        manifest, profile = _build_kindle_bundle(source, pinned_digest, work, bundle, kindle_unpacker)
-    elif extension in OFFICE_EXTENSIONS:
-        manifest = _build_office_bundle(item, extension, source, source_digest, work, bundle, token, bucket)
-        root_extension = "epub"
-    elif extension == "chm":
-        manifest = _build_chm_bundle(item, extension, source, source_digest, source_size, work, bundle)
-    else:
-        manifest = _build_plain_bundle(extension, source, work, bundle)
+    try:
+        if (kindle_unpacker is not None or profile_upgrade) and extension in {'mobi', 'azw3'}:
+            if kindle_unpacker is None:
+                raise ValueError('native MOBI/AZW3 profile upgrade requires KindleUnpack')
+            manifest, profile = _build_kindle_bundle(source, pinned_digest, work, bundle, kindle_unpacker)
+        elif extension in OFFICE_EXTENSIONS:
+            manifest = _build_office_bundle(item, extension, source, source_digest, work, bundle, token, bucket)
+            root_extension = "epub"
+        elif extension == "chm":
+            manifest = _build_chm_bundle(item, extension, source, source_digest, source_size, work, bundle)
+        else:
+            manifest = _build_plain_bundle(extension, source, work, bundle)
+    except ProfileValidationError:
+        raise
+    except ValueError as error:
+        if profile_upgrade:
+            raise ProfileValidationError(str(error)) from error
+        raise
     if extension == 'chm' or profile != chapter_profile(extension):
         # Bind the conversion profile to the immutable chapter manifest, even
         # if all rendered chapter bytes happen to be unchanged.
         manifest = _bind_conversion_profile(bundle, manifest, profile)
+    if profile_upgrade:
+        try:
+            _validate_profile_bundle(bundle, manifest, profile)
+        except ProfileValidationError:
+            raise
+        except ValueError as error:
+            raise ProfileValidationError(str(error)) from error
     version = bundle_version(bundle)
     root = f"chapters/ebook/{root_extension}/{source_digest}/{version}"
     # The conversion EPUB is a local input to the chapter builder, not a
@@ -731,31 +807,33 @@ def _previous_index(args, token, extension, root_prefix, index_name):
     return previous
 
 
-def _verify_prior_chm_profiles(previous, profile_keys):
+def _verify_prior_chm_profiles(previous, profile_keys, extension):
     prior = {entry['key']: entry for entry in previous['files']}
-    if any(not chm_profile_upgrade(prior.get(key, {}).get('profile'))
+    prior_check = (chm_profile_upgrade if extension == 'chm'
+                   else lambda value: ebook_profile_upgrade(extension, value) is not None)
+    if any(not prior_check(prior.get(key, {}).get('profile'))
            or prior[key].get('source_sha256') != sha
            or prior[key].get('fallback') or prior[key].get('object') for key, sha in profile_keys.items()):
-        raise ValueError('CHM canonical profile proof changed before conversion')
+        raise ValueError('canonical profile proof changed before conversion')
 
 
 def _chm_profile_keys(args, extension, previous):
     if args.chm_profile_proof is None:
         return {}
-    if (extension != 'chm' or args.shard_count != 1 or not args.apply or not args.strict
-            or args.retry_failures or args.failed_only):
-        raise ValueError('profile proof requires a strict, non-retry CHM apply')
+    if (extension not in {'chm', 'epub', 'mobi', 'azw3', 'fb2'} or args.shard_count != 1
+            or not args.apply or not args.strict or args.retry_failures or args.failed_only):
+        raise ValueError('profile proof requires a strict, non-retry profile apply')
     proof = json.loads(args.chm_profile_proof.read_text(encoding='utf-8'))
     profile_keys = proof['profile_keys']
     if not isinstance(profile_keys, dict) or any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
                                                 for sha in profile_keys.values()):
         raise ValueError('invalid CHM profile proof')
-    _verify_prior_chm_profiles(previous, profile_keys)
+    _verify_prior_chm_profiles(previous, profile_keys, extension)
     return profile_keys
 
 
 def _publish_selected(args, selected, previous, extension, expected_profile, profile_keys, token, index_path):
-    converted, failed = 0, 0
+    converted, failed, hard_failed = 0, 0, 0
     with tempfile.TemporaryDirectory(prefix="reader-epub-") as directory:
         root = Path(directory)
 
@@ -763,9 +841,14 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
             index, item = pair
             item["extension"] = extension
             try:
-                entry, uploads = build_one(item, root / str(index), token, args.bucket)
+                entry, uploads = build_one(item, root / str(index), token, args.bucket,
+                                           profile_upgrade=getattr(args, 'profile_upgrade', False),
+                                           kindle_unpacker=getattr(args, 'kindle_unpacker', None))
+                if ((getattr(args, 'profile_upgrade', False) or extension == 'chm')
+                        and entry.get('profile') != expected_profile):
+                    raise ValueError('converted chapter profile differs from the pinned target')
                 if entry['key'] in profile_keys and entry['source_sha256'] != profile_keys[entry['key']]:
-                    raise ValueError('CHM profile upgrade source checksum differs from the pinned source')
+                    raise ValueError('profile upgrade source checksum differs from the pinned source')
                 return item, entry, uploads, None
             except Exception as error:
                 failure = {
@@ -776,6 +859,10 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                     "profile": expected_profile,
                     "error": f"{type(error).__name__}: {error}",
                 }
+                if getattr(args, 'profile_upgrade', False):
+                    digest = profile_keys.get(failure['key'], item.get('source_sha256'))
+                    if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest):
+                        failure['source_sha256'] = digest
                 return item, None, None, failure
 
         for start in range(0, len(selected), 10):
@@ -786,6 +873,9 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                     if failure:
                         failures.append(failure)
                         failed += 1
+                        if not (getattr(args, 'profile_upgrade', False)
+                                and failure['error'].startswith('ProfileValidationError:')):
+                            hard_failed += 1
                         print(f"failed: {item['repo']}/{item['path']}: {failure['error']}", flush=True)
                     else:
                         if extension == 'chm':
@@ -801,14 +891,15 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
             print(f"checkpoint={index_path} converted={converted} failures={failed}", flush=True)
             for index, _ in pairs:
                 shutil.rmtree(root / str(index), ignore_errors=True)
-    return failed
+    return failed, hard_failed
 
 
 def _plan_selected_sources(args, revisions, extension, previous, token):
     records = [item for item in select_records(args.search_data, revisions, args.max_source_bytes, extension)
                if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
     selected, plan = pending_chapter_sources(records, previous, extension, token,
-        retry_failures=args.retry_failures, failed_only=args.failed_only)
+        retry_failures=args.retry_failures, failed_only=args.failed_only,
+        profile_upgrade=getattr(args, 'profile_upgrade', False))
     if args.limit:
         selected = selected[:args.limit]
     return selected, plan
@@ -821,15 +912,33 @@ def main() -> int:
     extension = args.extension.lower().lstrip(".")
     if extension not in SUPPORTED_EXTENSIONS:
         raise ValueError(f"unsupported ebook extension: {extension}")
+    profile_upgrade = getattr(args, 'profile_upgrade', False)
+    kindle_unpacker = getattr(args, 'kindle_unpacker', None)
+    if profile_upgrade and extension not in {'epub', 'mobi', 'azw3', 'fb2'}:
+        raise ValueError('profile upgrade supports only epub, mobi, azw3 and fb2')
+    if kindle_unpacker is not None and extension in {'mobi', 'azw3'}:
+        if not kindle_unpacker.is_file() or kindle_unpacker.is_symlink():
+            raise ValueError('kindle unpacker must be an exact local file')
+    if profile_upgrade and extension in {'mobi', 'azw3'} and not args.plan_only:
+        if kindle_unpacker is None:
+            raise ValueError('native MOBI/AZW3 profile upgrade requires --kindle-unpacker')
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
     root_prefix = OFFICE_ROOT if extension in OFFICE_EXTENSIONS else f"chapters/ebook/{extension}"
     index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
     previous = _previous_index(args, token, extension, root_prefix, index_name)
     if args.failed_only and not args.retry_failures:
         raise ValueError("--failed-only requires --retry-failures")
-    expected_profile = chapter_profile(extension)
+    expected_profile = chapter_profile(extension, profile_upgrade)
     profile_keys = _chm_profile_keys(args, extension, previous)
+    if (profile_upgrade and args.apply and args.strict
+            and args.chm_profile_proof is None):
+        raise ValueError('guarded ebook profile apply requires --profile-proof')
     selected, plan = _plan_selected_sources(args, revisions, extension, previous, token)
+    if profile_upgrade and args.chm_profile_proof is not None:
+        missing = [f"{item['repo']}\0{item['path']}" for item in selected
+                   if f"{item['repo']}\0{item['path']}" not in profile_keys]
+        if missing:
+            raise ValueError('profile upgrade selected a source outside the reviewed proof')
     if args.plan_only:
         print(json.dumps({"kind": "epub-chapter-plan", "extension": extension,
                           "profile": expected_profile, **plan, "selected": len(selected)}, ensure_ascii=False), flush=True)
@@ -839,9 +948,9 @@ def main() -> int:
             raise ValueError('guarded CHM apply selected no work; refusing follow-up publication')
         print("no pending chapter sources")
         return 0
-    failed = _publish_selected(args, selected, previous, extension, expected_profile,
-                               profile_keys, token, f"{root_prefix}/{index_name}")
-    return 1 if args.strict and failed else 0
+    failed, hard_failed = _publish_selected(args, selected, previous, extension, expected_profile,
+                                             profile_keys, token, f"{root_prefix}/{index_name}")
+    return 1 if args.strict and (hard_failed if profile_upgrade and args.apply else failed) else 0
 
 
 if __name__ == "__main__":

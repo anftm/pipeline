@@ -576,6 +576,25 @@ class SourcesTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.capture.assert_not_called()
 
+    def test_ebook_profile_upgrade_requires_proof_and_emits_prior_source_pin(self):
+        key = self.add('upgraded', 'epub', 'unchanged', profile='epub-chapters-v9-cover-toc')
+        entry = next(e for e in self.indexes['chapters/ebook/epub/index.json']['files'] if e['key'] == key)
+        manifest = f'chapters/ebook/epub/{SHA_A}/' + 'a' * 16 + '/chapter-manifest.json'
+        entry.update(root=f'chapters/ebook/epub/{SHA_A}/' + 'a' * 16, manifest=manifest,
+                     repo=REPO, path='upgraded.epub')
+        self.routes[key]['p'] = manifest
+        self.write_source()
+        with self.assertRaisesRegex(ValueError, 'profile upgrade requires --profile-proof'):
+            self.prepare('epub', profile_upgrade=True, include_ebook_profile_upgrades=True)
+        proof = self.root / 'ebook-proof.json'
+        self.output = self.root / 'ebook-filtered.json'
+        report = self.prepare('epub', profile_upgrade=True, include_ebook_profile_upgrades=True,
+                              profile_proof=proof)
+        self.assertEqual(report['selected_records'], 1)
+        self.assertEqual(json.loads(proof.read_text())['profile_keys'], {key: SHA_A})
+        self.assertEqual([r['File'] for r in reader_assets.decode_search_payload(
+            json.loads(self.output.read_text()))], ['upgraded'])
+
     def test_cli_writes_report_and_converter_input(self):
         self.add('new')
         self.write_source()

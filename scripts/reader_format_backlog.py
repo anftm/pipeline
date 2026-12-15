@@ -906,7 +906,9 @@ def main(argv=None):
                                client=client, threshold=args.threshold, scope=args.scope,
                                include_profile_upgrades=os.getenv('READER_CHM_PROFILE_REBUILD_ENABLED') == 'true',
                                include_web_profile_upgrades=os.getenv('READER_WEB_PROFILE_REBUILD_ENABLED') == 'true',
-                               include_ebook_profile_upgrades=os.getenv('READER_EBOOK_PROFILE_INVENTORY_ENABLED') == 'true')
+                               include_ebook_profile_upgrades=(
+                                   os.getenv('READER_EBOOK_PROFILE_REBUILD_ENABLED') == 'true' or
+                                   os.getenv('READER_EBOOK_PROFILE_INVENTORY_ENABLED') == 'true'))
         summary, details = observe_stable(observe)
     except Exception as error:
         diagnostic = args.output.with_name(args.output.stem + '-failure.json')

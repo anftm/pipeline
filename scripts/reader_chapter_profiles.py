@@ -19,6 +19,11 @@ EBOOK_REBUILDS = {
 }
 
 
+def ebook_upgrade_profile(extension):
+    target, _predecessors = EBOOK_REBUILDS.get(extension, (None, ()))
+    return target
+
+
 def ebook_profile_upgrade(extension, prior):
     """Identify reviewed legacy tags without treating unknown/future tags as old."""
     if prior is not None and not isinstance(prior, str):
