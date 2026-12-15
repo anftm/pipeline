@@ -51,12 +51,16 @@ def _validate_source_key(item, seen):
     return key, path
 
 
+OFFICE_SOURCE_EXTENSIONS = frozenset({"doc", "docx", "odt", "rtf"})
+
+
 def _validate_selection_manifest(item, path):
     match = re.fullmatch(r"chapters/ebook/(epub|mobi|azw3|fb2|chm)/([0-9a-f]{64})/[0-9a-f]{16}/chapter-manifest.json", str(item["manifest"]))
     if (not match or match[2] != item["source_sha256"]
             or not re.fullmatch("[0-9a-f]{64}", str(item["manifest_sha256"]))):
         raise ValueError("invalid pinned chapter manifest")
-    if path.rsplit(".", 1)[-1].lower() != match[1]:
+    extension = path.rsplit(".", 1)[-1].lower()
+    if extension != match[1] and not (match[1] == "epub" and extension in OFFICE_SOURCE_EXTENSIONS):
         raise ValueError("selected source extension differs from chapter index family")
 
 

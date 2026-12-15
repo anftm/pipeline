@@ -72,6 +72,18 @@ class ChapterSearchRepairTests(unittest.TestCase):
         self.assertEqual(search['chapters'][0]['text'], 'literal &nbsp; and &#0 tail')
         self.assertEqual(manifest['search_index']['text_profile'], search['text_profile'])
 
+    def test_office_sources_may_use_epub_chapter_family(self):
+        selection = dict(
+            key='VoiceOfML/Test\0book.docx', source_sha256='e' * 64,
+            manifest='chapters/ebook/epub/' + 'e' * 64 + '/' + '0' * 16 + '/chapter-manifest.json',
+            manifest_sha256='f' * 64)
+        self.assertEqual(repair.targets([selection]), [selection])
+        for key, manifest in (
+                ('VoiceOfML/Test\0book.docx', 'chapters/ebook/chm/' + 'e' * 64 + '/' + '0' * 16 + '/chapter-manifest.json'),
+                ('VoiceOfML/Test\0book.pdf', 'chapters/ebook/epub/' + 'e' * 64 + '/' + '0' * 16 + '/chapter-manifest.json')):
+            with self.subTest(key=key, manifest=manifest), self.assertRaises(ValueError):
+                repair.targets([{**selection, 'key': key, 'manifest': manifest}])
+
     def test_fallback_content_and_source_hash_conventions_are_explicit(self):
         for old_naming in (False, True):
             with self.subTest(old_naming=old_naming):
