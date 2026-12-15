@@ -17,6 +17,7 @@ class ChmRepairWorkflowTests(unittest.TestCase):
         inputs = workflow[True]['workflow_dispatch']['inputs']
         self.assertFalse(inputs['apply']['default'])
         self.assertEqual(inputs['limit']['default'], '1')
+        self.assertEqual(inputs['workers']['default'], '2')
         self.assertFalse(inputs["retry_failed"]["default"])
         self.assertFalse(inputs["failed_only"]["default"])
         steps = workflow["jobs"]["plan"]["steps"]
@@ -29,12 +30,15 @@ class ChmRepairWorkflowTests(unittest.TestCase):
         self.assertIn("--plan-only", plan)
         self.assertIn("--retry-failures", plan)
         self.assertIn("--failed-only", plan)
-        self.assertIn('^[1-5]$', plan)
+        self.assertIn('^[1-9][0-9]{0,2}$', plan)
+        self.assertIn('-le 200', plan)
         self.assertIn("output/chm-plan.json", "\n".join(step.get("run", "") for step in steps))
         rebuild = workflow["jobs"]["rebuild"]
         commands = "\n".join(step.get("run", "") for step in rebuild["steps"])
-        self.assertIn('^[1-5]$', commands)
-        self.assertIn("--apply --workers 2", commands)
+        self.assertIn('^[1-9][0-9]{0,2}$', commands)
+        self.assertIn('-le 200', commands)
+        self.assertIn('workers must be 1-4', commands)
+        self.assertIn('--apply --workers "$WORKERS"', commands)
         self.assertIn("build_reader_assets_v2_sidecar.py --apply", commands)
         self.assertIn("reader-v3-publish.yml", commands)
         self.assertIn("operation=unify", commands)
