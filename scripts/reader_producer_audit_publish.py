@@ -40,15 +40,7 @@ def validate_objects(objects):
         raise ValueError('audit object category count differs')
 
 
-def publish(objects, *, read, create):
-    """Create exactly absent immutable objects, verify exact bytes afterward.
-
-    `read(path)` returns bytes or raises FileNotFoundError only when the bucket
-    is independently known to exist. `create(path, raw)` must use an If-None-
-    Match condition and never retry an ambiguous operation. Validate every
-    pre-existing object before writing the first missing one.
-    """
-    validate_objects(objects)
+def _observe_objects(objects, read):
     observed = {}
     for path, raw in sorted(objects.items()):
         try:
@@ -58,35 +50,67 @@ def publish(objects, *, read, create):
         if current is not None and current != raw:
             raise Conflict('existing audit object differs: ' + path)
         observed[path] = current
+    return observed
+
+
+def _reconcile_failed_create(path, raw, read, error):
+    try:
+        actual = read(path)
+    except FileNotFoundError as missing:
+        raise Uncertain('audit write outcome absent; reconcile before retry: ' + path) from missing
+    except Exception as unavailable:
+        raise Uncertain('audit write outcome unreadable; reconcile before retry: ' + path) from unavailable
+    if actual != raw:
+        raise Conflict('audit write produced conflicting bytes: ' + path) from error
+
+
+def _publish_one(path, raw, read, create):
+    try:
+        create(path, raw)
+    except Exception as error:
+        _reconcile_failed_create(path, raw, read, error)
+        return 'reconciled'
+    try:
+        actual = read(path)
+    except Exception as error:
+        raise Uncertain('audit write readback failed: ' + path) from error
+    if actual != raw:
+        raise Conflict('audit write readback differs: ' + path)
+    return 'created'
+
+
+def _publish_missing(objects, observed, read, create):
     created, existing, reconciled = 0, 0, 0
     for path, raw in sorted(objects.items()):
         if observed[path] is not None:
             existing += 1
             continue
-        try:
-            create(path, raw)
-        except Exception as error:
-            try:
-                actual = read(path)
-            except FileNotFoundError as missing:
-                raise Uncertain('audit write outcome absent; reconcile before retry: ' + path) from missing
-            except Exception as unavailable:
-                raise Uncertain('audit write outcome unreadable; reconcile before retry: ' + path) from unavailable
-            if actual != raw:
-                raise Conflict('audit write produced conflicting bytes: ' + path) from error
+        if _publish_one(path, raw, read, create) == 'reconciled':
             reconciled += 1
-            continue
-        try:
-            actual = read(path)
-        except Exception as error:
-            raise Uncertain('audit write readback failed: ' + path) from error
-        if actual != raw:
-            raise Conflict('audit write readback differs: ' + path)
-        created += 1
+        else:
+            created += 1
+    return created, existing, reconciled
+
+
+def _verify_objects(objects, read):
     # Recheck the whole set, including prior existing objects, to catch drift.
     for path, raw in sorted(objects.items()):
         if read(path) != raw:
             raise Conflict('audit object changed during publication: ' + path)
+
+
+def publish(objects, *, read, create):
+    """Create exactly absent immutable objects, verify exact bytes afterward.
+
+    `read(path)` returns bytes or raises FileNotFoundError only when the bucket
+    is independently known to exist. `create(path, raw)` must use an If-None-
+    Match condition and never retry an ambiguous operation. Validate every
+    pre-existing object before writing the first missing one.
+    """
+    validate_objects(objects)
+    observed = _observe_objects(objects, read)
+    created, existing, reconciled = _publish_missing(objects, observed, read, create)
+    _verify_objects(objects, read)
     return {'kind': 'reader-producer-migration-audit-publication', 'created': created,
             'existing': existing, 'reconciled': reconciled, 'object_count': len(objects),
             'scope_activated': False, 'writer_isolation_verified': False, 'gc_authorized': False}

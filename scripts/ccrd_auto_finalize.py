@@ -34,10 +34,12 @@ MODES = ('observe-space', 'start-pointer', 'apply-pointer', 'observe-pointer', '
          'rollback-start', 'rollback-apply', 'rollback-observe')
 
 
-def step(mode: str, transaction: str, *, bundle: Path, token: str, api, journal, pointer_store,
-         store_factory=objects.S3Store, capture=stage._source) -> dict:
+def _validate_request(mode: str, transaction: str) -> None:
     if mode not in MODES or not isinstance(transaction, str) or not tx.ID.fullmatch(transaction):
         raise ValueError('exact CCRD transaction and operation are required')
+
+
+def _matched_candidate(transaction: str, bundle: Path, journal):
     parent, description, plan, _new_text = candidate._bundle(bundle)
     current = tx.load(journal)
     if current is None or current.record['transaction'] != transaction:
@@ -48,33 +50,51 @@ def step(mode: str, transaction: str, *, bundle: Path, token: str, api, journal,
             or bytes.fromhex(intent['candidate_manifest_hex']) != stage.lifecycle.canonical(plan['manifest'])
             or description.get('candidate_identity') != intent['activation_plan'].get('candidate_description_sha256')):
         raise ValueError('CCRD candidate bundle does not match the durable transaction')
+    return parent, description, plan
+
+
+def _observe_space(parent, journal, api, pointer_store):
+    current_pointer, etag = pointer_store.read_for_update()
+    tx.strong_etag(etag)
+    if current_pointer != parent:
+        raise ValueError('CCRD pointer is not the exact parent before Space acceptance')
+    result = coordinator.observe_space(journal, api=api)
+    later, later_etag = pointer_store.read_for_update()
+    if later != parent or tx.strong_etag(later_etag) != etag:
+        raise ValueError('CCRD parent pointer changed during Space acceptance; halt and inspect')
+    return result
+
+
+def _run_action(mode, journal, pointer_store, *, parent, api, common):
+    if mode == 'observe-space':
+        return _observe_space(parent, journal, api, pointer_store)
+    if mode == 'start-pointer':
+        value = coordinator.start_pointer(journal)
+        return {'state': value.record['state']}
+    if mode == 'apply-pointer':
+        return coordinator.apply_pointer_once(journal, pointer_store, **common)
+    if mode == 'observe-pointer':
+        return coordinator.observe_pointer(journal, pointer_store, **common)
+    if mode == 'finish':
+        value = coordinator.finish(journal, pointer_store, **common)
+        return {'state': value.record['state']}
+    if mode == 'rollback-start':
+        value = rollback.start(journal, pointer_store, api=api)
+        return {'state': value.record['state']}
+    if mode == 'rollback-apply':
+        return rollback.apply_once(journal, pointer_store, api=api)
+    return rollback.observe(journal, pointer_store, api=api)
+
+
+def step(mode: str, transaction: str, *, bundle: Path, token: str, api, journal, pointer_store,
+         store_factory=objects.S3Store, capture=stage._source) -> dict:
+    _validate_request(mode, transaction)
+    parent, description, plan = _matched_candidate(transaction, bundle, journal)
     store = store_factory(generation=plan['generation'])
     source_capture = lambda: capture(token)[1]
     common = {'candidate_plan': plan, 'description': description, 'staging_store': store,
               'api': api, 'capture': source_capture}
-    if mode == 'observe-space':
-        current_pointer, etag = pointer_store.read_for_update()
-        tx.strong_etag(etag)
-        if current_pointer != parent:
-            raise ValueError('CCRD pointer is not the exact parent before Space acceptance')
-        result = coordinator.observe_space(journal, api=api)
-        later, later_etag = pointer_store.read_for_update()
-        if later != parent or tx.strong_etag(later_etag) != etag:
-            raise ValueError('CCRD parent pointer changed during Space acceptance; halt and inspect')
-    elif mode == 'start-pointer':
-        value = coordinator.start_pointer(journal); result = {'state': value.record['state']}
-    elif mode == 'apply-pointer':
-        result = coordinator.apply_pointer_once(journal, pointer_store, **common)
-    elif mode == 'observe-pointer':
-        result = coordinator.observe_pointer(journal, pointer_store, **common)
-    elif mode == 'finish':
-        value = coordinator.finish(journal, pointer_store, **common); result = {'state': value.record['state']}
-    elif mode == 'rollback-start':
-        value = rollback.start(journal, pointer_store, api=api); result = {'state': value.record['state']}
-    elif mode == 'rollback-apply':
-        result = rollback.apply_once(journal, pointer_store, api=api)
-    else:
-        result = rollback.observe(journal, pointer_store, api=api)
+    result = _run_action(mode, journal, pointer_store, parent=parent, api=api, common=common)
     after = tx.load(journal)
     if after is None or after.record['transaction'] != transaction:
         raise ValueError('CCRD journal changed to another transaction during action')

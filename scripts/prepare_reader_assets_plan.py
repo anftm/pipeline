@@ -11,23 +11,24 @@ except ImportError:
     import scan_reader_assets
 
 
-def prepare(queue_path: Path = Path("output/reader-assets/queue.json")) -> tuple[str, int, int, bool]:
-    output_root = queue_path.parent
-    output_root.mkdir(parents=True, exist_ok=True)
-    queue = json.loads(queue_path.read_text(encoding="utf-8"))
+def _select_queue_items(queue):
     items = queue["items"]
     bucket_migration = queue.get("bucket_migration") is True
     extension = "static" if bucket_migration and items else (items[0]["extension"] if items else "")
     if not bucket_migration:
         items = [item for item in items if item["extension"] == extension]
-    queue["items"] = items
-    queue_path.write_text(json.dumps(queue, ensure_ascii=False, indent=2), encoding="utf-8")
+    return items, extension, bucket_migration
 
+
+def _shard_count(bucket_migration):
     force_rebuild = os.environ.get("FORCE_REBUILD") == "true"
     force_single_shard = force_rebuild and not bucket_migration
     scoped = bool(os.environ.get("INPUT_PATH") or os.environ.get("INPUT_REPO")
                   or os.environ.get("INPUT_EXTENSION"))
-    shard_count = 1 if force_single_shard or (scoped and not bucket_migration) else 20
+    return 1 if force_single_shard or (scoped and not bucket_migration) else 20
+
+
+def _write_shards(output_root, queue, items, shard_count):
     active_shards = []
     for shard in range(shard_count):
         shard_items = [
@@ -40,6 +41,18 @@ def prepare(queue_path: Path = Path("output/reader-assets/queue.json")) -> tuple
             json.dumps({**queue, "items": shard_items}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    return active_shards
+
+
+def prepare(queue_path: Path = Path("output/reader-assets/queue.json")) -> tuple[str, int, int, bool]:
+    output_root = queue_path.parent
+    output_root.mkdir(parents=True, exist_ok=True)
+    queue = json.loads(queue_path.read_text(encoding="utf-8"))
+    items, extension, bucket_migration = _select_queue_items(queue)
+    queue["items"] = items
+    queue_path.write_text(json.dumps(queue, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    active_shards = _write_shards(output_root, queue, items, _shard_count(bucket_migration))
     (output_root / "shards.json").write_text(json.dumps(active_shards), encoding="utf-8")
     (output_root / "snapshot.json").write_text(
         json.dumps({**queue, "items": []}, ensure_ascii=False, indent=2),

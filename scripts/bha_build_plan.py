@@ -43,7 +43,7 @@ def _snapshot(token: str, archive: int) -> dict:
             'upstream_branches': upstream, 'helper_revision': helper, 'parsed_tree': tree}
 
 
-def _body(archive: int, snapshot: dict, input_baseline: dict, tree_baseline: dict) -> dict:
+def _validate_snapshot(archive: int, snapshot) -> None:
     if (not isinstance(snapshot, dict) or set(snapshot) != {'archive', 'upstream_repository_id',
             'mirror_repository_id', 'mirror_branches', 'upstream_branches', 'helper_revision', 'parsed_tree'}
             or snapshot['archive'] != archive):
@@ -59,6 +59,9 @@ def _body(archive: int, snapshot: dict, input_baseline: dict, tree_baseline: dic
         for value in values.values():
             identity._sha(value)
     identity._sha(snapshot['helper_revision']); identity._sha(snapshot['parsed_tree'])
+
+
+def _validate_input_baseline(archive: int, input_baseline: dict) -> dict:
     recorded = input_baseline.get(str(archive))
     if not isinstance(recorded, dict):
         raise ValueError('BHA input baseline lacks this archive')
@@ -67,10 +70,20 @@ def _body(archive: int, snapshot: dict, input_baseline: dict, tree_baseline: dic
         raise ValueError('BHA recorded parser input identity is incomplete')
     for key in (*parsed.INPUT_BRANCHES, 'helper'):
         identity._sha(recorded[key])
+    return recorded
+
+
+def _validate_tree_baseline(tree_baseline: dict) -> None:
     if (not isinstance(tree_baseline, dict) or set(tree_baseline) != {str(i) for i in range(32)}):
         raise ValueError('BHA parsed tree baseline must contain all 32 archives')
     for value in tree_baseline.values():
         identity._sha(value)
+
+
+def _body(archive: int, snapshot: dict, input_baseline: dict, tree_baseline: dict) -> dict:
+    _validate_snapshot(archive, snapshot)
+    recorded = _validate_input_baseline(archive, input_baseline)
+    _validate_tree_baseline(tree_baseline)
     current_inputs = parsed.source_snapshot(snapshot['mirror_branches'], snapshot['helper_revision'])
     input_changed = current_inputs != recorded
     tree_changed = snapshot['parsed_tree'] != tree_baseline[str(archive)]

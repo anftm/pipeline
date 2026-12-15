@@ -34,30 +34,37 @@ def pack(plan, before, updates):
     return gzip.compress(publication.encode(value), mtime=0)
 
 
-def unpack(raw, rows):
-    value = json.loads(gzip.decompress(raw))
+def _decode_plan(value):
     if (value.get('version') != 1 or value.get('kind') != 'exact-chm-epub-retirement-recovery-plan'
             or value.get('inventory_sha256') != chm.preview.INVENTORY_SHA256):
         raise ValueError('invalid saved CHM recovery plan')
     plan = value['plan']
     for key in ('overrides', 'immutable'):
         plan[key] = {path: base64.b64decode(data, validate=True) for path, data in plan[key].items()}
-    updates = {path: {**item, 'after': base64.b64decode(item['after'], validate=True)}
-               for path, item in value['processing_updates'].items()}
-    safety.validate_staged_plan(plan, rows)
+    return plan
+
+
+def _decode_updates(value):
+    return {path: {**item, 'after': base64.b64decode(item['after'], validate=True)}
+            for path, item in value['processing_updates'].items()}
+
+
+def _validate_update_owners(updates):
     inventory = chm.processing_protection_inventory()
     if set(updates) != {entry['path'] for entry in inventory['records']}:
         raise ValueError('saved CHM processing updates differ from reviewed owners')
-    before = value['before']
-    if set(before) != set(plan['overrides']) | set(plan['immutable']):
-        raise ValueError('saved CHM initial control inventory differs')
-    for path, item in before.items():
-        if (not isinstance(item, dict) or type(item.get('present')) is not bool
-                or item.get('present') != (item.get('sha256') is not None)
-                or (item['present'] and (not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256')))
-                                         or type(item.get('bytes')) is not int or item['bytes'] < 0))
-                or (not item['present'] and item.get('bytes') is not None)):
-            raise ValueError('invalid saved CHM initial control identity: ' + path)
+
+
+def _validate_initial_control(path, item):
+    if (not isinstance(item, dict) or type(item.get('present')) is not bool
+            or item.get('present') != (item.get('sha256') is not None)
+            or (item['present'] and (not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256')))
+                                     or type(item.get('bytes')) is not int or item['bytes'] < 0))
+            or (not item['present'] and item.get('bytes') is not None)):
+        raise ValueError('invalid saved CHM initial control identity: ' + path)
+
+
+def _validate_initial_digests(before, plan):
     if chm.digest(before[chm.CATALOG].get('raw', '').encode('utf-8')) != before[chm.CATALOG]['sha256']:
         raise ValueError('saved CHM initial catalog bytes do not match their digest')
     expected = {**plan['index_hashes_before'], chm.SIDECAR:plan['sidecar_sha256_before'],
@@ -67,6 +74,24 @@ def unpack(raw, rows):
     for path, after in plan['immutable'].items():
         if before[path]['present'] and before[path]['sha256'] != chm.digest(after):
             raise ValueError('saved CHM immutable identity conflicts')
+
+
+def _validate_initial_controls(before, plan):
+    if set(before) != set(plan['overrides']) | set(plan['immutable']):
+        raise ValueError('saved CHM initial control inventory differs')
+    for path, item in before.items():
+        _validate_initial_control(path, item)
+    _validate_initial_digests(before, plan)
+
+
+def unpack(raw, rows):
+    value = json.loads(gzip.decompress(raw))
+    plan = _decode_plan(value)
+    updates = _decode_updates(value)
+    safety.validate_staged_plan(plan, rows)
+    _validate_update_owners(updates)
+    before = value['before']
+    _validate_initial_controls(before, plan)
     return plan, before, updates
 
 
@@ -136,46 +161,72 @@ def verify_initial_chapter_evidence(plan, updates, state):
     return True
 
 
-def classify_recovery_controls(store, plan, before, updates, state, *, allow_published=None):
-    """Accept only planned bytes, and never an unacknowledged partial retirement."""
-    staged = safety.staged_pre_ack_controls(plan, before)
-    changes = set()
-    def read_digest(path):
-        raw = read_optional(store, path)
-        return (chm.digest(raw) if raw is not None else None), raw
+def _read_digest(store, path):
+    raw = read_optional(store, path)
+    return (chm.digest(raw) if raw is not None else None), raw
+
+
+def _classify_immutable_controls(store, plan, before, changes):
     for path, planned in plan['immutable'].items():
-        digest, raw = read_digest(path)
+        digest, raw = _read_digest(store, path)
         if raw is not None and raw != planned:
             raise ValueError('foreign CHM immutable appeared during recovery: ' + path)
         if digest != before[path]['sha256']:
             changes.add(path)
+
+
+def _classify_override(store, path, planned, before, staged, allow_published, state, changes):
+    digest, raw = _read_digest(store, path)
+    allowed = {before[path]['sha256'], chm.digest(planned)}
+    if path in staged:
+        allowed.add(chm.digest(staged[path]))
+    if digest not in allowed:
+        raise ValueError('foreign CHM control appeared during recovery: ' + path)
+    if digest != before[path]['sha256']:
+        changes.add(path)
+    if (path not in staged and path not in (allow_published or set())
+            and digest == chm.digest(planned) and digest != before[path]['sha256']
+            and state.get('both_surfaces_accepted') is not True):
+        raise ValueError('CHM control retired before recorded two-site acceptance: ' + path)
+
+
+def _classify_override_controls(store, plan, before, state, allow_published, staged, changes):
     for path, planned in plan['overrides'].items():
-        digest, raw = read_digest(path)
-        allowed = {before[path]['sha256'], chm.digest(planned)}
-        if path in staged:
-            allowed.add(chm.digest(staged[path]))
-        if digest not in allowed:
-            raise ValueError('foreign CHM control appeared during recovery: ' + path)
-        if digest != before[path]['sha256']:
-            changes.add(path)
-        if (path not in staged and path not in (allow_published or set())
-                and digest == chm.digest(planned) and digest != before[path]['sha256']
-                and state.get('both_surfaces_accepted') is not True):
-            raise ValueError('CHM control retired before recorded two-site acceptance: ' + path)
+        _classify_override(store, path, planned, before, staged, allow_published, state, changes)
+
+
+def _classify_update(store, path, item, state, changes):
+    digest, raw = _read_digest(store, path)
+    if digest not in {item['before_sha256'], chm.digest(item['after'])}:
+        raise ValueError('foreign CHM processing control appeared during recovery: ' + path)
+    if digest != item['before_sha256']:
+        changes.add(path)
+        if state.get('both_surfaces_accepted') is not True:
+            raise ValueError('CHM processing root retired before two-site acceptance: ' + path)
+
+
+def _classify_update_controls(store, updates, state, changes):
     for path, item in updates.items():
-        digest, raw = read_digest(path)
-        if digest not in {item['before_sha256'], chm.digest(item['after'])}:
-            raise ValueError('foreign CHM processing control appeared during recovery: ' + path)
-        if digest != item['before_sha256']:
-            changes.add(path)
-            if state.get('both_surfaces_accepted') is not True:
-                raise ValueError('CHM processing root retired before two-site acceptance: ' + path)
+        _classify_update(store, path, item, state, changes)
+
+
+def _verify_accepted_controls(store, plan, staged):
+    accepted = set(staged) | set(plan['immutable'])
+    for path in accepted:
+        digest, _ = _read_digest(store, path)
+        possible = {chm.digest(plan['immutable'][path])} if path in plan['immutable'] else {
+            chm.digest(staged[path]), chm.digest(plan['overrides'][path])}
+        if digest not in possible:
+            raise ValueError('accepted CHM staged control disappeared or reverted: ' + path)
+
+
+def classify_recovery_controls(store, plan, before, updates, state, *, allow_published=None):
+    """Accept only planned bytes, and never an unacknowledged partial retirement."""
+    staged = safety.staged_pre_ack_controls(plan, before)
+    changes = set()
+    _classify_immutable_controls(store, plan, before, changes)
+    _classify_override_controls(store, plan, before, state, allow_published, staged, changes)
+    _classify_update_controls(store, updates, state, changes)
     if state.get('both_surfaces_accepted') is True:
-        accepted = set(staged) | set(plan['immutable'])
-        for path in accepted:
-            digest, _ = read_digest(path)
-            possible = {chm.digest(plan['immutable'][path])} if path in plan['immutable'] else {
-                chm.digest(staged[path]), chm.digest(plan['overrides'][path])}
-            if digest not in possible:
-                raise ValueError('accepted CHM staged control disappeared or reverted: ' + path)
+        _verify_accepted_controls(store, plan, staged)
     return {'changed_controls': len(changes), 'state_only': not changes}

@@ -17,29 +17,50 @@ def validate_inputs(value):
         raise ValueError('invalid baseline input identity')
 
 
-def apply(inputs, trees, overlay):
-    if (inputs.get('version') != 1 or set(inputs.get('archives',{})) != {str(i) for i in range(32)}
-            or set(trees) != {str(i) for i in range(32)}
-            or not isinstance(overlay,dict) or set(overlay) != {'kind','version','archives'}
-            or overlay['kind'] != 'bha-verified-baseline-overlay' or overlay['version'] != 1
-            or not isinstance(overlay['archives'],dict)):
+def _validate_baseline_state(inputs, trees):
+    expected = {str(i) for i in range(32)}
+    if (inputs.get('version') != 1 or set(inputs.get('archives', {})) != expected
+            or set(trees) != expected):
         raise ValueError('invalid complete baseline or overlay')
-    result_inputs=copy.deepcopy(inputs);result_trees=dict(trees)
-    for key,row in overlay['archives'].items():
-        if (key not in trees or not isinstance(row,dict)
-                or set(row) != {'before_inputs','before_tree','inputs','tree','acceptance'}):
-            raise ValueError('invalid baseline overlay archive')
-        for name in ('before_inputs','inputs'):validate_inputs(row[name])
-        for name in ('before_tree','tree'):
-            if not isinstance(row[name],str) or not SHA.fullmatch(row[name]):raise ValueError('invalid baseline tree')
-        current=(inputs['archives'][key],trees[key])
-        if current not in [(row['before_inputs'],row['before_tree']),(row['inputs'],row['tree'])]:
-            raise ValueError('repository baseline conflicts with verified overlay')
-        if not isinstance(row['acceptance'],dict) or not row['acceptance']:
-            raise ValueError('verified baseline acceptance missing')
-        result_inputs['archives'][key]=copy.deepcopy(row['inputs']);result_trees[key]=row['tree']
-    return result_inputs,result_trees
 
+
+def _validate_overlay_shape(overlay):
+    if (not isinstance(overlay, dict) or set(overlay) != {'kind','version','archives'}
+            or overlay['kind'] != 'bha-verified-baseline-overlay' or overlay['version'] != 1
+            or not isinstance(overlay['archives'], dict)):
+        raise ValueError('invalid complete baseline or overlay')
+
+
+def _validate_archive_row(key, row, trees):
+    if (key not in trees or not isinstance(row, dict)
+            or set(row) != {'before_inputs','before_tree','inputs','tree','acceptance'}):
+        raise ValueError('invalid baseline overlay archive')
+    for name in ('before_inputs', 'inputs'):
+        validate_inputs(row[name])
+    for name in ('before_tree', 'tree'):
+        if not isinstance(row[name], str) or not SHA.fullmatch(row[name]):
+            raise ValueError('invalid baseline tree')
+
+
+def _apply_archive_row(result_inputs, result_trees, key, row, inputs, trees):
+    _validate_archive_row(key, row, trees)
+    current = (inputs['archives'][key], trees[key])
+    if current not in [(row['before_inputs'], row['before_tree']), (row['inputs'], row['tree'])]:
+        raise ValueError('repository baseline conflicts with verified overlay')
+    if not isinstance(row['acceptance'], dict) or not row['acceptance']:
+        raise ValueError('verified baseline acceptance missing')
+    result_inputs['archives'][key] = copy.deepcopy(row['inputs'])
+    result_trees[key] = row['tree']
+
+
+def apply(inputs, trees, overlay):
+    _validate_baseline_state(inputs, trees)
+    _validate_overlay_shape(overlay)
+    result_inputs = copy.deepcopy(inputs)
+    result_trees = dict(trees)
+    for key, row in overlay['archives'].items():
+        _apply_archive_row(result_inputs, result_trees, key, row, inputs, trees)
+    return result_inputs, result_trees
 
 def advance(overlay, inputs, trees, *, archive, after_inputs, after_tree, acceptance):
     key=str(archive)

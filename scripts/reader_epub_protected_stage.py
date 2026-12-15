@@ -56,6 +56,49 @@ def _verify_stage_objects(preview, objects):
                 raise ValueError('EPUB object changed before staging acceptance')
 
 
+def _protect_actions(plan, preview, created_at, protections):
+    outcomes = []
+    for action in preview['actions']:
+        record = protection.make_record(plan['operation'], plan['plan_sha256'], action['root'], created_at)
+        raw = search_snapshot.canonical(record)
+        path = action['protection_path']
+        protection.validate(path, raw)
+        state = _exact_or_create(lambda: protections.inspect(path), lambda: protections.create_once(path, raw),
+                                 raw, 'EPUB protection')
+        outcomes.append({'kind': 'protection', 'path': path, 'status': state})
+    return outcomes
+
+
+def _verify_protections(plan, preview, created_at, protections, message):
+    for action in preview['actions']:
+        expected = search_snapshot.canonical(protection.make_record(
+            plan['operation'], plan['plan_sha256'], action['root'], created_at))
+        if protections.inspect(action['protection_path']) != expected:
+            raise ValueError(message)
+
+
+def _stage_member(action, number, item, directory, objects):
+    expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
+    immutable._expected(expected)
+    if immutable._key(action['root'], item['path']) != item['remote']:
+        raise ValueError('EPUB remote member path differs from staging preview')
+    local = directory / str(number) / 'bundle' / item['path']
+    if immutable.local_identity(local) != expected:
+        raise ValueError('EPUB local object changed before staging')
+    return _exact_or_create(lambda: objects.inspect(action['root'], item['path']),
+                            lambda: objects.create_once(action['root'], item['path'], local, expected),
+                            expected, 'EPUB immutable object')
+
+
+def _stage_actions(preview, directory, objects):
+    outcomes = []
+    for number, action in enumerate(preview['actions']):
+        for item in action['files']:
+            state = _stage_member(action, number, item, directory, objects)
+            outcomes.append({'kind': 'object', 'path': item['remote'], 'status': state})
+    return outcomes
+
+
 def stage(plan, report, directory: Path, *, created_at: str, protections, objects, revalidate):
     """Perform an explicit exact-plan stage, given independently wired adapters.
 
@@ -70,46 +113,20 @@ def stage(plan, report, directory: Path, *, created_at: str, protections, object
     # The revalidator performs reads/raises on mismatch. Its return value is
     # deliberately ignored; a caller-supplied Boolean is not a receipt.
     revalidate(plan, preview)
-    outcomes = []
     # Protect every bundle root before writing any one of its members.
-    for action in preview['actions']:
-        record = protection.make_record(plan['operation'], plan['plan_sha256'], action['root'], created_at)
-        raw = search_snapshot.canonical(record)
-        path = action['protection_path']
-        protection.validate(path, raw)
-        state = _exact_or_create(lambda: protections.inspect(path), lambda: protections.create_once(path, raw),
-                                 raw, 'EPUB protection')
-        outcomes.append({'kind': 'protection', 'path': path, 'status': state})
+    outcomes = _protect_actions(plan, preview, created_at, protections)
     # Before content transfer, revalidate roots and confirm every protection
     # remains the precise original record. No cleanup/release is performed.
     revalidate(plan, preview)
-    for action in preview['actions']:
-        raw = search_snapshot.canonical(protection.make_record(
-            plan['operation'], plan['plan_sha256'], action['root'], created_at))
-        if protections.inspect(action['protection_path']) != raw:
-            raise ValueError('EPUB protection changed before object staging')
-    for number, action in enumerate(preview['actions']):
-        for item in action['files']:
-            expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
-            immutable._expected(expected)
-            if immutable._key(action['root'], item['path']) != item['remote']:
-                raise ValueError('EPUB remote member path differs from staging preview')
-            local = directory / str(number) / 'bundle' / item['path']
-            if immutable.local_identity(local) != expected:
-                raise ValueError('EPUB local object changed before staging')
-            state = _exact_or_create(lambda: objects.inspect(action['root'], item['path']),
-                                     lambda: objects.create_once(action['root'], item['path'], local, expected),
-                                     expected, 'EPUB immutable object')
-            outcomes.append({'kind': 'object', 'path': item['remote'], 'status': state})
+    _verify_protections(plan, preview, created_at, protections,
+                        'EPUB protection changed before object staging')
+    outcomes.extend(_stage_actions(preview, directory, objects))
     _verify_stage_objects(preview, objects)
     # Bracket the final source/consumer check with complete object and
     # protection reads. These are still observations, not a global fence.
     revalidate(plan, preview)
-    for action in preview['actions']:
-        expected = search_snapshot.canonical(protection.make_record(
-            plan['operation'], plan['plan_sha256'], action['root'], created_at))
-        if protections.inspect(action['protection_path']) != expected:
-            raise ValueError('EPUB protection changed before staging acceptance')
+    _verify_protections(plan, preview, created_at, protections,
+                        'EPUB protection changed before staging acceptance')
     _verify_stage_objects(preview, objects)
     return {'version': 1, 'kind': 'reader-epub-protected-staging', 'operation': plan['operation'],
             'plan_sha256': plan['plan_sha256'], 'staging_sha256': preview['staging_sha256'],

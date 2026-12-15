@@ -71,17 +71,15 @@ def _head(raw):
     return value
 
 
-def _record(raw):
-    fields = {'version', 'kind', 'operation', 'sequence', 'prior', 'previous_terminal', 'state',
-              'mode', 'plan_sha256', 'archive_commits', 'archive_revisions', 'baseline_revisions',
-              'baseline_fingerprint', 'baseline_job', 'changed_archives', 'claim', 'job_id', 'result'}
-    value = _parse(raw, fields)
+def _record_identity(value):
     if (type(value['version']) is not int or value['version'] != 1 or value['kind'] != 'bha-reindex-record'
             or type(value['sequence']) is not int or not 0 <= value['sequence'] <= 4
             or not isinstance(value['state'], str) or value['state'] not in STATES
             or not isinstance(value['mode'], str) or value['mode'] not in {'incremental', 'full'}):
         raise ValueError('invalid BHA journal record')
-    _id(value['operation']); _sha(value['plan_sha256'])
+
+
+def _record_baseline(value):
     allowed_sequence = {'prepared': {0}, 'claimed': {1}, 'accepted': {2}, 'verified': {3},
                         'failed': {2, 3}, 'abandoned': {1}}
     if value['sequence'] not in allowed_sequence[value['state']]:
@@ -93,12 +91,18 @@ def _record(raw):
         raise ValueError('BHA baseline fingerprint is invalid')
     if value['baseline_job'] is not None and not isinstance(value['baseline_job'], dict):
         raise ValueError('BHA baseline job is invalid')
+
+
+def _record_changed_archives(value):
     changed = value['changed_archives']
     expected = [int(key) for key in sorted(planning.KEYS, key=int)
                 if value['archive_revisions'][key] != value['baseline_revisions'][key]]
     if (not isinstance(changed, list) or any(type(item) is not int for item in changed) or changed != expected
             or (value['mode'] == 'incremental' and not changed)):
         raise ValueError('BHA journal changed archive set differs')
+
+
+def _record_predecessor(value):
     if (value['sequence'] == 0) != (value['prior'] is None) or (value['sequence'] == 0) != (value['state'] == 'prepared'):
         raise ValueError('BHA journal predecessor differs')
     if value['prior'] is not None: _sha(value['prior'])
@@ -109,6 +113,9 @@ def _record(raw):
         _id(previous['operation']); _sha(previous['record'])
         if previous['operation'] == value['operation'] or type(previous['sequence']) is not int or not 1 <= previous['sequence'] <= 4:
             raise ValueError('invalid BHA previous operation identity')
+
+
+def _record_result(value):
     if value['state'] == 'prepared':
         if value['claim'] is not None or value['job_id'] is not None or value['result'] is not None:
             raise ValueError('BHA prepared state cannot claim a result')
@@ -119,15 +126,32 @@ def _record(raw):
             raise ValueError('BHA abandonment reason is missing')
         _abandon_reason(value['result']['reason'])
     else:
-        _id(value['claim'])
-        if value['state'] in {'accepted', 'verified'} or value['state'] == 'failed' and value['sequence'] == 3:
-            _id(value['job_id'])
-        elif value['job_id'] is not None:
-            raise ValueError('BHA unaccepted state cannot claim an accepted job')
-        if value['state'] in {'verified', 'failed'}:
-            if not isinstance(value['result'], dict): raise ValueError('BHA terminal observation is missing')
-        elif value['result'] is not None:
-            raise ValueError('BHA nonterminal state cannot claim a result')
+        _claimed_record_result(value)
+
+
+def _claimed_record_result(value):
+    _id(value['claim'])
+    if value['state'] in {'accepted', 'verified'} or value['state'] == 'failed' and value['sequence'] == 3:
+        _id(value['job_id'])
+    elif value['job_id'] is not None:
+        raise ValueError('BHA unaccepted state cannot claim an accepted job')
+    if value['state'] in {'verified', 'failed'}:
+        if not isinstance(value['result'], dict): raise ValueError('BHA terminal observation is missing')
+    elif value['result'] is not None:
+        raise ValueError('BHA nonterminal state cannot claim a result')
+
+
+def _record(raw):
+    fields = {'version', 'kind', 'operation', 'sequence', 'prior', 'previous_terminal', 'state',
+              'mode', 'plan_sha256', 'archive_commits', 'archive_revisions', 'baseline_revisions',
+              'baseline_fingerprint', 'baseline_job', 'changed_archives', 'claim', 'job_id', 'result'}
+    value = _parse(raw, fields)
+    _record_identity(value)
+    _id(value['operation']); _sha(value['plan_sha256'])
+    _record_baseline(value)
+    _record_changed_archives(value)
+    _record_predecessor(value)
+    _record_result(value)
     return value
 
 
@@ -186,6 +210,20 @@ def load(store) -> Current | None:
     return Current(head, raw, etag, value)
 
 
+def _history_record(store, value, link, visited):
+    operation = link['operation'] if link else value['operation']
+    digest = link['record'] if link else value['prior']
+    key = _record_key(operation, digest)
+    if key in visited: raise ValueError('BHA journal history cycle')
+    visited.add(key); raw = store.read_record(key)
+    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('BHA journal history is missing or changed')
+    previous = _record(raw)
+    if link: _successor(previous, value, digest)
+    else: _advance(previous, value, digest)
+    return previous
+
+
 def _walk_history(store, current: Current, *, maximum: int = 10_000) -> tuple[int, set[str]]:
     if type(maximum) is not int or not 1 <= maximum <= 10_000: raise ValueError('invalid BHA journal audit limit')
     value, count, visited, operations = current.record, 0, set(), set()
@@ -195,30 +233,24 @@ def _walk_history(store, current: Current, *, maximum: int = 10_000) -> tuple[in
         operations.add(value['operation'])
         link = value['previous_terminal'] if value['prior'] is None else None
         if value['prior'] is None and link is None: return count, operations
-        operation = link['operation'] if link else value['operation']
-        digest = link['record'] if link else value['prior']
-        key = _record_key(operation, digest)
-        if key in visited: raise ValueError('BHA journal history cycle')
-        visited.add(key); raw = store.read_record(key)
-        if raw is None or hashlib.sha256(raw).hexdigest() != digest:
-            raise ValueError('BHA journal history is missing or changed')
-        previous = _record(raw)
-        if link: _successor(previous, value, digest)
-        else: _advance(previous, value, digest)
-        value = previous
+        value = _history_record(store, value, link, visited)
 
 
 def audit(store, current: Current, *, maximum: int = 10_000) -> int:
     return _walk_history(store, current, maximum=maximum)[0]
 
 
-def _commit(store, value: dict, previous: Current | None) -> Current:
-    raw = search_snapshot.canonical(value); _record(raw)
+def _commit_predecessor(value, previous):
     if previous is None:
         if value['state'] != 'prepared' or value['previous_terminal'] is not None: raise ValueError('invalid first BHA operation')
     elif value['operation'] != previous.record['operation']:
         _successor(previous.record, value, previous.head['record'])
     else: _advance(previous.record, value, previous.head['record'])
+
+
+def _commit(store, value: dict, previous: Current | None) -> Current:
+    raw = search_snapshot.canonical(value); _record(raw)
+    _commit_predecessor(value, previous)
     digest = hashlib.sha256(raw).hexdigest(); key = _record_key(value['operation'], digest)
     prior = store.read_record(key)
     if prior is None:
@@ -244,6 +276,10 @@ def _plan_key(digest: str) -> str:
     return f'bha-reindex/plans/{_sha(digest)}.json'
 
 
+def _plan_body(value):
+    return {key: item for key, item in value.items() if key != 'plan_sha256'}
+
+
 def _plan_bytes(raw: bytes, digest: str) -> None:
     if (not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_JSON
             or hashlib.sha256(raw).hexdigest() != _sha(digest)):
@@ -253,8 +289,7 @@ def _plan_bytes(raw: bytes, digest: str) -> None:
             or value.get('kind') != 'bha-reindex-readonly-plan'
             or value.get('version') != 1 or value.get('publication_ready') is not False
             or value.get('remote_writes') != 0
-            or hashlib.sha256(search_snapshot.canonical({k: v for k, v in value.items()
-                if k != 'plan_sha256'})).hexdigest() != value.get('plan_sha256')):
+            or hashlib.sha256(search_snapshot.canonical(_plan_body(value))).hexdigest() != value.get('plan_sha256')):
         raise ValueError('BHA retained plan is invalid or noncanonical')
 
 
@@ -276,15 +311,7 @@ def retain_plan(store, plan: dict) -> dict:
     return {'bucket': BUCKET, 'key': key, 'sha256': digest}
 
 
-def begin(store, plan: dict, *, mode: str, operation: str | None = None) -> Current:
-    """Persist identities from a plan; caller must re-read actual sources/status."""
-    if not isinstance(plan, dict) or plan.get('kind') != 'bha-reindex-readonly-plan':
-        raise ValueError('BHA exact read-only plan is required')
-    body = {key: value for key, value in plan.items() if key != 'plan_sha256'}
-    digest = hashlib.sha256(search_snapshot.canonical(body)).hexdigest()
-    if digest != plan.get('plan_sha256') or plan.get('publication_ready') is not False or plan.get('remote_writes') != 0:
-        raise ValueError('BHA plan hash or read-only status differs')
-    previous = load(store)
+def _begin_predecessor(store, plan, previous):
     prior_operations = set()
     if previous is not None:
         _count, prior_operations = _walk_history(store, previous)
@@ -295,6 +322,19 @@ def begin(store, plan: dict, *, mode: str, operation: str | None = None) -> Curr
         if (previous.record['state'] == 'verified'
                 and plan.get('consumer_revisions') != previous.record['archive_revisions']):
             raise ValueError('BHA consumer baseline differs from the last verified index target')
+    return prior_operations
+
+
+def begin(store, plan: dict, *, mode: str, operation: str | None = None) -> Current:
+    """Persist identities from a plan; caller must re-read actual sources/status."""
+    if not isinstance(plan, dict) or plan.get('kind') != 'bha-reindex-readonly-plan':
+        raise ValueError('BHA exact read-only plan is required')
+    body = _plan_body(plan)
+    digest = hashlib.sha256(search_snapshot.canonical(body)).hexdigest()
+    if digest != plan.get('plan_sha256') or plan.get('publication_ready') is not False or plan.get('remote_writes') != 0:
+        raise ValueError('BHA plan hash or read-only status differs')
+    previous = load(store)
+    prior_operations = _begin_predecessor(store, plan, previous)
     operation = _id(operation or uuid.uuid4().hex)
     if operation in prior_operations:
         raise ValueError('BHA new operation ID must differ from all prior operations')

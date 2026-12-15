@@ -28,6 +28,91 @@ def strong_etag(etag):
     return etag
 
 
+def _immutable_path_matches(path):
+    return (
+        re.fullmatch(r'reader-index/snapshots/([0-9a-f]{64})/reader_assets\.json\.gz', path),
+        re.fullmatch(r'reader-index/generations/([0-9a-f]{32})/reader_assets\.json\.gz', path),
+        re.fullmatch(r'reader-index/gc/(?:sidecar-reconcile|legacy-compact)/([0-9a-f]{64})\.json\.gz', path),
+        re.fullmatch(r'reader-index/v3/generations/([0-9a-f]{64})/catalog\.json', path),
+        re.fullmatch(r'reader-index/v3/promotions/([0-9a-f]{64})\.json', path),
+    )
+
+
+def _validate_snapshot(raw, snapshot, hashlib):
+    return hashlib.sha256(raw).hexdigest() == snapshot.group(1)
+
+
+def _validate_gzip_immutable(raw, journal, hashlib, json):
+    import gzip
+    import io
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            expanded = stream.read(100 * 1024 * 1024 + 1)
+        value = json.loads(expanded)
+        return (len(expanded) <= 100 * 1024 * 1024 and isinstance(value, dict)
+                and (hashlib.sha256(expanded).hexdigest() == journal.group(1) if journal
+                     else value.get('v') == 1 and isinstance(value.get('f'), dict)))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _validate_catalog(raw, catalog, hashlib, json):
+    try:
+        value = json.loads(raw)
+        body = {k: v for k, v in value.items() if k != 'generation'}
+        encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+        return value.get('generation') == catalog.group(1) == hashlib.sha256(encoded).hexdigest()
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _validate_promotion(raw, promotion, json):
+    try:
+        value = json.loads(raw)
+        return (value.get('version') == 1 and value.get('kind') == 'reader-reading-promotion'
+                and value.get('generation') == promotion.group(1)
+                and value.get('acks') == {'hf': False, 'pages': False}
+                and type(value.get('retention_days')) is int and value['retention_days'] >= 30)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _validate_immutable_content(raw, matches, hashlib, json):
+    snapshot, legacy, journal, catalog, promotion = matches
+    if snapshot:
+        return _validate_snapshot(raw, snapshot, hashlib)
+    if legacy or journal:
+        return _validate_gzip_immutable(raw, journal, hashlib, json)
+    if catalog:
+        return _validate_catalog(raw, catalog, hashlib, json)
+    if promotion:
+        return _validate_promotion(raw, promotion, json)
+    return False
+
+
+def _create_immutable_object(store, bucket, path, raw, snapshot, legacy, journal):
+    namespace, name = store.s3._location(bucket)
+    content_type = 'application/gzip' if snapshot or legacy or journal else 'application/json'
+    try:
+        store.s3._client(namespace).put_object(Bucket=name, Key=path, Body=raw,
+            ContentType=content_type, IfNoneMatch='*')
+    except Exception as error:
+        code, status = s3_error_code(error)
+        if status not in {409, 412} and str(code) not in {'409', '412', 'ConditionalRequestConflict', 'PreconditionFailed'}:
+            raise
+
+
+def _ensure_immutable_object(store, bucket, path, raw, matches):
+    snapshot, legacy, journal, _, _ = matches
+    try:
+        observed = store.s3.read_bytes(bucket, path)
+    except FileNotFoundError:
+        _create_immutable_object(store, bucket, path, raw, snapshot, legacy, journal)
+        observed = store.s3.read_bytes(bucket, path)
+    if observed != raw:
+        raise ValueError('immutable page object conflict: ' + path)
+
+
 class ConditionalPageStore:
     """Delegate ordinary Hub operations and use S3 only for four exact roots."""
     def __init__(self, primary, s3=None):
@@ -76,61 +161,10 @@ class ConditionalPageStore:
         import json
         if bucket != shared.READER_ASSETS_BUCKET or not isinstance(raw, bytes):
             raise ValueError('invalid immutable page publication')
-        snapshot = re.fullmatch(r'reader-index/snapshots/([0-9a-f]{64})/reader_assets\.json\.gz', path)
-        legacy = re.fullmatch(r'reader-index/generations/([0-9a-f]{32})/reader_assets\.json\.gz', path)
-        journal = re.fullmatch(r'reader-index/gc/(?:sidecar-reconcile|legacy-compact)/([0-9a-f]{64})\.json\.gz', path)
-        catalog = re.fullmatch(r'reader-index/v3/generations/([0-9a-f]{64})/catalog\.json', path)
-        promotion = re.fullmatch(r'reader-index/v3/promotions/([0-9a-f]{64})\.json', path)
-        if snapshot:
-            valid = hashlib.sha256(raw).hexdigest() == snapshot.group(1)
-        elif legacy or journal:
-            import gzip
-            import io
-            try:
-                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-                    expanded = stream.read(100 * 1024 * 1024 + 1)
-                value = json.loads(expanded)
-                valid = (len(expanded) <= 100 * 1024 * 1024 and isinstance(value, dict)
-                         and (hashlib.sha256(expanded).hexdigest() == journal.group(1) if journal
-                              else value.get('v') == 1 and isinstance(value.get('f'), dict)))
-            except (OSError, ValueError, TypeError):
-                valid = False
-        elif catalog:
-            try:
-                value = json.loads(raw)
-                body = {k: v for k, v in value.items() if k != 'generation'}
-                encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-                valid = value.get('generation') == catalog.group(1) == hashlib.sha256(encoded).hexdigest()
-            except (AttributeError, TypeError, ValueError):
-                valid = False
-        elif promotion:
-            try:
-                value = json.loads(raw)
-                valid = (value.get('version') == 1 and value.get('kind') == 'reader-reading-promotion'
-                         and value.get('generation') == promotion.group(1)
-                         and value.get('acks') == {'hf': False, 'pages': False}
-                         and type(value.get('retention_days')) is int and value['retention_days'] >= 30)
-            except (AttributeError, TypeError, ValueError):
-                valid = False
-        else:
-            valid = False
-        if not valid:
+        matches = _immutable_path_matches(path)
+        if not _validate_immutable_content(raw, matches, hashlib, json):
             raise ValueError('immutable page object is not content addressed')
-        try:
-            observed = self.s3.read_bytes(bucket, path)
-        except FileNotFoundError:
-            namespace, name = self.s3._location(bucket)
-            content_type = 'application/gzip' if snapshot or legacy or journal else 'application/json'
-            try:
-                self.s3._client(namespace).put_object(Bucket=name, Key=path, Body=raw,
-                    ContentType=content_type, IfNoneMatch='*')
-            except Exception as error:
-                code, status = s3_error_code(error)
-                if status not in {409, 412} and str(code) not in {'409', '412', 'ConditionalRequestConflict', 'PreconditionFailed'}:
-                    raise
-            observed = self.s3.read_bytes(bucket, path)
-        if observed != raw:
-            raise ValueError('immutable page object conflict: ' + path)
+        _ensure_immutable_object(self, bucket, path, raw, matches)
 
     def put_if_match(self, bucket, path, raw, etag):
         self._require_root(bucket, path)

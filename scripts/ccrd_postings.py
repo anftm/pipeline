@@ -4,10 +4,30 @@ from __future__ import annotations
 MAX_DOC_NUMBER = (1 << 63) - 1
 
 
-def decode(data: bytes, *, expected_count: int, maximum: int) -> list[int]:
+def _validate_decode_input(data, expected_count, maximum):
     if (not isinstance(data, bytes) or type(maximum) is not int or maximum < 0
             or type(expected_count) is not int or not 0 <= expected_count <= maximum):
         raise ValueError('invalid postings input')
+
+
+def _append_number(numbers, previous, value, expected_count):
+    number = previous + value
+    if number > MAX_DOC_NUMBER or (numbers and number <= previous):
+        raise ValueError('postings document IDs are not strictly increasing')
+    numbers.append(number)
+    if len(numbers) > expected_count:
+        raise ValueError('postings document count exceeds declared count')
+    return number
+
+
+def _finish_decode(numbers, shift, expected_count):
+    if shift or len(numbers) != expected_count:
+        raise ValueError('postings are truncated or have a mismatched document count')
+    return numbers
+
+
+def decode(data: bytes, *, expected_count: int, maximum: int) -> list[int]:
+    _validate_decode_input(data, expected_count, maximum)
     numbers: list[int] = []
     value = shift = previous = 0
     for byte in data:
@@ -19,17 +39,9 @@ def decode(data: bytes, *, expected_count: int, maximum: int) -> list[int]:
             continue
         if shift and byte == 0:
             raise ValueError('postings varint is not canonical')
-        number = previous + value
-        if number > MAX_DOC_NUMBER or (numbers and number <= previous):
-            raise ValueError('postings document IDs are not strictly increasing')
-        numbers.append(number)
-        if len(numbers) > expected_count:
-            raise ValueError('postings document count exceeds declared count')
-        previous = number
+        previous = _append_number(numbers, previous, value, expected_count)
         value = shift = 0
-    if shift or len(numbers) != expected_count:
-        raise ValueError('postings are truncated or have a mismatched document count')
-    return numbers
+    return _finish_decode(numbers, shift, expected_count)
 
 
 def encode(numbers: list[int]) -> bytes:

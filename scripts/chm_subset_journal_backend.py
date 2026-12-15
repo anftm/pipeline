@@ -63,35 +63,53 @@ class Cursor:
             raise ValueError('journal sequence is out of range')
         return f'event-{sequence:08d}.json'
 
-    def _events(self):
+    def _listed_events(self):
         names = self.backend.names()
         if (not isinstance(names, set) or any(not isinstance(name, str) for name in names)
                 or 'plan.json' not in names):
             raise ValueError('journal namespace listing is invalid or incomplete')
+        return names
+
+    def _event_names(self):
+        names = self._listed_events()
         event_names = sorted(name for name in names if name.startswith('event-'))
         if (names != {'plan.json', *event_names} or not event_names
                 or event_names != [self._event_name(i) for i in range(len(event_names))]):
             raise ValueError('journal namespace contains unknown files or a sequence gap')
+        return event_names
+
+    def _verify_plan(self):
         if self.backend.read('plan.json') != model.encode(self.plan):
             raise ValueError('journal plan bytes differ')
+
+    def _read_event(self, index, name):
+        raw = self.backend.read(name)
+        try:
+            item = json.loads(raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError('journal event is not readable JSON') from error
+        if (not isinstance(item, dict) or set(item) != {
+                'kind', 'plan_sha256', 'sequence', 'parent_sha256', 'nonce', 'state',
+                'remote_mutations', 'deletion_authorized'} or model.encode(item) != raw
+                or item['sequence'] != index):
+            raise ValueError('journal event bytes or sequence differ')
+        return item
+
+    def _verify_event(self, index, item, previous, nonces):
+        expected = model.make_envelope(self.plan, item['state'], sequence=index,
+                                       parent_sha256=item['parent_sha256'], nonce=item['nonce'])
+        if item != expected or item['nonce'] in nonces:
+            raise ValueError('journal event identity or nonce differs')
+        if previous is not None:
+            model.verify_transition(self.plan, previous, item)
+
+    def _events(self):
+        event_names = self._event_names()
+        self._verify_plan()
         events, nonces = [], set()
-        for i, name in enumerate(event_names):
-            raw = self.backend.read(name)
-            try:
-                item = json.loads(raw)
-            except (TypeError, ValueError) as error:
-                raise ValueError('journal event is not readable JSON') from error
-            if (not isinstance(item, dict) or set(item) != {
-                    'kind', 'plan_sha256', 'sequence', 'parent_sha256', 'nonce', 'state',
-                    'remote_mutations', 'deletion_authorized'} or model.encode(item) != raw
-                    or item['sequence'] != i):
-                raise ValueError('journal event bytes or sequence differ')
-            expected = model.make_envelope(self.plan, item['state'], sequence=i,
-                                           parent_sha256=item['parent_sha256'], nonce=item['nonce'])
-            if item != expected or item['nonce'] in nonces:
-                raise ValueError('journal event identity or nonce differs')
-            if events:
-                model.verify_transition(self.plan, events[-1], item)
+        for index, name in enumerate(event_names):
+            item = self._read_event(index, name)
+            self._verify_event(index, item, events[-1] if events else None, nonces)
             events.append(item)
             nonces.add(item['nonce'])
         return events

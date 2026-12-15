@@ -144,60 +144,72 @@ def looks_like_webp(path: Path) -> bool:
     return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
 
 
+def _png_dimensions(handle) -> tuple[int, int] | None:
+    handle.read(4)
+    if handle.read(4) == b"IHDR":
+        width = int.from_bytes(handle.read(4), "big")
+        height = int.from_bytes(handle.read(4), "big")
+        return width, height
+    return None
+
+
+def _webp_dimensions(handle) -> tuple[int, int] | None:
+    chunk = handle.read(8)
+    if len(chunk) != 8:
+        return None
+    chunk_type, chunk_size = chunk[:4], int.from_bytes(chunk[4:], "little")
+    payload = handle.read(chunk_size)
+    if chunk_type == b"VP8X" and len(payload) >= 10:
+        width = 1 + int.from_bytes(payload[4:7] + b"\0", "little")
+        height = 1 + int.from_bytes(payload[7:10] + b"\0", "little")
+        return width, height
+    if chunk_type == b"VP8 " and len(payload) >= 10 and payload[3:6] == b"\x9d\x01\x2a":
+        return int.from_bytes(payload[6:8], "little") & 0x3FFF, int.from_bytes(payload[8:10], "little") & 0x3FFF
+    if chunk_type == b"VP8L" and len(payload) >= 5 and payload[0] == 0x2F:
+        bits = int.from_bytes(payload[1:5], "little")
+        return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+    return None
+
+
+def _jpeg_dimensions(handle) -> tuple[int, int] | None:
+    while True:
+        marker_start = handle.read(1)
+        if not marker_start:
+            return None
+        if marker_start != b"\xff":
+            continue
+        marker = handle.read(1)
+        while marker == b"\xff":
+            marker = handle.read(1)
+        if not marker:
+            return None
+        if marker in {b"\xd8", b"\xd9"}:
+            continue
+        length_bytes = handle.read(2)
+        if len(length_bytes) != 2:
+            return None
+        length = int.from_bytes(length_bytes, "big")
+        if length < 2:
+            return None
+        if marker[0] in set(range(0xC0, 0xC4)) | set(range(0xC5, 0xC8)) | set(range(0xC9, 0xCC)) | set(range(0xCD, 0xD0)):
+            data = handle.read(5)
+            if len(data) == 5:
+                return int.from_bytes(data[1:3], "big"), int.from_bytes(data[3:5], "big")
+            return None
+        handle.seek(length - 2, 1)
+
+
 def image_dimensions(path: Path) -> tuple[int, int] | None:
     """Read dimensions for the raster inputs supported by cwebp."""
     with path.open("rb") as handle:
         signature = handle.read(8)
         if signature == b"\x89PNG\r\n\x1a\n":
-            handle.read(4)
-            if handle.read(4) == b"IHDR":
-                width = int.from_bytes(handle.read(4), "big")
-                height = int.from_bytes(handle.read(4), "big")
-                return width, height
-            return None
+            return _png_dimensions(handle)
         if signature[:4] == b"RIFF" and handle.read(4) == b"WEBP":
-            chunk = handle.read(8)
-            if len(chunk) != 8:
-                return None
-            chunk_type, chunk_size = chunk[:4], int.from_bytes(chunk[4:], "little")
-            payload = handle.read(chunk_size)
-            if chunk_type == b"VP8X" and len(payload) >= 10:
-                width = 1 + int.from_bytes(payload[4:7] + b"\0", "little")
-                height = 1 + int.from_bytes(payload[7:10] + b"\0", "little")
-                return width, height
-            if chunk_type == b"VP8 " and len(payload) >= 10 and payload[3:6] == b"\x9d\x01\x2a":
-                return int.from_bytes(payload[6:8], "little") & 0x3FFF, int.from_bytes(payload[8:10], "little") & 0x3FFF
-            if chunk_type == b"VP8L" and len(payload) >= 5 and payload[0] == 0x2F:
-                bits = int.from_bytes(payload[1:5], "little")
-                return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
-            return None
+            return _webp_dimensions(handle)
         if signature[:2] != b"\xff\xd8":
             return None
-        while True:
-            marker_start = handle.read(1)
-            if not marker_start:
-                return None
-            if marker_start != b"\xff":
-                continue
-            marker = handle.read(1)
-            while marker == b"\xff":
-                marker = handle.read(1)
-            if not marker:
-                return None
-            if marker in {b"\xd8", b"\xd9"}:
-                continue
-            length_bytes = handle.read(2)
-            if len(length_bytes) != 2:
-                return None
-            length = int.from_bytes(length_bytes, "big")
-            if length < 2:
-                return None
-            if marker[0] in set(range(0xC0, 0xC4)) | set(range(0xC5, 0xC8)) | set(range(0xC9, 0xCC)) | set(range(0xCD, 0xD0)):
-                data = handle.read(5)
-                if len(data) == 5:
-                    return int.from_bytes(data[1:3], "big"), int.from_bytes(data[3:5], "big")
-                return None
-            handle.seek(length - 2, 1)
+        return _jpeg_dimensions(handle)
 
 
 def resize_args(path: Path) -> list[str]:
@@ -458,6 +470,57 @@ def prepare_archive(temp_dir: Path, archive_id: int, entries: list[tuple[str, di
     return results
 
 
+def _stage_changed_output(result: dict, output: object, temp_dir: Path, staged: dict[str, dict],
+                          created_paths: list[Path]) -> None:
+    target = temp_dir / result["meta"]["path"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        shutil.move(str(output), str(target))
+        created_paths.append(target)
+    staged[result["url"]] = result["meta"]
+
+
+def _stage_preview(preview_output: object, temp_dir: Path, path: str,
+                   created_paths: list[Path]) -> Path:
+    preview_target = temp_dir / path
+    preview_target.parent.mkdir(parents=True, exist_ok=True)
+    if not preview_target.exists():
+        shutil.move(str(preview_output), str(preview_target))
+        created_paths.append(preview_target)
+    return preview_target
+
+
+def _stage_result(result: dict, temp_dir: Path, updates: dict[str, dict], staged: dict[str, dict],
+                  staged_previews: dict[str, Path], created_paths: list[Path]) -> None:
+    if result["status"] not in ("changed", "unchanged"):
+        return
+    updates[result["url"]] = result["meta"]
+    output = result.get("output")
+    if output is not None and result["status"] == "changed":
+        _stage_changed_output(result, output, temp_dir, staged, created_paths)
+    for path, preview_output in result.get("preview_outputs", {}).items():
+        preview_target = _stage_preview(preview_output, temp_dir, path, created_paths)
+        staged_previews[path] = preview_target
+    if result.get("preview_outputs"):
+        staged[result["url"]] = result["meta"]
+
+
+def _deletions_for_results(candidate_files: dict[str, dict], results: list[dict]) -> set[str]:
+    referenced = {meta["path"] for meta in candidate_files.values()}
+    referenced.update(
+        path
+        for meta in candidate_files.values()
+        for path in meta.get("page_previews", {}).get("paths", [])
+    )
+    old_paths = {result["old_path"] for result in results if result.get("old_path")}
+    old_paths.update(
+        path
+        for result in results
+        for path in result.get("old_page_preview_paths", [])
+    )
+    return old_paths - referenced
+
+
 def commit_archive_results(
     api: HfApi,
     temp_dir: Path,
@@ -497,45 +560,14 @@ def commit_archive_results(
         created_paths: list[Path] = []
         try:
             for result in results:
-                if result["status"] not in ("changed", "unchanged"):
-                    continue
-                updates[result["url"]] = result["meta"]
-                output = result.get("output")
-                if output is not None and result["status"] == "changed":
-                    target = temp_dir / result["meta"]["path"]
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if not target.exists():
-                        shutil.move(str(output), str(target))
-                        created_paths.append(target)
-                    staged[result["url"]] = result["meta"]
-                for path, preview_output in result.get("preview_outputs", {}).items():
-                    preview_target = temp_dir / path
-                    preview_target.parent.mkdir(parents=True, exist_ok=True)
-                    if not preview_target.exists():
-                        shutil.move(str(preview_output), str(preview_target))
-                        created_paths.append(preview_target)
-                    staged_previews[path] = preview_target
-                if result.get("preview_outputs"):
-                    staged[result["url"]] = result["meta"]
+                _stage_result(result, temp_dir, updates, staged, staged_previews, created_paths)
         except Exception:
             for target in created_paths:
                 target.unlink(missing_ok=True)
             raise
         candidate_files = dict(files)
         candidate_files.update(updates)
-        referenced = {meta["path"] for meta in candidate_files.values()}
-        referenced.update(
-            path
-            for meta in candidate_files.values()
-            for path in meta.get("page_previews", {}).get("paths", [])
-        )
-        old_paths = {result["old_path"] for result in results if result.get("old_path")}
-        old_paths.update(
-            path
-            for result in results
-            for path in result.get("old_page_preview_paths", [])
-        )
-        deletions = old_paths - referenced
+        deletions = _deletions_for_results(candidate_files, results)
         return updates, staged, staged_previews, deletions, candidate_files
 
     if files_lock is not None:

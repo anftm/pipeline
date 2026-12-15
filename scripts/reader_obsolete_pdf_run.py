@@ -16,6 +16,40 @@ from .reader_gc_fence import GitHubProducerFence
 from . import publish_reader_v3 as publication
 
 
+def _verify_after_roots(writes, intent_ref):
+    after = operation.inspect(writes, intent_ref)
+    if not all(row['outcome'] == 'after' for row in after['roots']):
+        raise RuntimeError('collective after-state mismatch')
+    return after
+
+
+def _verify_after_graph(reads):
+    after_graph = graph.ReferenceGraph(reads, workers=8)
+    after_report = after_graph.build()
+    if not after_report.get('graph_complete') or after_report.get('blockers'):
+        raise RuntimeError('after-state reference graph incomplete')
+    return after_graph
+
+
+def _observe_after_state(reads, client, plan):
+    observations = {site: publication.observe_consumer(reads, site, client)
+                    for site in ('hf', 'pages')}
+    if any(not row.get('projection_verified') or row.get('generation') != plan['generation']
+           for row in observations.values()):
+        raise RuntimeError('after-state consumer proof failed')
+    return observations
+
+
+def _verify_active_state(reads, catalog, projection, plan, metadata):
+    current_projection = publication.project_sidecar(publication.pinned_base(reads, catalog, None), catalog)
+    if current_projection != projection:
+        raise RuntimeError('active reading routes changed')
+    for replacement in plan['replacement_proofs']:
+        pdf = replacement['pdf']
+        if metadata(pdf['bucket'], pdf['path']) != pdf['metadata']:
+            raise RuntimeError('active PDF object identity changed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
@@ -92,25 +126,10 @@ def main():
             if result['operation']['outcome'] != 'applied':
                 raise RuntimeError('partial reference update; inspect durable intent before any retry')
             check_window()
-            after = operation.inspect(writes, result['operation']['intent_ref'])
-            if not all(row['outcome'] == 'after' for row in after['roots']):
-                raise RuntimeError('collective after-state mismatch')
-            after_graph = graph.ReferenceGraph(reads, workers=8)
-            after_report = after_graph.build()
-            if not after_report.get('graph_complete') or after_report.get('blockers'):
-                raise RuntimeError('after-state reference graph incomplete')
-            observations = {site: publication.observe_consumer(reads, site, client)
-                            for site in ('hf', 'pages')}
-            if any(not row.get('projection_verified') or row.get('generation') != plan['generation']
-                   for row in observations.values()):
-                raise RuntimeError('after-state consumer proof failed')
-            current_projection = publication.project_sidecar(publication.pinned_base(reads, catalog, None), catalog)
-            if current_projection != projection:
-                raise RuntimeError('active reading routes changed')
-            for replacement in plan['replacement_proofs']:
-                pdf = replacement['pdf']
-                if metadata(pdf['bucket'], pdf['path']) != pdf['metadata']:
-                    raise RuntimeError('active PDF object identity changed')
+            after = _verify_after_roots(writes, result['operation']['intent_ref'])
+            after_graph = _verify_after_graph(reads)
+            observations = _observe_after_state(reads, client, plan)
+            _verify_active_state(reads, catalog, projection, plan, metadata)
             collector.verify_roots(reads, after_graph)
             collector.verify_graph_documents(reads, after_graph)
             check_window()

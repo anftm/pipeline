@@ -58,17 +58,7 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_v3, worker
                               expected_sidecar=expected_sidecar, expected_v3=expected_v3)
 
 
-def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, expected_v3):
-    if (snapshot.get('version') != 1 or snapshot.get('kind') != 'pdf-page-bucket-audit'
-            or snapshot.get('bucket') != audit.BUCKET
-            or snapshot.get('index_sha256') != expected_index or snapshot.get('canonical_sidecar_sha256') != expected_sidecar
-            or snapshot.get('v3_generation') != expected_v3 or snapshot.get('unresolved')):
-        raise ValueError('audit does not match requested roots or has unresolved entries')
-    before_index = store.read_bytes(audit.BUCKET, audit.INDEX)
-    before_sidecar = store.read_bytes(audit.ASSETS, audit.SIDECAR)
-    if digest(before_index) != expected_index or digest(before_sidecar) != expected_sidecar:
-        raise ValueError('migration roots changed after the inventory')
-    index, base = json.loads(before_index), audit.decode_sidecar(before_sidecar)
+def _pinned_migration_base(store, expected_sidecar, expected_v3):
     pointer, current = publication.current(store)
     if not pointer or pointer['generation'] != expected_v3:
         raise ValueError('v3 generation moved during migration planning')
@@ -77,6 +67,10 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
         raise ValueError('v3 pinned base differs from canonical sidecar')
     if current.get('suppressed_sources'):
         raise ValueError('migrate derived PDFs before applying route suppressions')
+    return pointer, current, pinned
+
+
+def _read_legacy_catalog(store, base):
     legacy_raw = store.read_bytes(audit.ASSETS, CATALOG)
     legacy = json.loads(legacy_raw)
     current_gen = (legacy.get('current') or {}).get('generation')
@@ -84,27 +78,36 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
             or current_gen not in legacy.get('generations', {})
             or legacy['generations'][current_gen].get('sidecar_sha256') != digest(audit.encode(base))):
         raise ValueError('legacy catalog does not bind canonical sidecar')
+    return legacy_raw, legacy, current_gen
+
+
+def _validate_planned_copy(row, entry):
+    if not entry or any(row.get(field) != entry.get(field)
+                        for field in ('source_sha256', 'derived_sha256')):
+        raise ValueError('planned source identity differs from canonical index')
+    match = audit.NEW.fullmatch(str(row.get('new_path', '')))
+    if (not match or match.group(1) != match.group(2)[:2] or match.group(2) != entry['source_sha256']
+            or row.get('bytes') != entry.get('derived_bytes')
+            or row.get('new_manifest') != row['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'):
+        raise ValueError('planned object identity differs from canonical index')
+
+
+def _migration_mapping(snapshot, index, current):
     mapping = {row['key']: row for row in snapshot['planned']}
     if len(mapping) != len(snapshot['planned']):
         raise ValueError('duplicate migration source')
     if not mapping:
         raise ValueError('no indexed derived PDFs remain to migrate')
-    # Never infer a generation from caller-supplied path strings alone. The
-    # known old index constrains every planned row and target source identity.
+    # The known old index constrains every planned row and target identity.
     by_key = {entry.get('key'): entry for entry in index['files']}
     for key, row in mapping.items():
-        entry = by_key.get(key)
-        if not entry or any(row.get(field) != entry.get(field)
-                            for field in ('source_sha256', 'derived_sha256')):
-            raise ValueError('planned source identity differs from canonical index')
-        match = audit.NEW.fullmatch(str(row.get('new_path', '')))
-        if (not match or match.group(1) != match.group(2)[:2] or match.group(2) != entry['source_sha256']
-                or row.get('bytes') != entry.get('derived_bytes')
-                or row.get('new_manifest') != row['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'):
-            raise ValueError('planned object identity differs from canonical index')
+        _validate_planned_copy(row, by_key.get(key))
     if any(key in current.get('files', {}) for key in mapping):
         raise ValueError('a migration source has an active v3 override')
-    updated_index, updated_base = copy.deepcopy(index), copy.deepcopy(base)
+    return mapping
+
+
+def _rewrite_derived_index(updated_index, mapping):
     replacements = {}
     for entry in updated_index['files']:
         row = mapping.get(entry['key'])
@@ -121,13 +124,13 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
             entry['path'] = new
     if len(replacements) != len(mapping):
         raise ValueError('multiple sources share a legacy path')
-    # Rewrite exact bucket-qualified fields, including aliases; unknown
-    # references block the migration instead of being silently dropped.
+    return replacements
+
+
+def _rewrite_sidecar(updated_base, replacements):
+    # Rewrite exact bucket-qualified fields, including aliases.
     changed_routes = 0
     bucket_fields = (('p', 'b'), ('pd', 'pdb'), ('o', 'ob'), ('c', 'cb'), ('f', 'fb'))
-    for key in mapping:
-        if base['f'].get(key) != pinned['f'].get(key):
-            raise ValueError('pinned route differs from canonical route')
     for entry in updated_base['f'].values():
         if not isinstance(entry, dict):
             raise ValueError('invalid canonical sidecar entry')
@@ -139,13 +142,10 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
                 entry[field] = replacements[old]
                 changed = True
         changed_routes += changed
-    encoded_base = audit.encode(updated_base)
-    if any(row['old_path'].encode() in encoded_base for row in snapshot['planned']):
-        raise ValueError('an old path remains in an unsupported sidecar field')
-    packed = gzip.compress(encoded_base, mtime=0)
-    # Build a new generation without calling the legacy compactor. Migration
-    # preserves the complete pre-existing generations and acknowledgments.
-    old_refs = legacy['generations'][current_gen].get('references')
+    return changed_routes
+
+
+def _migration_references(old_refs, replacements, updated_base):
     if not isinstance(old_refs, list) or any(not isinstance(ref, dict)
             or not isinstance(ref.get('bucket'), str) or not isinstance(ref.get('path'), str)
             for ref in old_refs):
@@ -156,9 +156,12 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
         if item['bucket'] == audit.BUCKET and item['path'] in replacements:
             item['path'] = replacements[item['path']]
         carried.append(item)
-    normalized = sorted({(ref['bucket'], ref['path'])
-                         for ref in [*carried, *lifecycle.sidecar_references(updated_base)]})
-    sidecar_digest = digest(encoded_base)
+    return sorted({(ref['bucket'], ref['path'])
+                   for ref in [*carried, *lifecycle.sidecar_references(updated_base)]})
+
+
+def _advance_legacy_catalog(legacy, current_gen, normalized, sidecar_digest, packed):
+    # Preserve the complete pre-existing generations and acknowledgments.
     signature = lifecycle._generation_id({'sidecar_sha256': sidecar_digest, 'references': normalized}, None)
     generation = lifecycle._generation_id({'signature': signature}, current_gen)
     if generation in legacy['generations']:
@@ -175,6 +178,41 @@ def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, exp
     ref_path = f'reader-index/generations/{generation}/reader_assets.json.gz'
     updated_legacy['generations'][generation]['snapshot'] = {
         'bucket': audit.ASSETS, 'path': ref_path, 'sha256': digest(packed), 'bytes': len(packed)}
+    return updated_legacy, generation, ref_path
+
+
+def _check_audit_roots(snapshot, expected_index, expected_sidecar, expected_v3):
+    if (snapshot.get('version') != 1 or snapshot.get('kind') != 'pdf-page-bucket-audit'
+            or snapshot.get('bucket') != audit.BUCKET
+            or snapshot.get('index_sha256') != expected_index or snapshot.get('canonical_sidecar_sha256') != expected_sidecar
+            or snapshot.get('v3_generation') != expected_v3 or snapshot.get('unresolved')):
+        raise ValueError('audit does not match requested roots or has unresolved entries')
+
+
+def prepare_from_audit(store, snapshot, *, expected_index, expected_sidecar, expected_v3):
+    _check_audit_roots(snapshot, expected_index, expected_sidecar, expected_v3)
+    before_index = store.read_bytes(audit.BUCKET, audit.INDEX)
+    before_sidecar = store.read_bytes(audit.ASSETS, audit.SIDECAR)
+    if digest(before_index) != expected_index or digest(before_sidecar) != expected_sidecar:
+        raise ValueError('migration roots changed after the inventory')
+    index, base = json.loads(before_index), audit.decode_sidecar(before_sidecar)
+    pointer, current, pinned = _pinned_migration_base(store, expected_sidecar, expected_v3)
+    legacy_raw, legacy, current_gen = _read_legacy_catalog(store, base)
+    mapping = _migration_mapping(snapshot, index, current)
+    updated_index, updated_base = copy.deepcopy(index), copy.deepcopy(base)
+    replacements = _rewrite_derived_index(updated_index, mapping)
+    for key in mapping:
+        if base['f'].get(key) != pinned['f'].get(key):
+            raise ValueError('pinned route differs from canonical route')
+    changed_routes = _rewrite_sidecar(updated_base, replacements)
+    encoded_base = audit.encode(updated_base)
+    if any(row['old_path'].encode() in encoded_base for row in snapshot['planned']):
+        raise ValueError('an old path remains in an unsupported sidecar field')
+    packed = gzip.compress(encoded_base, mtime=0)
+    normalized = _migration_references(legacy['generations'][current_gen].get('references'),
+                                       replacements, updated_base)
+    updated_legacy, generation, ref_path = _advance_legacy_catalog(
+        legacy, current_gen, normalized, digest(encoded_base), packed)
     return {'audit': snapshot, 'before_index': before_index, 'before_sidecar': before_sidecar,
             'before_catalog': legacy_raw, 'before_index_value': index, 'before_sidecar_value': base,
             'before_catalog_value': legacy, 'pointer': pointer, 'pinned': pinned,
@@ -202,27 +240,39 @@ def transaction(plan):
     return result
 
 
-def validate_transaction(value):
+def _valid_transaction_pointer(pointer):
+    return isinstance(pointer, dict) and audit.SHA.fullmatch(str(pointer.get('generation', '')))
+
+
+def _validate_transaction_header(value):
     if (not isinstance(value, dict) or value.get('version') != 1
             or value.get('kind') != 'pdf-derived-index-migration' or value.get('bucket') != audit.BUCKET
             or value.get('objects_deleted') is not False or not isinstance(value.get('rows'), list)
             or not value['rows'] or not isinstance(value.get('writes'), list) or len(value['writes']) != 3
-            or not isinstance(value.get('pointer'), dict) or not audit.SHA.fullmatch(str(value['pointer'].get('generation', '')))
+            or not _valid_transaction_pointer(value.get('pointer'))
             or not re.fullmatch(r'[0-9a-f]{32}', str(value.get('base_generation', '')))):
         raise ValueError('invalid migration transaction')
+
+
+def _validate_transaction_target(row):
+    if (not isinstance(row, dict) or not audit.OLD.fullmatch(str(row.get('old_path', '')))
+            or not audit.NEW.fullmatch(str(row.get('new_path', '')))
+            or row.get('new_manifest') != row['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'
+            or not audit.SHA.fullmatch(str(row.get('new_manifest_sha256', '')))
+            or not isinstance(row.get('old_xet_hash'), str) or not row['old_xet_hash']
+            or type(row.get('bytes')) is not int or row['bytes'] < 1):
+        raise ValueError('invalid migration target identity')
+
+
+def validate_transaction(value):
+    _validate_transaction_header(value)
     expected = [(audit.BUCKET, audit.INDEX), (audit.ASSETS, audit.SIDECAR), (audit.ASSETS, CATALOG)]
     if [(w.get('bucket'), w.get('path')) for w in value['writes']] != expected:
         raise ValueError('migration writes outside exact index roots')
     if value.get('snapshot_path') != f"reader-index/generations/{value['base_generation']}/reader_assets.json.gz":
         raise ValueError('invalid migration snapshot identity')
     for row in value['rows']:
-        if (not isinstance(row, dict) or not audit.OLD.fullmatch(str(row.get('old_path', '')))
-                or not audit.NEW.fullmatch(str(row.get('new_path', '')))
-                or row.get('new_manifest') != row['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'
-                or not audit.SHA.fullmatch(str(row.get('new_manifest_sha256', '')))
-                or not isinstance(row.get('old_xet_hash'), str) or not row['old_xet_hash']
-                or type(row.get('bytes')) is not int or row['bytes'] < 1):
-            raise ValueError('invalid migration target identity')
+        _validate_transaction_target(row)
     for item in value['writes']:
         if any(not audit.SHA.fullmatch(str(item.get(field, '')))
                for field in ('before_sha256', 'before_value_sha256', 'after_sha256')):
@@ -271,22 +321,10 @@ def root_state(item, raw):
     raise ValueError('migration root changed before write: ' + item['path'])
 
 
-def run_transaction(store, api, value):
-    """Idempotent exact-state resume; never blindly retry a divergent root."""
-    require_writer_window(store)
-    value = validate_transaction(value)
-    verify_copies(store, api, value['rows'])
-    current_pointer, _ = publication.current(store)
-    sidecar_after = base64.b64decode(value['writes'][1]['after_base64'], validate=True)
-    already = current_pointer != value['pointer']
-    if already:
-        _, catalog = publication.current(store)
-        if (not current_pointer or catalog.get('base_sidecar', {}).get('sha256') != digest(sidecar_after)
-                or catalog.get('parent_generation') != value['pointer']['generation']):
-            raise ValueError('v3 pointer moved outside migration')
+def _migration_root_states(store, writes, already):
     # Reject divergence for all mutable roots before writing any one of them.
     states = []
-    for item in value['writes']:
+    for item in writes:
         current = store.read_bytes(item['bucket'], item['path'])
         states.append(root_state(item, current))
     # A later stage cannot precede its prerequisite; mixed states remain resumable.
@@ -295,9 +333,11 @@ def run_transaction(store, api, value):
         raise ValueError('migration roots are in an impossible order')
     if already and not all(after_flags):
         raise ValueError('v3 advanced before all migration roots')
-    require_writer_window(store)
-    publication.immutable_put(store, audit.ASSETS, value['snapshot_path'], sidecar_after)
-    for item, state in zip(value['writes'], states):
+    return states
+
+
+def _write_migration_roots(store, writes, states):
+    for item, state in zip(writes, states):
         raw = base64.b64decode(item['after_base64'], validate=True)
         require_writer_window(store)
         # Bind the bytes checked here to the same S3 GET's ETag. A normal
@@ -314,10 +354,29 @@ def run_transaction(store, api, value):
     # Recheck all three before promotion; external isolation is still required
     # because no recheck can atomically cover multiple objects.
     require_writer_window(store)
-    for item in value['writes']:
+    for item in writes:
         observed, _ = store.read_for_update(item['bucket'], item['path'])
         if digest(observed) != item['after_sha256']:
             raise ValueError('migration root changed before promotion: ' + item['path'])
+
+
+def run_transaction(store, api, value):
+    """Idempotent exact-state resume; never blindly retry a divergent root."""
+    require_writer_window(store)
+    value = validate_transaction(value)
+    verify_copies(store, api, value['rows'])
+    current_pointer, _ = publication.current(store)
+    sidecar_after = base64.b64decode(value['writes'][1]['after_base64'], validate=True)
+    already = current_pointer != value['pointer']
+    if already:
+        _, catalog = publication.current(store)
+        if (not current_pointer or catalog.get('base_sidecar', {}).get('sha256') != digest(sidecar_after)
+                or catalog.get('parent_generation') != value['pointer']['generation']):
+            raise ValueError('v3 pointer moved outside migration')
+    states = _migration_root_states(store, value['writes'], already)
+    require_writer_window(store)
+    publication.immutable_put(store, audit.ASSETS, value['snapshot_path'], sidecar_after)
+    _write_migration_roots(store, value['writes'], states)
     if already:
         if publication.current(store)[0] != current_pointer:
             raise ValueError('v3 pointer changed while checking completed migration')

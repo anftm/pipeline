@@ -31,6 +31,8 @@ ACTIVE = ("queued", "pending", "in_progress", "waiting", "requested")
 DURABLE_JOURNAL = 'reader-index/gc/maintenance/current.json'
 DURABLE_HISTORY_PREFIX = 'reader-index/gc/maintenance/history/'
 _STORE = None
+_RETRYABLE_STATUSES = {None, 408, 429, 500, 502, 503, 504}
+_COLLECTOR_RUNS = 'actions/workflows/reader-gc-collect.yml/runs'
 
 
 def durable_store():
@@ -78,7 +80,7 @@ def api(repo, path, *, method="GET", body=None):
             error = MaintenanceAPIError(repo, path, method, int(match[1]) if match else None)
         # Never blindly retry a mutation: cancellation, dispatch and rerun are not
         # idempotent. Only a read may be repeated.
-        if method != "GET" or error.status not in {None, 408, 429, 500, 502, 503, 504} \
+        if method != "GET" or error.status not in _RETRYABLE_STATUSES \
                 or attempt == 2:
             raise error
         time.sleep(2 ** attempt)
@@ -108,7 +110,7 @@ def set_state(repo, path, body, expected):
         except MaintenanceAPIError as error:
             if state_matches(repo, path, expected):
                 return
-            if error.status not in {None, 408, 429, 500, 502, 503, 504} or attempt == 2:
+            if error.status not in _RETRYABLE_STATUSES or attempt == 2:
                 raise
             time.sleep(2 ** attempt)
             continue
@@ -160,7 +162,7 @@ def workflow_state(repo, workflow, enabled):
         except MaintenanceAPIError as error:
             if state_matches(repo, path, lambda value: value['state'] == desired):
                 return
-            if error.status not in {None, 408, 429, 500, 502, 503, 504} or attempt == 2:
+            if error.status not in _RETRYABLE_STATUSES or attempt == 2:
                 raise
             time.sleep(2 ** attempt)
             continue
@@ -239,6 +241,24 @@ def journal(path, state):
             raise RuntimeError('maintenance journal readback mismatch')
 
 
+def _require_callback_recovered(state):
+    if (state.get('callback_recovery_required') or
+            state.get('callback_mutation_started') and not state.get('callback_committed')):
+        raise RuntimeError('callback recovery is required before restoring producers')
+
+
+def _check_recovery_callback(state):
+    _require_callback_recovered(state)
+    if (state.get('callback_mutation_started') and state.get('callback_plan_sha256')
+            and state.get('callback_handoff_stage') == 'references-retired'):
+        raise RuntimeError('staged callback requires its own verified final restoration')
+    if state.get('callback_owner_run_id'):
+        owner = api(load_config()['publisher_repository'],
+                    f"actions/runs/{state['callback_owner_run_id']}")
+        if owner.get('status') != 'completed':
+            raise RuntimeError('isolated callback is still active; do not restore producers')
+
+
 def recover(path):
     """Recover a killed runner before taking a new snapshot of producer state."""
     store = durable_store()
@@ -256,19 +276,8 @@ def recover(path):
     # A bound partial snapshot may only contain a subset; restoration uses its
     # original journal, never the current or proposed v2 repository list.
     validate_journal_binding(state, require_complete=False)
-    if (not state.get('restored') and
-            (state.get('callback_recovery_required') or
-             state.get('callback_mutation_started') and not state.get('callback_committed'))):
-        raise RuntimeError('callback recovery is required before restoring producers')
-    if (not state.get('restored') and state.get('callback_mutation_started')
-            and state.get('callback_plan_sha256') and state.get('callback_handoff_stage') == 'references-retired'):
-        raise RuntimeError('staged callback requires its own verified final restoration')
-    if not state.get('restored') and state.get('callback_owner_run_id'):
-        owner = api(load_config()['publisher_repository'],
-                    f"actions/runs/{state['callback_owner_run_id']}")
-        if owner.get('status') != 'completed':
-            raise RuntimeError('isolated callback is still active; do not restore producers')
     if not state.get('restored'):
+        _check_recovery_callback(state)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
         restore(path)
@@ -286,78 +295,85 @@ def kick_restored(path, state):
     journal(path, state)
 
 
-def restore(path, *, expected_owner=None, expected_maintenance_id=None):
+def _read_guarded_journal(store):
+    try:
+        raw = store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL)
+    except FileNotFoundError as error:
+        raise RuntimeError('guarded restoration requires its durable journal') from error
+    try:
+        current = json.loads(raw)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError('guarded restoration requires its readable durable journal') from error
+    if not isinstance(current, dict):
+        raise RuntimeError('guarded restoration requires its readable durable journal')
+    return raw, current
+
+
+def _check_expected_maintenance_window(current, expected_maintenance_id):
+    if expected_maintenance_id is not None and (
+            not re.fullmatch(r'[0-9a-f]{32}', str(expected_maintenance_id))
+            or current.get('maintenance_id') != expected_maintenance_id):
+        raise RuntimeError('guarded restoration does not own the expected maintenance window')
+
+
+def _guarded_restore_state(state, store, expected_owner, expected_maintenance_id):
+    if store is None or not str(expected_owner).isdigit():
+        raise RuntimeError('guarded restoration requires a durable owner identity')
+    raw, current = _read_guarded_journal(store)
+    _check_expected_maintenance_window(current, expected_maintenance_id)
+    if (current.get('version') != 1 or current.get('kind') != 'reader-maintenance-journal'
+            or not isinstance(current.get('repositories'), dict)
+            or not state.get('maintenance_id')
+            or state.get('maintenance_id') != current.get('maintenance_id')
+            or str(state.get('callback_owner_run_id')) != str(expected_owner)
+            or str(current.get('callback_owner_run_id')) != str(expected_owner)):
+        raise RuntimeError('guarded restoration does not own the durable journal')
+    return raw, current
+
+
+def _read_matching_journal(store, state):
+    try:
+        raw = store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL)
+        current = json.loads(raw)
+    except (FileNotFoundError, ValueError, TypeError) as error:
+        raise RuntimeError('restoration requires the durable maintenance journal') from error
+    if (not isinstance(state, dict) or state.get('version') != 1
+            or state.get('kind') != 'reader-maintenance-journal'
+            or not isinstance(state.get('maintenance_id'), str) or not state['maintenance_id']
+            or not isinstance(current, dict) or current.get('version') != 1
+            or current.get('kind') != 'reader-maintenance-journal'
+            or not isinstance(current.get('repositories'), dict)
+            or current.get('maintenance_id') != state['maintenance_id']):
+        raise RuntimeError('restoration does not match the durable maintenance window')
+    return raw, current
+
+
+def _load_restore_state(path, expected_owner, expected_maintenance_id):
     if not path.exists():
         if expected_owner is not None or expected_maintenance_id is not None:
             raise RuntimeError('guarded restoration requires its local journal')
-        return
+        return None
     if expected_maintenance_id is not None and expected_owner is None:
         raise RuntimeError('expected maintenance window requires its owner identity')
     state = json.loads(path.read_text())
     if state.get('preflight_only') and expected_owner is None:
-        return
+        return None
+    # The local file can predate newer callback safety flags or belong to a
+    # different window. Restore only from the matching durable cursor in durable mode.
+    store = durable_store()
     if expected_owner is not None:
-        # An interrupted callback may have persisted newer safety flags to the
-        # durable cursor after the runner's local file was written. Never use
-        # that older local copy to decide whether producers can be resumed.
-        store = durable_store()
-        if store is None or not str(expected_owner).isdigit():
-            raise RuntimeError('guarded restoration requires a durable owner identity')
-        try:
-            raw = store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL)
-        except FileNotFoundError as error:
-            raise RuntimeError('guarded restoration requires its durable journal') from error
-        try:
-            current = json.loads(raw)
-        except (ValueError, TypeError) as error:
-            raise RuntimeError('guarded restoration requires its readable durable journal') from error
-        if not isinstance(current, dict):
-            raise RuntimeError('guarded restoration requires its readable durable journal')
-        if expected_maintenance_id is not None and (
-                not re.fullmatch(r'[0-9a-f]{32}', str(expected_maintenance_id))
-                or current.get('maintenance_id') != expected_maintenance_id):
-            raise RuntimeError('guarded restoration does not own the expected maintenance window')
-        if (current.get('version') != 1 or current.get('kind') != 'reader-maintenance-journal'
-                or not isinstance(current.get('repositories'), dict)
-                or not state.get('maintenance_id')
-                or state.get('maintenance_id') != current.get('maintenance_id')
-                or str(state.get('callback_owner_run_id')) != str(expected_owner)
-                or str(current.get('callback_owner_run_id')) != str(expected_owner)):
-            raise RuntimeError('guarded restoration does not own the durable journal')
-        state = current
-        if state.get('restored') is True:
-            return
-        path.write_bytes(raw)
+        raw, state = _guarded_restore_state(state, store, expected_owner, expected_maintenance_id)
+    elif store is not None:
+        raw, state = _read_matching_journal(store, state)
     else:
-        # Most workflow finalizers historically supplied only a local journal.
-        # It can predate a callback's durable recovery flag, or even belong to
-        # a different maintenance window. In durable mode never restore or
-        # overwrite the current cursor using that stale local snapshot.
-        store = durable_store()
-        if store is not None:
-            try:
-                raw = store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL)
-                current = json.loads(raw)
-            except (FileNotFoundError, ValueError, TypeError) as error:
-                raise RuntimeError('restoration requires the durable maintenance journal') from error
-            if (not isinstance(state, dict) or state.get('version') != 1
-                    or state.get('kind') != 'reader-maintenance-journal'
-                    or not isinstance(state.get('maintenance_id'), str) or not state['maintenance_id']
-                    or not isinstance(current, dict) or current.get('version') != 1
-                    or current.get('kind') != 'reader-maintenance-journal'
-                    or not isinstance(current.get('repositories'), dict)
-                    or current.get('maintenance_id') != state['maintenance_id']):
-                raise RuntimeError('restoration does not match the durable maintenance window')
-            state = current
-            if state.get('restored') is True:
-                return
-            path.write_bytes(raw)
-    if state.get("preflight_only"):
-        return
-    validate_journal_binding(state, require_complete=False)
-    if (state.get('callback_recovery_required') or
-            state.get('callback_mutation_started') and not state.get('callback_committed')):
-        raise RuntimeError('callback recovery is required before restoring producers')
+        return state
+    if state.get('restored') is True:
+        return None
+    path.write_bytes(raw)
+    return state
+
+
+def _verify_callback_owner(state):
     if (state.get('callback_plan_sha256') and state.get('callback_handoff_stage') == 'references-retired'
             and state.get('callback_committed') is True and state.get('restored') is not True
             and os.environ.get('GITHUB_RUN_ID') != str(state.get('callback_owner_run_id'))):
@@ -370,66 +386,95 @@ def restore(path, *, expected_owner=None, expected_maintenance_id=None):
             owner = api(load_config()['publisher_repository'], f'actions/runs/{owner_id}')
             if owner.get('id') != int(owner_id) or owner.get('status') != 'completed':
                 raise RuntimeError('isolated callback owner is still active or cannot be verified')
-    if state.get("dispatch_requested"):
-        central = load_config()["publisher_repository"]
-        run_id = state.get("collector_run_id")
-        if not run_id:
-            matching = [run for run in pages(central,
-                "actions/workflows/reader-gc-collect.yml/runs", "workflow_runs")
-                if state["maintenance_id"] in run.get("display_title", "")]
-            if not matching:
-                raise RuntimeError("collector dispatch outcome unknown; do not restore producers yet")
-            run_id = matching[0]["id"]
-            state["collector_run_id"] = run_id
-            journal(path, state)
-        current = api(central, f"actions/runs/{run_id}")
-        if current["status"] != "completed":
-            raise RuntimeError("collector still active; do not restore producers")
-    errors = []
-    for repo, record in state["repositories"].items():
-        for attempt in range(3):
-            stage = 'permissions'
-            try:
-                if record.get("permission_changed"):
-                    permissions(repo, record["permission"])
-                for workflow in record["workflows"]:
-                    if workflow["state"] == "active":
-                        stage = 'workflow:' + str(workflow['id'])
-                        workflow_state(repo, workflow, True)
-                for run in record["cancelled"]:
-                    if run.get("restored"):
-                        continue
-                    stage = 'cancelled-run:' + str(run['id'])
-                    current = api(repo, f"actions/runs/{run['id']}")
-                    if current["status"] == "completed" and current.get("conclusion") == "cancelled":
-                        # Recovery never repeats cancellation/dispatch/rerun.
-                        # Only GET and idempotent policy/workflow PUTs can be
-                        # repeated; the independent collector is already done.
-                        run["rerun_skipped"] = True
-                    run["restored"] = True
-                    journal(path, state)
-                record["restored"] = True
-                stage = 'journal'
-                journal(path, state)
-                break
-            except Exception as error:
-                retryable = (isinstance(error, MaintenanceReadbackError) or
-                    isinstance(error, MaintenanceAPIError) and error.status in {None, 408, 429, 500, 502, 503, 504})
-                failure = {"repository": repo, "error": type(error).__name__,
-                    'stage': stage, 'attempt': attempt + 1,
-                    'at': datetime.now(timezone.utc).isoformat(), 'retryable': retryable}
-                if isinstance(error, MaintenanceAPIError):failure['status'] = error.status
-                # Final recovery success must not erase the original failure.
-                # Keep sanitized, persistent per-attempt evidence without token
-                # material or arbitrary upstream response bodies.
-                state.setdefault('restore_attempt_errors', []).append(failure)
-                record['restored'] = False
-                journal(path, state)
-                if retryable and attempt < 2:
-                    time.sleep(2 ** (attempt + 1))
+
+
+def _find_dispatched_collector(path, state, central, error_message):
+    matching = [run for run in pages(central, _COLLECTOR_RUNS, 'workflow_runs')
+                if state['maintenance_id'] in run.get('display_title', '')]
+    if not matching:
+        raise RuntimeError(error_message)
+    run_id = matching[0]['id']
+    state['collector_run_id'] = run_id
+    journal(path, state)
+    return run_id
+
+
+def _require_collector_finished(path, state):
+    if not state.get('dispatch_requested'):
+        return
+    central = load_config()['publisher_repository']
+    run_id = state.get('collector_run_id')
+    if not run_id:
+        run_id = _find_dispatched_collector(path, state, central,
+            'collector dispatch outcome unknown; do not restore producers yet')
+    current = api(central, f'actions/runs/{run_id}')
+    if current['status'] != 'completed':
+        raise RuntimeError('collector still active; do not restore producers')
+
+
+def _record_cancelled_run(path, state, repo, run):
+    current = api(repo, f"actions/runs/{run['id']}")
+    if current['status'] == 'completed' and current.get('conclusion') == 'cancelled':
+        # Recovery never repeats cancellation, dispatch, or rerun.
+        run['rerun_skipped'] = True
+    run['restored'] = True
+    journal(path, state)
+
+
+def _restore_failure(repo, error, stage, attempt):
+    retryable = (isinstance(error, MaintenanceReadbackError) or
+                 isinstance(error, MaintenanceAPIError) and error.status in _RETRYABLE_STATUSES)
+    failure = {'repository': repo, 'error': type(error).__name__, 'stage': stage,
+               'attempt': attempt, 'at': datetime.now(timezone.utc).isoformat(), 'retryable': retryable}
+    if isinstance(error, MaintenanceAPIError):
+        failure['status'] = error.status
+    return failure
+
+
+def _restore_repository(path, state, repo, record):
+    for attempt in range(3):
+        stage = 'permissions'
+        try:
+            if record.get('permission_changed'):
+                permissions(repo, record['permission'])
+            for workflow in record['workflows']:
+                if workflow['state'] == 'active':
+                    stage = 'workflow:' + str(workflow['id'])
+                    workflow_state(repo, workflow, True)
+            for run in record['cancelled']:
+                if run.get('restored'):
                     continue
-                errors.append(failure)
-                break
+                stage = 'cancelled-run:' + str(run['id'])
+                _record_cancelled_run(path, state, repo, run)
+            record['restored'] = True
+            stage = 'journal'
+            journal(path, state)
+            return None
+        except Exception as error:
+            failure = _restore_failure(repo, error, stage, attempt + 1)
+            # Keep sanitized attempt evidence even after a successful recovery.
+            state.setdefault('restore_attempt_errors', []).append(failure)
+            record['restored'] = False
+            journal(path, state)
+            if failure['retryable'] and attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            return failure
+
+
+def restore(path, *, expected_owner=None, expected_maintenance_id=None):
+    state = _load_restore_state(path, expected_owner, expected_maintenance_id)
+    if state is None or state.get('preflight_only'):
+        return
+    validate_journal_binding(state, require_complete=False)
+    _require_callback_recovered(state)
+    _verify_callback_owner(state)
+    _require_collector_finished(path, state)
+    errors = []
+    for repo, record in state['repositories'].items():
+        failure = _restore_repository(path, state, repo, record)
+        if failure is not None:
+            errors.append(failure)
     state["restore_errors"] = errors
     state["restored"] = not errors
     journal(path, state)
@@ -438,19 +483,7 @@ def restore(path, *, expected_owner=None, expected_maintenance_id=None):
     kick_restored(path, state)
 
 
-def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
-    """Reject malformed exact requests before recovery or producer isolation."""
-    if scope not in {'unreferenced', 'retired-assets', 'page-plan', 'page-apply'}:
-        raise ValueError('invalid automatic collection scope')
-    if not isinstance(resume_run, str):
-        raise ValueError('resume_run must be a JSON string')
-    if scope not in {'page-plan', 'page-apply'}:
-        if resume_run:
-            raise ValueError('resume_run is only supported for exact page scopes')
-        return apply
-    if type(limit) is not int or limit != 0 or isolated_callback is not None:
-        raise ValueError('exact page scopes require limit=0 and no isolated callback')
-
+def _page_configuration(resume_run):
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
@@ -466,15 +499,20 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
                         parse_constant=invalid_constant)
     if not isinstance(config, dict):
         raise ValueError('page configuration must be a JSON object')
-    if scope == 'page-plan':
-        if set(config) != {'paths'}:
-            raise ValueError('page-plan requires exactly paths')
-        try:
-            from .reader_page_delete import validate_paths
-        except ImportError:
-            from reader_page_delete import validate_paths
-        validate_paths(config['paths'])
-        return False
+    return config
+
+
+def _validate_page_plan(config):
+    if set(config) != {'paths'}:
+        raise ValueError('page-plan requires exactly paths')
+    try:
+        from .reader_page_delete import validate_paths
+    except ImportError:
+        from reader_page_delete import validate_paths
+    validate_paths(config['paths'])
+
+
+def _validate_page_apply(config, apply):
     if set(config) != {'plan_run', 'plan_sha256', 'external_writers_stopped'}:
         raise ValueError('page-apply requires exactly plan_run, plan_sha256 and external_writers_stopped')
     plan_run = config['plan_run']
@@ -483,25 +521,30 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
             or not re.fullmatch(r'[0-9a-f]{64}', config['plan_sha256'])
             or config['external_writers_stopped'] is not True or apply is not True):
         raise ValueError('page-apply requires a positive plan run, SHA256, stopped writers and apply=true')
+
+
+def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
+    """Reject malformed exact requests before recovery or producer isolation."""
+    if scope not in {'unreferenced', 'retired-assets', 'page-plan', 'page-apply'}:
+        raise ValueError('invalid automatic collection scope')
+    if not isinstance(resume_run, str):
+        raise ValueError('resume_run must be a JSON string')
+    if scope not in {'page-plan', 'page-apply'}:
+        if resume_run:
+            raise ValueError('resume_run is only supported for exact page scopes')
+        return apply
+    if type(limit) is not int or limit != 0 or isolated_callback is not None:
+        raise ValueError('exact page scopes require limit=0 and no isolated callback')
+    config = _page_configuration(resume_run)
+    if scope == 'page-plan':
+        _validate_page_plan(config)
+        return False
+    _validate_page_apply(config, apply)
     return True
 
 
-def run(path, *, limit=0, apply=None, scope='unreferenced', resume_run='', isolated_callback=None,
-        suppress_resume_dispatch=False, preserve_queued_runs=False, require_callback_commit=False,
-        allow_staged_handoff=False, scheduled=False):
-    if apply is None:
-        apply = not scheduled
-    if scheduled:
-        if (scope != 'unreferenced' or limit != 0 or resume_run or type(apply) is not bool
-                or isolated_callback is not None):
-            raise ValueError('scheduled collection does not accept manual scope, limit, callback or resume overrides')
-        scope = 'retired-assets'  # limit=0 means all eligible objects; delete requests remain batched.
-    apply = validate_collection(scope, resume_run, limit=limit, apply=apply,
-                                isolated_callback=isolated_callback)
-    central = load_config()["publisher_repository"]
-    recover(path)
-    if path.exists() and not json.loads(path.read_text()).get("restored"):
-        raise RuntimeError("unfinished maintenance journal requires restoration first")
+def _new_maintenance_state(*, scope, limit, apply, resume_run, scheduled, isolated_callback,
+                           require_callback_commit, suppress_resume_dispatch):
     state = {"version": 1, "kind": "reader-maintenance-journal", "repositories": {},
              "maintenance_id": uuid.uuid4().hex, "started_at": datetime.now(timezone.utc).isoformat()}
     if isolated_callback is None:
@@ -528,166 +571,214 @@ def run(path, *, limit=0, apply=None, scope='unreferenced', resume_run='', isola
         # restore workflow states without starting new OCR admission tasks.
         state['resumption_dispatches'] = {'pdf-lane-watchdog.yml': 'suppressed',
                                           'reader-v3-publish.yml': 'suppressed'}
+    return state, original_scope
+
+
+def _cancel_queued_task(path, state, repo, record, task):
+    if not producer_path(task['path']) or task['status'] != 'queued':
+        return
+    record['cancelled'].append({'id': task['id']})
+    journal(path, state)
+    try:
+        api(repo, f"actions/runs/{task['id']}/cancel", method='POST')
+    except RuntimeError as error:
+        attempt = api(repo, f"actions/runs/{task['id']}/attempts/{task.get('run_attempt', 1)}")
+        if attempt.get('status') == 'completed':
+            return
+        # GitHub can reject cancellation before the scheduler admits a run.
+        # The fence decides whether that old run has any executable job.
+        if getattr(error, 'status', None) == 409:
+            record['cancelled'][-1]['cancel_deferred'] = True
+            journal(path, state)
+            return
+        raise
+
+
+def _pause_producers(path, state, central, preserve_queued_runs):
+    # Preflight every credential and inventory before the first disable.
+    inventory = preflight()
+    if 'producer_scope' in state:
+        validate_journal_binding({**state, 'repositories': inventory},
+                                 expected=journal_binding(config=load_config()))
+        state['producer_scope_inventory_validated'] = True
+        journal(path, state)
+    for repo, record in inventory.items():
+        state['repositories'][repo] = record
+        journal(path, state)
+        for workflow in record['workflows']:
+            if workflow['state'] == 'active':
+                workflow_state(repo, workflow, False)
+        # Queued work that is preserved must still pass the independent fence.
+        for status in (() if preserve_queued_runs else ACTIVE):
+            for task in pages(repo, f'actions/runs?status={status}', 'workflow_runs'):
+                _cancel_queued_task(path, state, repo, record, task)
+        if repo != central and record['permission'].get('enabled'):
+            # Record recovery intent before an ambiguously successful PUT.
+            record['permission_changed'] = True
+            journal(path, state)
+            disable_actions(repo, record)
+            journal(path, state)
+
+
+def _wait_for_producer_drain(state):
+    deadline = time.monotonic() + 3600
+    while True:
+        active = []
+        for repo in state['repositories']:
+            active.extend(task for status in ('in_progress', 'waiting', 'requested')
+                for task in pages(repo, f'actions/runs?status={status}', 'workflow_runs')
+                if producer_path(task['path']))
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('producer drain deadline exceeded')
+        time.sleep(30)
+
+
+def _staged_handoff_ready(state):
+    return (state.get('callback_recovery_required') is True
+            and state.get('callback_handoff_ready') is True
+            and state.get('callback_handoff_owner_run_id') == state.get('callback_owner_run_id')
+            and state.get('callback_handoff_stage') == 'references-retired')
+
+
+def _check_callback_commit(path, state, outcome, allow_staged_handoff):
+    handed_off = (allow_staged_handoff and _staged_handoff_ready(state)
+                  and isinstance(outcome, dict) and outcome.get('handoff_complete') is True
+                  and outcome.get('phase') == 'handoff-complete')
+    if not handed_off and (not state.get('callback_committed') or state.get('callback_recovery_required')):
+        state['callback_recovery_required'] = True
+        journal(path, state)
+        raise RuntimeError('callback requires recovery; keep producers isolated')
+    return handed_off
+
+
+def _run_isolated_callback(path, state, callback, original_scope, require_commit, allow_staged_handoff):
+    # Callbacks own their receipts and must pass the independent producer fence.
+    try:
+        outcome = callback(state)
+        if original_scope is not None:
+            validate_journal_binding(state, expected=original_scope)
+    except Exception:
+        if require_commit and state.get('callback_mutation_started'):
+            state['callback_recovery_required'] = True
+            if original_scope is not None:
+                state['producer_scope'] = copy.deepcopy(original_scope)
+            journal(path, state)
+        raise
+    if require_commit and state.get('callback_mutation_started'):
+        return outcome, _check_callback_commit(path, state, outcome, allow_staged_handoff)
+    return outcome, False
+
+
+def _wait_for_collector(path, state, central, identifier):
+    deadline = time.monotonic() + 360 * 60
+    while True:
+        runs = pages(central, _COLLECTOR_RUNS, 'workflow_runs')
+        matching = [task for task in runs if identifier in task.get('display_title', '')]
+        if matching:
+            task = matching[0]
+            if state.get('collector_run_id') != task['id']:
+                state['collector_run_id'] = task['id']
+                journal(path, state)
+            if task['status'] == 'completed':
+                if task['conclusion'] != 'success':
+                    raise RuntimeError('collector failed; restoring producers')
+                state['collected'] = True
+                journal(path, state)
+                return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('collector deadline exceeded')
+        time.sleep(30)
+
+
+def _dispatch_collection(path, state, central):
+    # Require the separate CHM terminal marker inside the producer window.
+    try:
+        from . import reader_gc_chm_window
+    except ImportError:
+        import reader_gc_chm_window
+    store = durable_store()
+    if store is None:
+        raise RuntimeError('automatic collection requires a durable CHM guard')
+    reader_gc_chm_window.require_clear(store)
+    identifier = state['maintenance_id']
+    state['dispatch_requested'] = True
+    journal(path, state)
+    api(central, 'actions/workflows/reader-gc-collect.yml/dispatches', method='POST', body={
+        'ref': 'main', 'inputs': state['collector_inputs']})
+    _wait_for_collector(path, state, central, identifier)
+
+
+def _stop_collector(path, state, central):
+    if state.get('dispatch_requested') and not state.get('collector_run_id'):
+        _find_dispatched_collector(path, state, central,
+            'collector dispatch outcome unknown; recover journal before restoring producers')
+    if not state.get('collector_run_id'):
+        return
+    task = api(central, f"actions/runs/{state['collector_run_id']}")
+    if task['status'] == 'completed':
+        return
+    api(central, f"actions/runs/{task['id']}/cancel", method='POST')
+    deadline = time.monotonic() + 600
+    while api(central, f"actions/runs/{task['id']}")['status'] != 'completed':
+        if time.monotonic() >= deadline:
+            raise RuntimeError('collector still running; keep producers isolated and recover journal')
+        time.sleep(10)
+
+
+def _finish_window(path, state, central, original_scope, *, callback_handed_off,
+                   require_callback_commit, allow_staged_handoff):
+    if original_scope is not None:
+        # Preserve the captured scope even if a callback changed the journal.
+        state['producer_scope'] = copy.deepcopy(original_scope)
+    if (callback_handed_off and allow_staged_handoff and state.get('callback_mutation_started')
+            and not state.get('callback_committed') and _staged_handoff_ready(state)):
+        journal(path, state)
+        return
+    if require_callback_commit and state.get('callback_mutation_started') and not state.get('callback_committed'):
+        state['callback_recovery_required'] = True
+        journal(path, state)
+        raise RuntimeError('callback requires recovery; producers remain isolated')
+    _stop_collector(path, state, central)
+    restore(path)
+
+
+def run(path, *, limit=0, apply=None, scope='unreferenced', resume_run='', isolated_callback=None,
+        suppress_resume_dispatch=False, preserve_queued_runs=False, require_callback_commit=False,
+        allow_staged_handoff=False, scheduled=False):
+    if apply is None:
+        apply = not scheduled
+    if scheduled:
+        if (scope != 'unreferenced' or limit != 0 or resume_run or type(apply) is not bool
+                or isolated_callback is not None):
+            raise ValueError('scheduled collection does not accept manual scope, limit, callback or resume overrides')
+        scope = 'retired-assets'  # limit=0 means all eligible objects; delete requests remain batched.
+    apply = validate_collection(scope, resume_run, limit=limit, apply=apply,
+                                isolated_callback=isolated_callback)
+    central = load_config()['publisher_repository']
+    recover(path)
+    if path.exists() and not json.loads(path.read_text()).get('restored'):
+        raise RuntimeError('unfinished maintenance journal requires restoration first')
+    state, original_scope = _new_maintenance_state(scope=scope, limit=limit, apply=apply, resume_run=resume_run,
+        scheduled=scheduled, isolated_callback=isolated_callback, require_callback_commit=require_callback_commit,
+        suppress_resume_dispatch=suppress_resume_dispatch)
     journal(path, state)
     callback_handed_off = False
     try:
-        # A read-only preflight checks every credential and inventory before the
-        # first disable. A missing worker token must fail here, not mid-isolation.
-        inventory = preflight()
-        if 'producer_scope' in state:
-            # Bind the planned inventory before disabling the first workflow;
-            # incomplete credential preflight must not create a v2 transition.
-            validate_journal_binding({**state, 'repositories': inventory},
-                                     expected=journal_binding(config=load_config()))
-            state['producer_scope_inventory_validated'] = True
-            journal(path, state)
-        for repo, record in inventory.items():
-            state["repositories"][repo] = record
-            journal(path, state)
-            for workflow in record["workflows"]:
-                if workflow["state"] == "active":
-                    workflow_state(repo, workflow, False)
-            # When requested, leave queued work intact. The independent fence
-            # must still prove it cannot execute in this isolation window.
-            for status in (() if preserve_queued_runs else ACTIVE):
-                for task in pages(repo, f"actions/runs?status={status}", "workflow_runs"):
-                    if not producer_path(task["path"]) or task["status"] != "queued":
-                        continue
-                    record["cancelled"].append({"id": task["id"]})
-                    journal(path, state)
-                    try:
-                        api(repo, f"actions/runs/{task['id']}/cancel", method="POST")
-                    except RuntimeError as error:
-                        attempt = api(repo, f"actions/runs/{task['id']}/attempts/{task.get('run_attempt', 1)}")
-                        if attempt.get("status") == "completed":
-                            continue
-                        # GitHub rejects cancellation of a run that its
-                        # scheduler has not admitted yet (409). The fence
-                        # decides whether that old run has any executable job.
-                        if getattr(error, "status", None) == 409:
-                            record["cancelled"][-1]["cancel_deferred"] = True
-                            journal(path, state)
-                            continue
-                        raise
-            if repo != central and record["permission"].get("enabled"):
-                # Record recovery intent before the mutation, including an
-                # ambiguous successful PUT followed by a killed runner.
-                record['permission_changed'] = True
-                journal(path, state)
-                disable_actions(repo, record)
-                journal(path, state)
-        deadline = time.monotonic() + 3600
-        while True:
-            active = []
-            for repo in state["repositories"]:
-                active.extend(task for status in ("in_progress", "waiting", "requested")
-                    for task in pages(repo, f"actions/runs?status={status}", "workflow_runs")
-                    if producer_path(task["path"]))
-            if not active:
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError("producer drain deadline exceeded")
-            time.sleep(30)
+        _pause_producers(path, state, central, preserve_queued_runs)
+        _wait_for_producer_drain(state)
         if isolated_callback is not None:
-            # Explicit bounded operations may use the same fully drained
-            # producer window. They own their own preflight/receipts and must
-            # still pass GitHubProducerFence before any destructive operation.
-            try:
-                outcome = isolated_callback(state)
-                if original_scope is not None:
-                    validate_journal_binding(state, expected=original_scope)
-            except Exception:
-                if require_callback_commit and state.get('callback_mutation_started'):
-                    state['callback_recovery_required'] = True
-                    if original_scope is not None:
-                        state['producer_scope'] = copy.deepcopy(original_scope)
-                    journal(path, state)
-                raise
-            if require_callback_commit and state.get('callback_mutation_started'):
-                handed_off = (allow_staged_handoff and state.get('callback_recovery_required') is True
-                              and state.get('callback_handoff_ready') is True
-                              and state.get('callback_handoff_owner_run_id') == state.get('callback_owner_run_id')
-                              and state.get('callback_handoff_stage') == 'references-retired'
-                              and isinstance(outcome, dict) and outcome.get('handoff_complete') is True
-                              and outcome.get('phase') == 'handoff-complete')
-                callback_handed_off = handed_off
-                if not handed_off and (not state.get('callback_committed') or state.get('callback_recovery_required')):
-                    state['callback_recovery_required'] = True
-                    journal(path, state)
-                    raise RuntimeError('callback requires recovery; keep producers isolated')
+            outcome, callback_handed_off = _run_isolated_callback(path, state, isolated_callback, original_scope,
+                                                                 require_callback_commit, allow_staged_handoff)
             return outcome
-        # The credential preflight alone is not an authorization to schedule a
-        # collector. In particular, the known CHM transaction must have its
-        # separate terminal marker before maintenance can dispatch GC. Keeping
-        # this barrier inside the producer window also prevents scheduled
-        # maintenance racing ahead of a pending marker proof.
-        try:
-            from . import reader_gc_chm_window
-        except ImportError:
-            import reader_gc_chm_window
-        store = durable_store()
-        if store is None:
-            raise RuntimeError('automatic collection requires a durable CHM guard')
-        reader_gc_chm_window.require_clear(store)
-        identifier = state["maintenance_id"]
-        state["dispatch_requested"] = True
-        journal(path, state)
-        api(central, "actions/workflows/reader-gc-collect.yml/dispatches", method="POST", body={
-            "ref": "main", "inputs": state['collector_inputs']})
-        deadline = time.monotonic() + 360 * 60
-        while True:
-            runs = pages(central, "actions/workflows/reader-gc-collect.yml/runs", "workflow_runs")
-            matching = [task for task in runs if identifier in task.get("display_title", "")]
-            if matching:
-                task = matching[0]
-                if state.get("collector_run_id") != task["id"]:
-                    state["collector_run_id"] = task["id"]
-                    journal(path, state)
-                if task["status"] == "completed":
-                    if task["conclusion"] != "success":
-                        raise RuntimeError("collector failed; restoring producers")
-                    state["collected"] = True
-                    journal(path, state)
-                    break
-            if time.monotonic() >= deadline:
-                raise RuntimeError("collector deadline exceeded")
-            time.sleep(30)
+        _dispatch_collection(path, state, central)
     finally:
-        if original_scope is not None:
-            # Preserve the captured identity even if a callback tampers with
-            # the mutable state before failing; never adopt its replacement.
-            state['producer_scope'] = copy.deepcopy(original_scope)
-        if (callback_handed_off and allow_staged_handoff and state.get('callback_mutation_started') and not state.get('callback_committed')
-                and state.get('callback_recovery_required') is True and state.get('callback_handoff_ready') is True
-                and state.get('callback_handoff_owner_run_id') == state.get('callback_owner_run_id')
-                and state.get('callback_handoff_stage') == 'references-retired'):
-            journal(path, state)
-        else:
-            if require_callback_commit and state.get('callback_mutation_started') and not state.get('callback_committed'):
-                state['callback_recovery_required'] = True
-                journal(path, state)
-                raise RuntimeError('callback requires recovery; producers remain isolated')
-            if state.get("dispatch_requested") and not state.get("collector_run_id"):
-                matching = [task for task in pages(central,
-                    "actions/workflows/reader-gc-collect.yml/runs", "workflow_runs")
-                    if state["maintenance_id"] in task.get("display_title", "")]
-                if not matching:
-                    raise RuntimeError("collector dispatch outcome unknown; recover journal before restoring producers")
-                state["collector_run_id"] = matching[0]["id"]
-                journal(path, state)
-            if state.get("collector_run_id"):
-                task = api(central, f"actions/runs/{state['collector_run_id']}")
-                if task["status"] != "completed":
-                    api(central, f"actions/runs/{task['id']}/cancel", method="POST")
-                    deadline = time.monotonic() + 600
-                    while api(central, f"actions/runs/{task['id']}")["status"] != "completed":
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError("collector still running; keep producers isolated and recover journal")
-                        time.sleep(10)
-            restore(path)
+        _finish_window(path, state, central, original_scope, callback_handed_off=callback_handed_off,
+                       require_callback_commit=require_callback_commit, allow_staged_handoff=allow_staged_handoff)
 
 
-if __name__ == "__main__":
+def _parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["run", "restore", "preflight"])
     parser.add_argument("--journal", type=Path, required=True)
@@ -712,6 +803,11 @@ if __name__ == "__main__":
         parser.error('--scheduled requires run')
     if arguments.scheduled_apply and (not arguments.scheduled or arguments.plan_only):
         parser.error('--scheduled-apply requires --scheduled and cannot be combined with --plan-only')
+    return arguments
+
+
+if __name__ == '__main__':
+    arguments = _parse_arguments()
     if arguments.operation == "preflight":
         inventory = preflight()
         journal(arguments.journal, {"preflight_only": True, "repositories": inventory,

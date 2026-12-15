@@ -127,12 +127,7 @@ def validate_processing_handoff(record: dict, result: dict) -> None:
             raise ValueError("processing root does not belong to the published result")
 
 
-def processing_handoffs(results, generation, read, retired=None, absent=frozenset(), retired_many=None):
-    """Validate every owner before batching releases; never release foreign roots.
-
-    ``retired`` may independently verify a missing, historically retired path;
-    missing records still fail closed unless that exact proof is supplied.
-    """
+def _processing_owners(results):
     owners = {}
     for result in results:
         for path in result.get("processing_roots", []):
@@ -140,6 +135,45 @@ def processing_handoffs(results, generation, read, retired=None, absent=frozense
                     or any(part in {"", ".", ".."} for part in path.split("/"))):
                 raise ValueError("invalid processing root path")
             owners.setdefault(path, []).append(result)
+    return owners
+
+
+def _release_processing_handoff(updates, path, record, results, generation):
+    if not isinstance(record, dict):
+        raise ValueError('invalid processing record')
+    for result in results:
+        validate_processing_handoff(record, result)
+    released = release_processing(record, generation)
+    if released != record:
+        try:
+            from . import reader_gc_retirement as retirement
+        except ImportError:
+            import reader_gc_retirement as retirement
+        hint = retirement.handoff(record, generation)
+        if hint:
+            updates[hint[0]] = hint[1]
+        updates[path] = released
+
+
+def _validate_retired_processing_records(recovered, absent, owners):
+    if not isinstance(recovered, dict) or not recovered.keys() <= absent:
+        raise ValueError('invalid archived processing protections')
+    for path, record in recovered.items():
+        if not isinstance(record, dict) or record.get('status') != 'released':
+            raise ValueError('archived processing protection is not a released record')
+        for result in owners[path]:
+            validate_processing_handoff(record, result)
+        # The source record is virtual and already released. It is never
+        # written back, nor is its original generation rewritten.
+
+
+def processing_handoffs(results, generation, read, retired=None, absent=frozenset(), retired_many=None):
+    """Validate every owner before batching releases; never release foreign roots.
+
+    ``retired`` may independently verify a missing, historically retired path;
+    missing records still fail closed unless that exact proof is supplied.
+    """
+    owners = _processing_owners(results)
     paths = sorted(owners)
     updates = {}
     missing = object()
@@ -164,31 +198,10 @@ def processing_handoffs(results, generation, read, retired=None, absent=frozense
     for path, record in zip(paths, ordered_reads(inspect, paths)):
         if record is missing:
             continue
-        if not isinstance(record, dict):
-            raise ValueError('invalid processing record')
-        for result in owners[path]:
-            validate_processing_handoff(record, result)
-        released = release_processing(record, generation)
-        if released != record:
-            try:
-                from . import reader_gc_retirement as retirement
-            except ImportError:
-                import reader_gc_retirement as retirement
-            hint = retirement.handoff(record, generation)
-            if hint:
-                updates[hint[0]] = hint[1]
-            updates[path] = released
+        _release_processing_handoff(updates, path, record, owners[path], generation)
     if retired_many is not None:
         recovered = retired_many(absent, owners) or {}
-        if not isinstance(recovered, dict) or not recovered.keys() <= absent:
-            raise ValueError('invalid archived processing protections')
-        for path, record in recovered.items():
-            if not isinstance(record, dict) or record.get('status') != 'released':
-                raise ValueError('archived processing protection is not a released record')
-            for result in owners[path]:
-                validate_processing_handoff(record, result)
-            # The source record is virtual and already released. It is never
-            # written back, nor is its original generation rewritten.
+        _validate_retired_processing_records(recovered, absent, owners)
     return updates
 
 
@@ -202,6 +215,44 @@ def _generation_id(payload: dict, parent: str | None) -> str:
     return hashlib.sha256(material.encode()).hexdigest()[:32]
 
 
+def _parent_catalog(parent: dict) -> dict:
+    if parent.get("version") != CATALOG_VERSION or not isinstance(parent.get("generations"), dict):
+        raise ValueError("invalid Reader catalog")
+    catalog = {"version": CATALOG_VERSION, "kind": "reader-catalog",
+               "current": parent.get("current"),
+               "generations": dict(parent.get("generations") or {})}
+    if parent.get("retired_generations"):
+        catalog["retired_generations"] = dict(parent["retired_generations"])
+    return catalog
+
+
+def _catalog_signature(sidecar: dict, references: list[dict] | None):
+    refs = sidecar_references(sidecar) if references is None else references
+    normalized = sorted({(item["bucket"], item["path"]) for item in refs})
+    digest = hashlib.sha256(json.dumps(sidecar, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")).encode()).hexdigest()
+    signature = _generation_id({"sidecar_sha256": digest, "references": normalized}, None)
+    return normalized, digest, signature
+
+
+def _catalog_entry(generation, signature, digest, parent_id, timestamp, normalized):
+    entry = {"generation": generation, "status": "current", "published_at": timestamp,
+             "signature": signature, "sidecar_sha256": digest,
+             "parent_generation": parent_id,
+             "references": normalized,
+             "acks": {"hf": False, "pages": False}}
+    entry["references"] = [{"bucket": bucket, "path": path} for bucket, path in entry["references"]]
+    return entry
+
+
+def _supersede_previous_generation(catalog: dict, previous, timestamp: str) -> None:
+    if isinstance(previous, dict) and previous.get("generation") in catalog["generations"]:
+        old = dict(catalog["generations"][previous["generation"]])
+        old["status"] = "superseded"
+        old["superseded_at"] = timestamp
+        catalog["generations"][previous["generation"]] = old
+
+
 def catalog_generation(sidecar: dict, parent: dict | None = None,
                        references: list[dict] | None = None,
                        now: str | None = None) -> tuple[dict, str]:
@@ -209,37 +260,18 @@ def catalog_generation(sidecar: dict, parent: dict | None = None,
         raise ValueError("invalid sidecar for catalog generation")
     catalog = empty_catalog()
     if parent:
-        if parent.get("version") != CATALOG_VERSION or not isinstance(parent.get("generations"), dict):
-            raise ValueError("invalid Reader catalog")
-        catalog = {"version": CATALOG_VERSION, "kind": "reader-catalog",
-                   "current": parent.get("current"),
-                   "generations": dict(parent.get("generations") or {})}
-        if parent.get("retired_generations"):
-            catalog["retired_generations"] = dict(parent["retired_generations"])
+        catalog = _parent_catalog(parent)
     previous = catalog.get("current") or {}
     parent_id = previous.get("generation") if isinstance(previous, dict) else None
     catalog = compact_catalog(catalog, parent_id, now, 0)
-    refs = sidecar_references(sidecar) if references is None else references
-    normalized = sorted({(item["bucket"], item["path"]) for item in refs})
-    digest = hashlib.sha256(json.dumps(sidecar, ensure_ascii=False, sort_keys=True,
-                                      separators=(",", ":")).encode()).hexdigest()
-    signature = _generation_id({"sidecar_sha256": digest, "references": normalized}, None)
+    normalized, digest, signature = _catalog_signature(sidecar, references)
     prior = catalog["generations"].get(parent_id, {})
     if prior.get("signature") == signature:
         return catalog, parent_id
     generation = _generation_id({"signature": signature}, parent_id)
     timestamp = now or now_iso()
-    entry = {"generation": generation, "status": "current", "published_at": timestamp,
-             "signature": signature, "sidecar_sha256": digest,
-             "parent_generation": parent_id,
-             "references": normalized,
-             "acks": {"hf": False, "pages": False}}
-    entry["references"] = [{"bucket": bucket, "path": path} for bucket, path in entry["references"]]
-    if isinstance(previous, dict) and previous.get("generation") in catalog["generations"]:
-        old = dict(catalog["generations"][previous["generation"]])
-        old["status"] = "superseded"
-        old["superseded_at"] = timestamp
-        catalog["generations"][previous["generation"]] = old
+    entry = _catalog_entry(generation, signature, digest, parent_id, timestamp, normalized)
+    _supersede_previous_generation(catalog, previous, timestamp)
     catalog["generations"][generation] = entry
     catalog["current"] = {"generation": generation, "published_at": timestamp}
     return catalog, generation

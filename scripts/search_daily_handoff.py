@@ -23,32 +23,52 @@ except ImportError:
     from reader_bucket_store import HubBucketStore
 
 
-def inspect(candidate: str, *, hub, session, api, store, get, revision) -> dict:
+def _load_journal(store):
     before = tx.load(store)
     if before is not None:
         tx.audit_history(store, before)
         if before.record['state'] not in {'complete', 'rolled-back'}:
             raise ValueError('search journal has unfinished work; inspect before staging handoff')
-    checked = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get, revision=revision)
-    after = tx.load(store)
+    return before
+
+
+def _verify_journal_presence(before, after):
     if (before is None) != (after is None):
         raise ValueError('search journal changed during candidate handoff')
-    pointer = tx.decode_pointer(store.read_pointer())
+
+
+def _verify_parent_pointer(pointer, checked):
     if pointer['desired'] != checked['parent'] or pointer['transition'] != checked['parent_transition']:
         raise ValueError('search pointer changed during candidate handoff')
+
+
+def _verify_journal_unchanged(store, before, after):
+    if before.head_raw != after.head_raw or before.etag != after.etag:
+        raise ValueError('search journal changed during candidate handoff')
+    tx.audit_history(store, after)
+
+
+def _verify_terminal_pointer(pointer, checked, record):
+    expected = record['candidate'] if record['state'] == 'complete' else record['parent_pointer']['desired']
+    if pointer['desired'] != expected or pointer['desired'] != checked['parent']:
+        raise ValueError('search journal terminal generation does not match parent pointer')
+    if record['state'] == 'complete' and (pointer['transition'] != record['transition']
+            or pointer['previous'] != record['parent_pointer']['desired']):
+        raise ValueError('completed journal does not match parent pointer identity')
+    if record['state'] == 'rolled-back' and pointer != record['parent_pointer']:
+        raise ValueError('rolled-back journal does not match parent pointer identity')
+
+
+def inspect(candidate: str, *, hub, session, api, store, get, revision) -> dict:
+    before = _load_journal(store)
+    checked = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get, revision=revision)
+    after = tx.load(store)
+    _verify_journal_presence(before, after)
+    pointer = tx.decode_pointer(store.read_pointer())
+    _verify_parent_pointer(pointer, checked)
     if before is not None:
-        if before.head_raw != after.head_raw or before.etag != after.etag:
-            raise ValueError('search journal changed during candidate handoff')
-        tx.audit_history(store, after)
-        record = after.record
-        expected = record['candidate'] if record['state'] == 'complete' else record['parent_pointer']['desired']
-        if pointer['desired'] != expected or pointer['desired'] != checked['parent']:
-            raise ValueError('search journal terminal generation does not match parent pointer')
-        if record['state'] == 'complete' and (pointer['transition'] != record['transition']
-                or pointer['previous'] != record['parent_pointer']['desired']):
-            raise ValueError('completed journal does not match parent pointer identity')
-        if record['state'] == 'rolled-back' and pointer != record['parent_pointer']:
-            raise ValueError('rolled-back journal does not match parent pointer identity')
+        _verify_journal_unchanged(store, before, after)
+        _verify_terminal_pointer(pointer, checked, after.record)
     return {'version': 1, 'kind': 'search-daily-candidate-handoff', 'candidate': candidate,
             'parent': checked['parent'], 'parent_transition': checked['parent_transition'],
             'candidate_records': checked['candidate_records'], 'candidate_objects_verified': checked['candidate_objects_verified'],

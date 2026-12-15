@@ -24,7 +24,7 @@ MAX_SAMPLE_BYTES = 128 * 1024 * 1024
 MAX_FULL = 4
 
 
-def _metadata(entry, obj) -> dict:
+def _manifest_identity(entry):
     path = entry.get('path')
     digest, size = entry.get('sha256'), entry.get('bytes')
     if (not isinstance(path, str) or not re.fullmatch(r'archives(?:[0-9]|[12][0-9]|3[01])/[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,12}', path)
@@ -32,6 +32,11 @@ def _metadata(entry, obj) -> dict:
             or type(size) is not int or size <= 0 or path.split('/')[-1].split('.')[0] != digest
             or path.split('/')[1] != digest[:2]):
         raise ValueError('invalid BHA source mirror manifest identity')
+    return path, digest, size
+
+
+def _metadata(entry, obj) -> dict:
+    path, digest, size = _manifest_identity(entry)
     lfs = getattr(obj, 'lfs', None)
     if (getattr(obj, 'path', None) != path or getattr(obj, 'size', None) != size or lfs is None
             or getattr(lfs, 'sha256', None) != digest or getattr(lfs, 'size', None) != size):
@@ -51,11 +56,7 @@ def _fetch(url: str, expected: int) -> bytes:
     return raw
 
 
-def inspect(api, *, archive: int, revision: str, manifest: dict, full_limit: int = 1, fetch=_fetch) -> dict:
-    if (type(archive) is not int or not 0 <= archive <= 31 or not isinstance(revision, str)
-            or not re.fullmatch(r'[0-9a-f]{40}', revision) or type(full_limit) is not int
-            or not 0 <= full_limit <= MAX_FULL):
-        raise ValueError('invalid bounded BHA mirror inspection scope')
+def _selected_entries(manifest, archive):
     files = manifest.get('files') if isinstance(manifest, dict) and manifest.get('version') == 1 else None
     if not isinstance(files, dict):
         raise TypeError('invalid BHA mirror manifest')
@@ -68,16 +69,20 @@ def inspect(api, *, archive: int, revision: str, manifest: dict, full_limit: int
         if path in by_path and by_path[path] != entry:
             raise ValueError('BHA mirror manifest has conflicting object paths')
         by_path[path] = entry
-    paths = sorted(by_path)
-    if len(paths) > 10000:
-        raise ValueError('BHA mirror inspection exceeds object count limit')
+    return by_path
+
+
+def _metadata_rows(api, revision, by_path, paths):
     found = api.get_paths_info(source.DATASET, paths, repo_type='dataset', revision=revision, expand=True)
     if not isinstance(found, list) or len(found) != len(paths):
         raise ValueError('BHA mirror object metadata is incomplete')
     actual = {getattr(item, 'path', None): item for item in found}
     if set(actual) != set(paths):
         raise ValueError('BHA mirror object paths differ from the manifest')
-    rows = [_metadata(by_path[path], actual[path]) for path in paths]
+    return [_metadata(by_path[path], actual[path]) for path in paths]
+
+
+def _verify_full_samples(rows, revision, full_limit, fetch):
     eligible = [row for row in rows if row['bytes'] <= MAX_SAMPLE_BYTES]
     full = []
     for row in eligible[:full_limit]:
@@ -86,6 +91,20 @@ def inspect(api, *, archive: int, revision: str, manifest: dict, full_limit: int
         if len(data) != row['bytes'] or hashlib.sha256(data).hexdigest() != row['sha256']:
             raise ValueError('BHA mirror fully downloaded bytes differ from manifest')
         full.append(row['path'])
+    return full
+
+
+def inspect(api, *, archive: int, revision: str, manifest: dict, full_limit: int = 1, fetch=_fetch) -> dict:
+    if (type(archive) is not int or not 0 <= archive <= 31 or not isinstance(revision, str)
+            or not re.fullmatch(r'[0-9a-f]{40}', revision) or type(full_limit) is not int
+            or not 0 <= full_limit <= MAX_FULL):
+        raise ValueError('invalid bounded BHA mirror inspection scope')
+    by_path = _selected_entries(manifest, archive)
+    paths = sorted(by_path)
+    if len(paths) > 10000:
+        raise ValueError('BHA mirror inspection exceeds object count limit')
+    rows = _metadata_rows(api, revision, by_path, paths)
+    full = _verify_full_samples(rows, revision, full_limit, fetch)
     if len(full) < min(full_limit, len(paths)):
         raise ValueError('not enough bounded BHA mirror objects for requested full verification')
     if api.repo_info(source.DATASET, repo_type='dataset').sha != revision:

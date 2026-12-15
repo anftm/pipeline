@@ -188,6 +188,48 @@ class ThresholdBuildTests(unittest.TestCase):
             subject.verify_completion(decision,root)
             decision['blocked_formats']=['pdf']
             with self.assertRaisesRegex(ValueError,'blocked=pdf'):subject.verify_completion(decision,root)
+    def test_policy_deferred_profile_upgrades_are_distinct_from_other_blockers(self):
+        value = summary({'epub': 10, 'jpg': 10, 'mp3': 0})
+        epub = next(row for row in value['formats'] if row['extension'] == 'epub')
+        epub.update({'not_mapped': 0, 'profile_outdated': 10, 'definite_backlog': 10})
+        for extension in ('azw3', 'mobi'):
+            value['formats'].append({
+                'extension': extension, 'family': 'ebook', 'not_mapped': 0,
+                'source_content_changed': 0, 'profile_outdated': 12, 'definite_backlog': 12,
+                'threshold_exceeded': True, 'all_source_identities_checked': True,
+                'conversion_dependencies_checked': True, 'source_identity_unknown': 0,
+                'pending_shard_checkpoint': 0, 'recorded_failure_current': 0})
+        self.assertEqual(subject.decision(value), ['jpg'])
+        self.assertEqual(subject.blocked(value), ['azw3', 'epub', 'mobi'])
+        self.assertEqual(subject.policy_deferred_formats(value), ['azw3', 'epub', 'mobi'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = subject.write_decision(value, root / 'decision.json')
+            self.assertEqual(result['policy_deferred_formats'], ['azw3', 'epub', 'mobi'])
+            (root / 'jpg').mkdir()
+            (root / 'jpg/report.json').write_text(json.dumps({
+                'extension': 'jpg', 'remote_writes': 0,
+                'publication_ready': False, 'sources': [{'key': 'x'}]}))
+            with self.assertRaisesRegex(ValueError, 'blocked=azw3,epub,mobi'):
+                subject.verify_completion(result, root)
+            subject.verify_completion(result, root, allow_policy_deferred=True)
+            self.assertEqual(subject.main(['verify', '--decision', str(root / 'decision.json'),
+                                           '--output', str(root),
+                                           '--allow-policy-deferred-profile-upgrades']), 0)
+            other = summary({'epub': 10, 'jpg': 10, 'mp3': 0})
+            next(row for row in other['formats'] if row['extension'] == 'epub').update({
+                'not_mapped': 0, 'profile_outdated': 10, 'definite_backlog': 10,
+                'source_identity_unknown': 1})
+            other['formats'].append({'extension': 'pptx', 'threshold_exceeded': True})
+            blocked = subject.write_decision(other, root / 'other.json')
+            self.assertEqual(blocked['blocked_formats'], ['epub', 'pptx'])
+            self.assertEqual(blocked['policy_deferred_formats'], [])
+            with self.assertRaisesRegex(ValueError, 'blocked=epub,pptx'):
+                subject.verify_completion(blocked, root, allow_policy_deferred=True)
+            forged = dict(result, policy_deferred_formats=['jpg'])
+            with self.assertRaisesRegex(ValueError, 'invalid threshold completion decision'):
+                subject.verify_completion(forged, root)
+
     def test_workflow_converts_threshold_formats_without_secret_write_access(self):
         path=Path(__file__).resolve().parents[1]/'.github/workflows/reader-backlog-monitor.yml'
         flow=yaml.load(path.read_text(),Loader=yaml.BaseLoader)
@@ -200,6 +242,10 @@ class ThresholdBuildTests(unittest.TestCase):
             self.assertIn('reader_threshold_autobuild.py build',step['run'])
             self.assertNotIn('HF_S3_ACCESS_KEY_ID',step.get('env',{}))
         self.assertIn('verify',names['Verify every triggered format completed']['run'])
+        self.assertIn('--allow-policy-deferred-profile-upgrades',
+                      names['Verify every triggered format completed']['run'])
+        self.assertEqual(names['Inspect published sources and both Reader consumers']['env']
+                         ['READER_EBOOK_PROFILE_INVENTORY_ENABLED'], 'true')
         commands='\n'.join(x.get('run','') for x in steps)
         for forbidden in ('--apply','git push','workflow run','delete'):
             self.assertNotIn(forbidden,commands)

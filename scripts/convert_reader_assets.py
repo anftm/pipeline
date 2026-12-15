@@ -28,9 +28,10 @@ import zipfile
 import os
 import posixpath
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from lxml import html as lxml_html
@@ -124,6 +125,50 @@ ARTIFACT_LOCKS = {}
 ARTIFACT_LOCKS_GUARD = threading.Lock()
 
 
+def _write_source_response(response, target: Path, offset: int, digest, max_bytes: int) -> int:
+    resumed = bool(offset and response.status == 206)
+    if not offset and response.status == 206:
+        raise http.client.IncompleteRead(b"unexpected partial response")
+    if resumed:
+        content_range = response.headers.get("Content-Range", "")
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
+        if not match or int(match.group(1)) != offset:
+            target.unlink(missing_ok=True)
+            raise http.client.IncompleteRead(b"invalid Content-Range")
+        with target.open("rb") as existing:
+            while chunk := existing.read(1024 * 1024):
+                digest.update(chunk)
+    size = offset if resumed else 0
+    with target.open("ab" if resumed else "wb") as output:
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            if size > max_bytes:
+                raise RuntimeError("download exceeds size limit")
+            digest.update(chunk)
+            output.write(chunk)
+    return size
+
+
+def _download_retry_delay(error: urllib.error.HTTPError, attempt: int) -> int:
+    if error.code not in {408, 425, 429, 500, 502, 503, 504}:
+        return attempt + 1
+    retry_after = error.headers.get("Retry-After") if error.headers else None
+    if not retry_after:
+        details = error.read(8192).decode("utf-8", "replace")
+        match = re.search(r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s+seconds\b", details, re.I)
+        return max(1, min(300, int(float(match.group(1))))) if match else min(120, 2 ** attempt)
+    try:
+        return max(1, min(300, int(float(retry_after))))
+    except (TypeError, ValueError, OverflowError):
+        try:
+            parsed = parsedate_to_datetime(retry_after)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(1, min(300, int((parsed - datetime.now(timezone.utc)).total_seconds())))
+        except (TypeError, ValueError, OverflowError):
+            return attempt + 1
+
+
 def download_source(url: str, target: Path, *, max_bytes: int = MAX_SOURCE_BYTES) -> tuple[str, int]:
     # HF resolve URLs can briefly return 404 while a dataset revision is
     # propagating. Do not resume a stale partial file after that response.
@@ -134,35 +179,10 @@ def download_source(url: str, target: Path, *, max_bytes: int = MAX_SOURCE_BYTES
         if offset:
             headers["Range"] = f"bytes={offset}-"
         request = urllib.request.Request(url, headers=headers)
-        digest, size = hashlib.sha256(), 0
+        digest = hashlib.sha256()
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
-                resumed = bool(offset and response.status == 206)
-                if not offset and response.status == 206:
-                    raise http.client.IncompleteRead(b"unexpected partial response")
-                if resumed:
-                    content_range = response.headers.get("Content-Range", "")
-                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
-                    if not match or int(match.group(1)) != offset:
-                        target.unlink(missing_ok=True)
-                        raise http.client.IncompleteRead(b"invalid Content-Range")
-                if offset and not resumed:
-                    offset = 0
-                mode = "ab" if resumed else "wb"
-                if not resumed:
-                    digest = hashlib.sha256()
-                if resumed:
-                    with target.open("rb") as existing:
-                        while chunk := existing.read(1024 * 1024):
-                            digest.update(chunk)
-                    size = offset
-                with target.open(mode) as output:
-                    while chunk := response.read(1024 * 1024):
-                        size += len(chunk)
-                        if size > max_bytes:
-                            raise RuntimeError("download exceeds size limit")
-                        digest.update(chunk)
-                        output.write(chunk)
+                size = _write_source_response(response, target, offset, digest, max_bytes)
             return digest.hexdigest(), size
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -170,23 +190,7 @@ def download_source(url: str, target: Path, *, max_bytes: int = MAX_SOURCE_BYTES
             elif exc.code not in {408, 425, 429} and exc.code < 500:
                 raise
             error = exc
-            if exc.code in {408, 425, 429, 500, 502, 503, 504}:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                if retry_after:
-                    try:
-                        delay = max(1, min(300, int(float(retry_after))))
-                    except (TypeError, ValueError, OverflowError):
-                        try:
-                            parsed = parsedate_to_datetime(retry_after)
-                            if parsed.tzinfo is None:
-                                parsed = parsed.replace(tzinfo=timezone.utc)
-                            delay = max(1, min(300, int((parsed - datetime.now(timezone.utc)).total_seconds())))
-                        except (TypeError, ValueError, OverflowError):
-                            pass
-                else:
-                    details = exc.read(8192).decode("utf-8", "replace")
-                    match = re.search(r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s+seconds\b", details, re.I)
-                    delay = max(1, min(300, int(float(match.group(1))))) if match else min(120, 2 ** attempt)
+            delay = _download_retry_delay(exc, attempt)
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
             error = exc
         if attempt == 4:
@@ -223,6 +227,10 @@ def decode_html_source(source: Path) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    return _decode_legacy_html(data, declared)
+
+
+def _decode_legacy_html(data: bytes, declared: str | None) -> str:
     candidates = [encoding for encoding in (declared, "gb18030", "big5",
                   "shift-jis", "euc-kr", "latin-1") if encoding]
     best_text, best_score = "", float("-inf")
@@ -260,21 +268,25 @@ def expand_document_writes(document: str) -> tuple[str, bool]:
                 return left + right
         return None
 
-    output = []
-    for statement in tree.body:
+    def write_text(statement):
         if statement.type != "ExpressionStatement":
-            continue
+            return None
         call = statement.expression
         if call.type != "CallExpression":
-            continue
+            return None
         callee = call.callee
         if (callee.type != "MemberExpression" or callee.computed
-                or callee.object.type != "Identifier" or callee.object.name != "document"
-                or callee.property.name not in {"write", "writeln"}):
-            continue
+                or callee.object.type != "Identifier" or callee.object.name != "document"):
+            return None
+        suffix = {"write": "", "writeln": "\n"}.get(callee.property.name)
+        if suffix is None:
+            return None
         values = [literal(argument) for argument in call.arguments]
         if values and all(value is not None for value in values):
-            output.append("".join(values) + ("\n" if callee.property.name == "writeln" else ""))
+            return "".join(values) + suffix
+        return None
+
+    output = [text for statement in tree.body if (text := write_text(statement)) is not None]
     return ("".join(output), True) if output else (document, False)
 
 
@@ -303,14 +315,20 @@ def inline_html_resources(source: Path, source_url: str, work: Path) -> Path:
     count = 0
     cache = {}
 
-    def load_resource(raw: str, allowed: set[str]):
-        nonlocal total, count
+    def same_tree_resource(raw: str):
         raw = html.unescape(raw).strip()
         if not raw or raw.startswith(("#", "data:", "mailto:", "javascript:")):
             return None
         parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base, raw))
         if (parsed.scheme != "https" or parsed.netloc != root.netloc or parsed.query or
                 not parsed.path.startswith(root_path) or parsed.path == root_path):
+            return None
+        return parsed
+
+    def load_resource(raw: str, allowed: set[str]):
+        nonlocal total, count
+        parsed = same_tree_resource(raw)
+        if parsed is None:
             return None
         path = parsed.path
         if path in cache:
@@ -559,22 +577,49 @@ def source_media_mode(path: Path) -> str:
     raise RuntimeError("source media has no audio or video stream")
 
 
-def validate_media_output(path: Path, reader_mode: str) -> None:
+def _media_metadata(path: Path, label: str) -> tuple[list, dict]:
     probe = media_probe(path)
     streams = probe.get("streams") if isinstance(probe, dict) else None
     media_format = probe.get("format") if isinstance(probe, dict) else None
     if not isinstance(streams, list) or not isinstance(media_format, dict):
-        raise RuntimeError("media output has no stream metadata")
+        raise RuntimeError(f"{label} has no stream metadata")
+    return streams, media_format
+
+
+def _validate_media_duration(media_format: dict, label: str) -> None:
     try:
         duration = float(media_format.get("duration") or 0)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError("media output has invalid duration") from exc
+        raise RuntimeError(f"{label} has invalid duration") from exc
     if not 0 < duration <= 24 * 60 * 60:
-        raise RuntimeError("media output duration is outside limits")
+        raise RuntimeError(f"{label} duration is outside limits")
+
+
+def _av_streams(streams: list, *, ignore_attached_pictures: bool = False) -> tuple[list, list]:
     audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
-    video = [stream for stream in streams if stream.get("codec_type") == "video"]
+    video = [stream for stream in streams if stream.get("codec_type") == "video"
+             and (not ignore_attached_pictures or not stream.get("disposition", {}).get("attached_pic"))]
+    return audio, video
+
+
+def _media_format_names(media_format: dict) -> set[str]:
+    return set(str(media_format.get("format_name") or "").split(","))
+
+
+def _validate_transcoded_video(video: dict, audio: list, format_names: set[str]) -> None:
+    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    if (video.get("codec_name") != "h264" or video.get("pix_fmt") != "yuv420p" or "mp4" not in format_names
+            or not 0 < width <= 1920 or not 0 < height <= 1080
+            or (audio and audio[0].get("codec_name") != "aac")):
+        raise RuntimeError("conversion output is not compatible H.264/AAC video")
+
+
+def validate_media_output(path: Path, reader_mode: str) -> None:
+    streams, media_format = _media_metadata(path, "media output")
+    _validate_media_duration(media_format, "media output")
+    audio, video = _av_streams(streams)
     unexpected = [stream for stream in streams if stream.get("codec_type") not in {"audio", "video"}]
-    format_names = set(str(media_format.get("format_name") or "").split(","))
+    format_names = _media_format_names(media_format)
     if unexpected:
         raise RuntimeError("media output contains unsupported streams")
     if reader_mode == "audio":
@@ -583,36 +628,24 @@ def validate_media_output(path: Path, reader_mode: str) -> None:
         return
     if reader_mode != "video" or len(video) != 1 or len(audio) > 1:
         raise RuntimeError("conversion output has invalid video streams")
-    width, height = int(video[0].get("width") or 0), int(video[0].get("height") or 0)
-    if (video[0].get("codec_name") != "h264" or video[0].get("pix_fmt") != "yuv420p" or "mp4" not in format_names
-            or not 0 < width <= 1920 or not 0 < height <= 1080
-            or (audio and audio[0].get("codec_name") != "aac")):
-        raise RuntimeError("conversion output is not compatible H.264/AAC video")
+    _validate_transcoded_video(video[0], audio, format_names)
+
+
+def _native_audio_compatible(extension: str, codec: str, format_names: set[str]) -> bool:
+    if extension == "wav":
+        return "wav" in format_names and codec.startswith("pcm_")
+    return codec == {"mp3": "mp3", "mpga": "mp3", "flac": "flac", "m4a": "aac"}.get(extension)
 
 
 def browser_native_media(path: Path, extension: str, reader_mode: str) -> bool:
-    probe = media_probe(path)
-    streams = probe.get("streams") if isinstance(probe, dict) else None
-    media_format = probe.get("format") if isinstance(probe, dict) else None
-    if not isinstance(streams, list) or not isinstance(media_format, dict):
-        raise RuntimeError("source media has no stream metadata")
-    format_names = set(str(media_format.get("format_name") or "").split(","))
-    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
-    video = [stream for stream in streams if stream.get("codec_type") == "video"
-             and not stream.get("disposition", {}).get("attached_pic")]
+    streams, media_format = _media_metadata(path, "source media")
+    format_names = _media_format_names(media_format)
+    audio, video = _av_streams(streams, ignore_attached_pictures=True)
     if reader_mode == "audio":
         if not audio or video:
             raise RuntimeError("native audio asset has invalid streams")
         codec = str(audio[0].get("codec_name") or "")
-        if extension in {"mp3", "mpga"}:
-            return codec == "mp3"
-        if extension == "wav":
-            return "wav" in format_names and codec.startswith("pcm_")
-        if extension == "flac":
-            return codec == "flac"
-        if extension == "m4a":
-            return codec == "aac"
-        return False
+        return _native_audio_compatible(extension, codec, format_names)
     if reader_mode != "video" or len(video) != 1 or len(audio) > 1:
         raise RuntimeError("native video asset has invalid streams")
     return (video[0].get("codec_name") == "h264" and video[0].get("pix_fmt") == "yuv420p"
@@ -634,20 +667,9 @@ def prepare_native_media_item(item: dict, source: Path) -> dict:
 
 
 def validate_native_media_output(path: Path, reader_mode: str) -> None:
-    probe = media_probe(path)
-    streams = probe.get("streams") if isinstance(probe, dict) else None
-    media_format = probe.get("format") if isinstance(probe, dict) else None
-    if not isinstance(streams, list) or not isinstance(media_format, dict):
-        raise RuntimeError("native media output has no stream metadata")
-    try:
-        duration = float(media_format.get("duration") or 0)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("native media output has invalid duration") from exc
-    if not 0 < duration <= 24 * 60 * 60:
-        raise RuntimeError("native media output duration is outside limits")
-    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
-    video = [stream for stream in streams if stream.get("codec_type") == "video"
-             and not stream.get("disposition", {}).get("attached_pic")]
+    streams, media_format = _media_metadata(path, "native media output")
+    _validate_media_duration(media_format, "native media output")
+    audio, video = _av_streams(streams, ignore_attached_pictures=True)
     if reader_mode == "audio" and (not audio or video):
         raise RuntimeError("native audio output has invalid streams")
     if reader_mode == "video" and (len(video) != 1 or len(audio) > 1):
@@ -690,29 +712,18 @@ def convert_tiff(source: Path, target: Path, work: Path) -> None:
         run_checked(["pdfunite", *(str(output) for output in outputs), str(target)])
 
 
-def mhtml_to_html(source: Path, target: Path) -> None:
-    message = BytesParser(policy=email.policy.default).parsebytes(source.read_bytes())
-    parts = list(message.walk()) if message.is_multipart() else [message]
-    html_part = next((part for part in parts if part.get_content_type() == "text/html"), None)
-    if html_part is None:
-        raise RuntimeError("CHM MHTML has no HTML body")
-    payload = html_part.get_payload(decode=True) or b""
-    charset = html_part.get_content_charset() or "utf-8"
+def _mhtml_join(root: str, value: str) -> str:
+    root, value = root.replace("\\", "/"), value.replace("\\", "/")
+    root = re.sub(r"^file://([A-Za-z]:/)", r"file:///\1", root)
+    if re.match(r"^[A-Za-z]:/", root):
+        root = "file:///" + root
     try:
-        document = payload.decode(charset)
-    except (LookupError, UnicodeDecodeError):
-        document = payload.decode("gb18030", "replace")
-    base = str(html_part.get("Content-Location") or "")
+        return urllib.parse.urljoin(root, value)
+    except ValueError:
+        return ""
 
-    def safe_join(root: str, value: str) -> str:
-        root, value = root.replace("\\", "/"), value.replace("\\", "/")
-        root = re.sub(r"^file://([A-Za-z]:/)", r"file:///\1", root)
-        if re.match(r"^[A-Za-z]:/", root):
-            root = "file:///" + root
-        try:
-            return urllib.parse.urljoin(root, value)
-        except ValueError:
-            return ""
+
+def _mhtml_resources(parts, html_part, base: str) -> dict[str, str]:
     resources = {}
     resource_bytes = 0
     for part in parts:
@@ -729,15 +740,32 @@ def mhtml_to_html(source: Path, target: Path) -> None:
         content_id = str(part.get("Content-ID") or "").strip("<>")
         if location:
             resources[location] = encoded
-            joined = safe_join(base, location)
+            joined = _mhtml_join(base, location)
             if joined:
                 resources[joined] = encoded
         if content_id:
             resources[f"cid:{content_id}"] = encoded
+    return resources
+
+
+def mhtml_to_html(source: Path, target: Path) -> None:
+    message = BytesParser(policy=email.policy.default).parsebytes(source.read_bytes())
+    parts = list(message.walk()) if message.is_multipart() else [message]
+    html_part = next((part for part in parts if part.get_content_type() == "text/html"), None)
+    if html_part is None:
+        raise RuntimeError("CHM MHTML has no HTML body")
+    payload = html_part.get_payload(decode=True) or b""
+    charset = html_part.get_content_charset() or "utf-8"
+    try:
+        document = payload.decode(charset)
+    except (LookupError, UnicodeDecodeError):
+        document = payload.decode("gb18030", "replace")
+    base = str(html_part.get("Content-Location") or "")
+    resources = _mhtml_resources(parts, html_part, base)
 
     def inline_resource(match):
         value = html.unescape(match.group(2)).strip()
-        replacement = resources.get(value) or resources.get(safe_join(base, value))
+        replacement = resources.get(value) or resources.get(_mhtml_join(base, value))
         return match.group(1) + (replacement or value) + match.group(3)
 
     document = re.sub(
@@ -836,73 +864,83 @@ def sanitize_html(document: str, *, allow_relative: bool = False) -> str:
     return cleaned
 
 
+def _xml_local_tag(element: ET.Element) -> str:
+    return element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
+
+
+def _xml_namespace(tag: str) -> str:
+    return tag.rsplit("}", 1)[0] + "}" if "}" in tag else ""
+
+
+def _append_xml_text(parent: ET.Element, index: int, text: str | None) -> None:
+    if text:
+        if index:
+            previous = parent[index - 1]
+            previous.tail = (previous.tail or "") + text
+        else:
+            parent.text = (parent.text or "") + text
+
+
+def _sanitize_svg_attribute(element: ET.Element, attribute: str, name: str, value: str) -> None:
+    if name == "style":
+        element.attrib[attribute] = sanitize_css_declarations(value)
+    elif name in {"href", "src"} and not safe_embedded_url(name, value, allow_relative=True):
+        del element.attrib[attribute]
+    elif re.search(r"(?:javascript|vbscript|https?:|//)", html.unescape(value), re.IGNORECASE):
+        del element.attrib[attribute]
+
+
+def _sanitize_xml_attributes(element: ET.Element, *, svg: bool) -> None:
+    local_tag = _xml_local_tag(element)
+    for attribute, value in list(element.attrib.items()):
+        name = attribute.rsplit("}", 1)[-1].lower()
+        if name.startswith("on"):
+            del element.attrib[attribute]
+        elif svg:
+            _sanitize_svg_attribute(element, attribute, name, value)
+        elif name not in GLOBAL_HTML_ATTRIBUTES | TAG_HTML_ATTRIBUTES.get(local_tag, set()):
+            del element.attrib[attribute]
+        elif name == "style":
+            element.attrib[attribute] = sanitize_css_declarations(value)
+        elif name in {"href", "src"} and not safe_embedded_url(name, value, allow_relative=True):
+            del element.attrib[attribute]
+
+
 def sanitize_xml_document(document: str) -> str:
     try:
         root = ET.fromstring(document)
     except ET.ParseError as exc:
         raise RuntimeError("EPUB XML content is malformed") from exc
-    root_kind = root.tag.rsplit("}", 1)[-1].lower()
-    allowed_tags = SVG_TAGS if root_kind == "svg" else {tag.lower() for tag in HTML_TAGS if tag != "style"}
+    svg = _xml_local_tag(root) == "svg"
+    allowed_tags = SVG_TAGS if svg else {tag.lower() for tag in HTML_TAGS if tag != "style"}
+    discarded_tags = {"script", "style", "noscript", "iframe", "object", "embed", "applet", "form",
+                      "input", "button", "select", "textarea", "template", "base", "svg", "math"}
+    legacy_containers = {"font", "center", "big", "tt", "strike"}
 
     def clean(parent):
         for child in list(parent):
-            local_tag = child.tag.rsplit("}", 1)[-1].lower() if isinstance(child.tag, str) else ""
-            if local_tag not in allowed_tags:
-                if (root_kind != "svg"
-                        and local_tag not in {"script", "style", "noscript", "iframe", "object", "embed",
-                                              "applet", "form", "input", "button", "select", "textarea",
-                                              "template", "base", "svg", "math",
-                                              "font", "center", "big", "tt", "strike"}):
-                    # Malformed books can wrap prose in passive custom tags.
-                    # Preserve their text/anchors in an inert HTML container.
-                    namespace = child.tag.rsplit("}", 1)[0] + "}" if "}" in child.tag else ""
-                    child.tag = namespace + "span"
-                    clean(child)
-                    continue
-                # Removing an element must not remove the following text node.
-                # Legacy presentational containers are unwrapped, active ones
-                # are discarded together with their contents.
-                index = list(parent).index(child)
-                if root_kind != "svg" and local_tag in {"font", "center", "big", "tt", "strike"}:
-                    clean(child)
-                    if child.text:
-                        if index:
-                            previous = parent[index - 1]
-                            previous.tail = (previous.tail or "") + child.text
-                        else:
-                            parent.text = (parent.text or "") + child.text
-                    for grandchild in list(child):
-                        parent.insert(index, grandchild)
-                        index += 1
-                if child.tail:
-                    if index:
-                        previous = parent[index - 1]
-                        previous.tail = (previous.tail or "") + child.tail
-                    else:
-                        parent.text = (parent.text or "") + child.tail
-                parent.remove(child)
+            local_tag = _xml_local_tag(child)
+            if local_tag in allowed_tags:
+                clean(child)
                 continue
-            clean(child)
-        local_tag = parent.tag.rsplit("}", 1)[-1].lower() if isinstance(parent.tag, str) else ""
-        for attribute, value in list(parent.attrib.items()):
-            name = attribute.rsplit("}", 1)[-1].lower()
-            if name.startswith("on"):
-                del parent.attrib[attribute]
+            if not svg and local_tag not in discarded_tags and local_tag not in legacy_containers:
+                # Malformed books can wrap prose in passive custom tags.
+                # Preserve their text/anchors in an inert HTML container.
+                child.tag = _xml_namespace(child.tag) + "span"
+                clean(child)
                 continue
-            if root_kind == "svg":
-                if name == "style":
-                    parent.attrib[attribute] = sanitize_css_declarations(value)
-                elif name in {"href", "src"} and not safe_embedded_url(name, value, allow_relative=True):
-                    del parent.attrib[attribute]
-                elif re.search(r"(?:javascript|vbscript|https?:|//)", html.unescape(value), re.IGNORECASE):
-                    del parent.attrib[attribute]
-                continue
-            if name not in GLOBAL_HTML_ATTRIBUTES | TAG_HTML_ATTRIBUTES.get(local_tag, set()):
-                del parent.attrib[attribute]
-            elif name == "style":
-                parent.attrib[attribute] = sanitize_css_declarations(value)
-            elif name in {"href", "src"} and not safe_embedded_url(name, value, allow_relative=True):
-                del parent.attrib[attribute]
+            # Legacy presentational containers are unwrapped, active ones are
+            # discarded. In both cases preserve the following text node.
+            index = list(parent).index(child)
+            if not svg and local_tag in legacy_containers:
+                clean(child)
+                _append_xml_text(parent, index, child.text)
+                for grandchild in list(child):
+                    parent.insert(index, grandchild)
+                    index += 1
+            _append_xml_text(parent, index, child.tail)
+            parent.remove(child)
+        _sanitize_xml_attributes(parent, svg=svg)
 
     clean(root)
     return ET.tostring(root, encoding="unicode")
@@ -934,18 +972,22 @@ def sanitize_chm_epub(path: Path, work: Path) -> None:
     shutil.move(rewritten, path)
 
 
-def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
-    """Add CHM images omitted by Calibre because Windows paths are case-insensitive."""
-    extracted = work / "chm-image-assets"
+def _extract_chm_image_sources(source: Path, extracted: Path) -> dict[str, Path]:
     extracted.mkdir(parents=True, exist_ok=True)
     run_checked(
         ["7z", "x", "-y", f"-o{extracted}", str(source)],
         timeout_seconds=CHM_COMMAND_TIMEOUT_SECONDS,
     )
-    source_files = {
+    return {
         item.relative_to(extracted).as_posix().casefold(): item
         for item in extracted.rglob("*") if item.is_file()
     }
+
+
+def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
+    """Add CHM images omitted by Calibre because Windows paths are case-insensitive."""
+    extracted = work / "chm-image-assets"
+    source_files = _extract_chm_image_sources(source, extracted)
     source_pages = {
         key: item for key, item in source_files.items()
         if item.suffix.lower() in {".htm", ".html", ".xhtml"}
@@ -1019,8 +1061,15 @@ def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
     if not added and not changed_documents:
         return {"added": [], "missing": missing}
 
-    container_name = "META-INF/container.xml"
-    container = ET.fromstring(entries[container_name])
+    opf_name, package = _add_chm_images_to_manifest(entries, added)
+    entries.update(changed_documents)
+    entries[opf_name] = ET.tostring(package, encoding="utf-8", xml_declaration=False)
+    _write_repaired_chm_epub(path, work, entries, infos)
+    return {"added": added, "missing": missing}
+
+
+def _add_chm_images_to_manifest(entries: dict[str, bytes], added: list[dict]) -> tuple[str, ET.Element]:
+    container = ET.fromstring(entries["META-INF/container.xml"])
     rootfile = container.find(".//{*}rootfile")
     if rootfile is None or not rootfile.attrib.get("full-path"):
         raise RuntimeError("CHM EPUB has no package document")
@@ -1031,7 +1080,7 @@ def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
         raise RuntimeError("CHM EPUB has no manifest")
     existing_ids = {item.attrib.get("id") for item in manifest.findall("{*}item")}
     existing_hrefs = {item.attrib.get("href") for item in manifest.findall("{*}item")}
-    manifest_namespace = manifest.tag.rsplit("}", 1)[0] + "}" if "}" in manifest.tag else ""
+    manifest_namespace = _xml_namespace(manifest.tag)
     opf_dir = posixpath.dirname(opf_name)
     for index, item in enumerate(added, start=1):
         target = item["path"]
@@ -1046,8 +1095,10 @@ def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
         manifest.append(ET.Element(f"{manifest_namespace}item", {"id": item_id, "href": href, "media-type": media_type}))
         existing_ids.add(item_id)
         existing_hrefs.add(href)
-    entries.update(changed_documents)
-    entries[opf_name] = ET.tostring(package, encoding="utf-8", xml_declaration=False)
+    return opf_name, package
+
+
+def _write_repaired_chm_epub(path: Path, work: Path, entries: dict, infos: dict) -> None:
     rewritten = work / "repaired-chm.epub"
     with zipfile.ZipFile(rewritten, "w") as target_archive:
         for name, data in entries.items():
@@ -1059,7 +1110,6 @@ def repair_chm_epub_images(source: Path, path: Path, work: Path) -> dict:
                     info.compress_type = zipfile.ZIP_STORED
                 target_archive.writestr(info, data)
     shutil.move(rewritten, path)
-    return {"added": added, "missing": missing}
 
 
 def convert_chm(source: Path, target: Path, work: Path) -> None:
@@ -1106,8 +1156,7 @@ def convert_chm(source: Path, target: Path, work: Path) -> None:
     validate_chm_epub(target)
 
 
-def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str]:
-    """Merge CHM pages and return their exact source-path to section-ID mapping."""
+def _extract_chm_html(source: Path, extracted: Path) -> None:
     try:
         listing = command_output(["7z", "l", "-slt", str(source)], timeout_seconds=CHM_COMMAND_TIMEOUT_SECONDS)
     except ReaderConversionCommandError:
@@ -1118,7 +1167,6 @@ def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str
     member_count = len(re.findall(r"^Path = ", listing, re.MULTILINE))
     if expanded_size > MAX_CHM_EXPANDED_BYTES or member_count > MAX_EPUB_MEMBERS:
         raise RuntimeError("CHM expanded content exceeds limits")
-    extracted = work / "chm-html"
     extracted.mkdir()
     try:
         subprocess.run(
@@ -1129,10 +1177,16 @@ def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str
         )
     except (subprocess.TimeoutExpired, OSError):
         pass
-    pages = sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() in {".htm", ".html", ".xhtml"})
-    text_pages = sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() == ".txt")
-    mhtml = sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() in {".mht", ".mhtml"})
-    hhc = sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() == ".hhc")
+
+
+def _read_chm_documents(extracted: Path, work: Path) -> tuple[list[tuple[str, str]], list[Path]]:
+    def files_with_suffixes(*suffixes: str) -> list[Path]:
+        return sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() in suffixes)
+
+    pages = files_with_suffixes(".htm", ".html", ".xhtml")
+    text_pages = files_with_suffixes(".txt")
+    mhtml = files_with_suffixes(".mht", ".mhtml")
+    hhc = files_with_suffixes(".hhc")
     documents = []
     for path in pages:
         document = decode_html_source(path)
@@ -1154,43 +1208,41 @@ def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str
         documents.append((path.relative_to(extracted).as_posix(), decode_html_source(converted)))
     if not documents:
         raise RuntimeError("CHM contains no HTML pages")
+    return documents, hhc
 
-    toc_nodes = []
-    if hhc:
-        class TocParser(HTMLParser):
-            def __init__(self):
-                super().__init__()
-                self.entries = []
-                self.stack = [self.entries]
-                self.current = None
 
-            def handle_starttag(self, tag, attrs):
-                attrs = dict(attrs)
-                tag = tag.lower()
-                if tag == "object":
-                    self.current = {}
-                elif tag == "param" and self.current is not None:
-                    name = attrs.get("name", "").lower()
-                    if name in {"name", "local"}:
-                        self.current[name] = attrs.get("value", "")
-                elif tag == "ul" and self.stack[-1]:
-                    last = self.stack[-1][-1]
-                    if isinstance(last, dict) and "children" in last:
-                        self.stack.append(last["children"])
+class _ChmTocParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.entries = []
+        self.stack = [self.entries]
+        self.current = None
 
-            def handle_endtag(self, tag):
-                tag = tag.lower()
-                if tag == "object" and self.current:
-                    node = {**self.current, "children": []}
-                    self.stack[-1].append(node)
-                    self.current = None
-                elif tag == "ul" and len(self.stack) > 1:
-                    self.stack.pop()
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        tag = tag.lower()
+        if tag == "object":
+            self.current = {}
+        elif tag == "param" and self.current is not None:
+            name = attrs.get("name", "").lower()
+            if name in {"name", "local"}:
+                self.current[name] = attrs.get("value", "")
+        elif tag == "ul" and self.stack[-1]:
+            last = self.stack[-1][-1]
+            if isinstance(last, dict) and "children" in last:
+                self.stack.append(last["children"])
 
-        parser = TocParser()
-        parser.feed(decode_html_source(hhc[0]))
-        toc_nodes = parser.entries
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "object" and self.current:
+            node = {**self.current, "children": []}
+            self.stack[-1].append(node)
+            self.current = None
+        elif tag == "ul" and len(self.stack) > 1:
+            self.stack.pop()
 
+
+def _chm_page_lookup(documents: list[tuple[str, str]]):
     page_map = {path.lower(): index for index, (path, _) in enumerate(documents)}
     basename_map = {}
     for path, index in page_map.items():
@@ -1207,17 +1259,22 @@ def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str
             index = basename_map[posixpath.basename(resolved)][0]
         return index, fragment
 
-    ordered_indices = []
+    return page_target
 
-    directory_candidates = []
-    for index, (_, document) in enumerate(documents):
-        visible = html.unescape(re.sub(r"<[^>]+>", " ", document))
-        internal_links = len(re.findall(
-            r"\bhref\s*=\s*[\"'][^\"']+\.(?:htm|html)(?:#[^\"']*)?[\"']",
-            document, re.IGNORECASE,
-        ))
-        directory_candidates.append(((2 if "目录" in visible else 0) + min(internal_links, 100) / 100, index))
-    directory_candidates.sort(reverse=True)
+
+def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str]:
+    """Merge CHM pages and return their exact source-path to section-ID mapping."""
+    extracted = work / "chm-html"
+    _extract_chm_html(source, extracted)
+    documents, hhc = _read_chm_documents(extracted, work)
+    toc_nodes = []
+    if hhc:
+        parser = _ChmTocParser()
+        parser.feed(decode_html_source(hhc[0]))
+        toc_nodes = parser.entries
+
+    page_target = _chm_page_lookup(documents)
+    ordered_indices = []
 
     def collect_toc_order(nodes):
         for node in nodes:
@@ -1231,12 +1288,8 @@ def convert_chm_to_html(source: Path, target: Path, work: Path) -> dict[str, str
         # A partial .hhc describes order, not the complete inventory of pages.
         listed = set(ordered_indices)
         ordered_indices.extend(index for index in range(len(documents)) if index not in listed)
-        ordered = [documents[index] for index in ordered_indices]
-        documents = ordered
-        page_map = {path.lower(): index for index, (path, _) in enumerate(documents)}
-        basename_map = {}
-        for path, index in page_map.items():
-            basename_map.setdefault(posixpath.basename(path), []).append(index)
+        documents = [documents[index] for index in ordered_indices]
+        page_target = _chm_page_lookup(documents)
 
     def rewrite_document(document: str, current: str, index: int) -> str:
         prefix = f"chm-page-{index}--"
@@ -1398,22 +1451,62 @@ def epub_package(path: Path):
     return archive, package, opf_path
 
 
+def _epub_spine(package: ET.Element, label: str) -> tuple[dict, list]:
+    manifest = {item.attrib.get("id"): item for item in package.findall(".//{*}manifest/{*}item") if item.attrib.get("id")}
+    spine = [item.attrib.get("idref") for item in package.findall(".//{*}spine/{*}itemref")]
+    if not spine:
+        raise RuntimeError(f"{label} has no spine")
+    return manifest, spine
+
+
+def _epub_spine_path(item: ET.Element | None, base: str, label: str) -> str:
+    if item is None or not item.attrib.get("href"):
+        raise RuntimeError(f"{label} has an invalid spine reference")
+    href = urllib.parse.unquote(item.attrib["href"].split("#", 1)[0])
+    return posixpath.normpath(posixpath.join(base, href))
+
+
+def _validate_epub_embeds(document: str, label: str) -> None:
+    if re.search(r"<(?:script|object|embed|iframe)\b", document, re.IGNORECASE):
+        raise RuntimeError(f"{label} contains active content")
+    if re.search(r"\b(?:src|poster)\s*=\s*[\"']\s*(?:https?:)?//", document, re.IGNORECASE):
+        raise RuntimeError(f"{label} contains an external embedded resource")
+
+
+def _epub_body_characters(root: ET.Element) -> int:
+    body = root.find(".//{*}body")
+    if body is None:
+        return 0
+    text = html.unescape("".join(body.itertext()))
+    return len(re.sub(r"\s+", "", text))
+
+
+def _validate_epub_images(root: ET.Element, document_path: str, names: set[str]) -> bool:
+    images = root.findall(".//{*}img")
+    for image in images:
+        source = urllib.parse.unquote((image.attrib.get("src") or "").split("#", 1)[0])
+        if not source:
+            raise RuntimeError("converted EPUB contains an image without a source")
+        if source.lower().startswith("data:image/"):
+            continue
+        parsed = urllib.parse.urlsplit(source)
+        if parsed.scheme or parsed.netloc:
+            raise RuntimeError("converted EPUB contains an external image")
+        image_path = posixpath.normpath(posixpath.join(posixpath.dirname(document_path), parsed.path))
+        if image_path.startswith("../") or image_path not in names:
+            raise RuntimeError(f"converted EPUB image resource is missing: {document_path} <- {source}")
+    return bool(images)
+
+
 def validate_epub_content(path: Path) -> None:
     archive, package, opf_path = epub_package(path)
     with archive:
         names = set(archive.namelist())
-        manifest = {item.attrib.get("id"): item for item in package.findall(".//{*}manifest/{*}item") if item.attrib.get("id")}
-        spine = [item.attrib.get("idref") for item in package.findall(".//{*}spine/{*}itemref")]
-        if not spine:
-            raise RuntimeError("converted EPUB has no spine")
+        manifest, spine = _epub_spine(package, "converted EPUB")
         base = posixpath.dirname(opf_path)
         meaningful = []
         for idref in spine:
-            item = manifest.get(idref)
-            if item is None or not item.attrib.get("href"):
-                raise RuntimeError("converted EPUB has an invalid spine reference")
-            href = urllib.parse.unquote(item.attrib["href"].split("#", 1)[0])
-            document_path = posixpath.normpath(posixpath.join(base, href))
+            document_path = _epub_spine_path(manifest.get(idref), base, "converted EPUB")
             if document_path.startswith("../"):
                 raise RuntimeError("converted EPUB spine escapes its package directory")
             try:
@@ -1423,30 +1516,10 @@ def validate_epub_content(path: Path) -> None:
                 raise RuntimeError("converted EPUB spine document is missing") from exc
             except ET.ParseError as exc:
                 raise RuntimeError("converted EPUB has malformed spine content") from exc
-            if re.search(r"<(?:script|object|embed|iframe)\b", document, re.IGNORECASE):
-                raise RuntimeError("converted EPUB contains active content")
-            if re.search(r"\b(?:src|poster)\s*=\s*[\"']\s*(?:https?:)?//", document, re.IGNORECASE):
-                raise RuntimeError("converted EPUB contains an external embedded resource")
-            body = root.find(".//{*}body")
-            text = html.unescape("".join(body.itertext())) if body is not None else ""
-            has_text = len(re.sub(r"\s+", "", text)) >= 20
-            has_image = False
-            for image in root.findall(".//{*}img"):
-                source = urllib.parse.unquote((image.attrib.get("src") or "").split("#", 1)[0])
-                if not source:
-                    raise RuntimeError("converted EPUB contains an image without a source")
-                if source.lower().startswith("data:image/"):
-                    has_image = True
-                    continue
-                parsed = urllib.parse.urlsplit(source)
-                if parsed.scheme or parsed.netloc:
-                    raise RuntimeError("converted EPUB contains an external image")
-                image_path = posixpath.normpath(posixpath.join(posixpath.dirname(document_path), parsed.path))
-                if image_path.startswith("../") or image_path not in names:
-                    raise RuntimeError(
-                        f"converted EPUB image resource is missing: {document_path} <- {source}"
-                    )
-                has_image = True
+            # Unlike CHM, regular EPUB reports malformed XML before checking embeds.
+            _validate_epub_embeds(document, "converted EPUB")
+            has_text = _epub_body_characters(root) >= 20
+            has_image = _validate_epub_images(root, document_path, names)
             meaningful.append(has_text or has_image)
         if not any(meaningful):
             raise RuntimeError("converted EPUB has no readable content")
@@ -1486,8 +1559,7 @@ def validate_page_manifest(path: Path) -> None:
         raise RuntimeError("converted page manifest is invalid")
 
 
-def convert_spreadsheet_to_pages(source: Path, target: Path, work: Path, item: dict,
-                                 source_sha256: str, object_path: str) -> None:
+def _export_spreadsheet_html(source: Path, work: Path, item: dict) -> tuple[Path, list[Path], list[str]]:
     output = work / "spreadsheet-html"
     output.mkdir()
     helper = Path(__file__).with_name("render_spreadsheet_html.py")
@@ -1506,6 +1578,12 @@ def convert_spreadsheet_to_pages(source: Path, target: Path, work: Path, item: d
         raise RuntimeError("spreadsheet HTML export omitted worksheet pages")
     if len(expected_values) >= 50_000 and expected_charts == 0 and expected_images == 0:
         html_pages = split_spreadsheet_html_rows(html_pages, work / "spreadsheet-html-chunks")
+    _validate_spreadsheet_html_export(html_pages, expected_values, expected_charts, expected_images)
+    return output, html_pages, expected_sheets
+
+
+def _validate_spreadsheet_html_export(html_pages: list[Path], expected_values: list[str],
+                                      expected_charts: int, expected_images: int) -> None:
     exported_html = "\n".join(page.read_text(encoding="utf-8", errors="replace") for page in html_pages)
     visible_html = spreadsheet_text_key(extract_html_text(exported_html))
     missing_values = [value for value in expected_values
@@ -1521,6 +1599,10 @@ def convert_spreadsheet_to_pages(source: Path, target: Path, work: Path, item: d
     if exported_images < expected_charts + expected_images:
         raise RuntimeError("spreadsheet HTML export omitted chart or image objects")
 
+
+def convert_spreadsheet_to_pages(source: Path, target: Path, work: Path, item: dict,
+                                 source_sha256: str, object_path: str) -> None:
+    _, html_pages, _ = _export_spreadsheet_html(source, work, item)
     rendered = work / "spreadsheet-rendered"
     rendered.mkdir()
     screenshots = render_spreadsheet_html(html_pages, rendered)
@@ -1541,39 +1623,7 @@ def convert_spreadsheet_to_pages(source: Path, target: Path, work: Path, item: d
 
 def convert_spreadsheet_to_html(source: Path, target: Path, work: Path, item: dict) -> None:
     """Publish each worksheet as selectable HTML, embedding its local chart assets."""
-    output = work / "spreadsheet-html"
-    output.mkdir()
-    helper = Path(__file__).with_name("render_spreadsheet_html.py")
-    run_checked([
-        "/usr/bin/python3", str(helper), str(source), str(output),
-    ], timeout_seconds=SPREADSHEET_RENDER_COMMAND_TIMEOUT_SECONDS)
-    html_pages = sorted(output.glob("sheet-*/sheet.html"))
-    if not html_pages:
-        raise RuntimeError("LibreOffice produced no spreadsheet worksheet HTML")
-
-    expected_sheets, expected_values, expected_charts, expected_images = spreadsheet_source_inventory(
-        source, item.get("extension", source.suffix.lower().lstrip(".")),
-    )
-    if len(html_pages) < len(expected_sheets):
-        raise RuntimeError("spreadsheet HTML export omitted worksheet pages")
-    if len(expected_values) >= 50_000 and expected_charts == 0 and expected_images == 0:
-        html_pages = split_spreadsheet_html_rows(html_pages, work / "spreadsheet-html-chunks")
-
-    exported_html = "\n".join(page.read_text(encoding="utf-8", errors="replace") for page in html_pages)
-    visible_html = spreadsheet_text_key(extract_html_text(exported_html))
-    missing_values = [value for value in expected_values
-                      if not spreadsheet_text_present(value, visible_html)]
-    if missing_values:
-        diagnostics = [len(spreadsheet_text_key(value)) for value in missing_values[:8]]
-        raise RuntimeError(
-            f"spreadsheet HTML export omitted {len(missing_values)} non-empty cell value(s); "
-            f"normalized cell lengths: {diagnostics!r}"
-        )
-    exported_images = sum(len(image_sources(page.read_text(encoding="utf-8", errors="replace")))
-                          for page in html_pages)
-    if exported_images < expected_charts + expected_images:
-        raise RuntimeError("spreadsheet HTML export omitted chart or image objects")
-
+    output, html_pages, expected_sheets = _export_spreadsheet_html(source, work, item)
     styles = []
     sections = []
     for index, page_path in enumerate(html_pages, 1):
@@ -1704,123 +1754,157 @@ def split_spreadsheet_html_rows(html_pages: list[Path], output: Path,
     return result
 
 
+def _csv_source_inventory(source: Path) -> tuple[list[str], list[str], int, int]:
+    raw = source.read_bytes()
+    for encoding in ("utf-8-sig", "gb18030", "cp1252"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise RuntimeError("spreadsheet CSV text encoding is unreadable")
+    sample = text[:8192]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    values = [cell.strip() for row in csv.reader(io.StringIO(text, newline=""), dialect)
+              for cell in row if cell.strip()]
+    return ["Sheet1"], list(dict.fromkeys(values)), 0, 0
+
+
+def _ods_table_text_values(table: ET.Element) -> Iterator[str]:
+    for cell in table.findall(".//{*}table-cell"):
+        text = "".join(node.text or "" for node in cell.findall(".//{*}p")).strip()
+        if text:
+            yield text
+
+
+def _ods_source_inventory(archive: zipfile.ZipFile, names: set[str]) -> tuple[list[str], list[str], int, int]:
+    content = ET.fromstring(archive.read("content.xml"))
+    tables = content.findall(".//{*}table")
+    sheets = [next((value for key, value in table.attrib.items()
+                    if key.endswith("}name")), "") for table in tables]
+    values = [value for table in tables for value in _ods_table_text_values(table)]
+    charts = sum(name.startswith("Object ") and name.endswith("/content.xml") for name in names)
+    images = sum(name.startswith("Pictures/") and not name.endswith("/") for name in names)
+    return sheets, list(dict.fromkeys(values)), charts, images
+
+
+def _xlsx_hidden_columns(root: ET.Element) -> set[int]:
+    hidden_columns = set()
+    for column in root.findall(".//{*}cols/{*}col"):
+        if column.get("hidden") not in {"1", "true"}:
+            continue
+        first, last = int(column.get("min", "1")), int(column.get("max", "1"))
+        hidden_columns.update(range(first, last + 1))
+    return hidden_columns
+
+
+def _xlsx_visible_cells(root: ET.Element) -> Iterator[ET.Element]:
+    hidden_rows = {int(row.get("r")) for row in root.findall(".//{*}row")
+                   if row.get("r", "").isdigit() and row.get("hidden") in {"1", "true"}}
+    hidden_columns = _xlsx_hidden_columns(root)
+    for cell in root.findall(".//{*}c"):
+        coordinate = cell.get("r", "")
+        row_match = re.search(r"([0-9]+)$", coordinate)
+        column_match = re.match(r"([A-Z]+)", coordinate, re.IGNORECASE)
+        if not row_match or not column_match or int(row_match.group(1)) in hidden_rows:
+            continue
+        column_number = 0
+        for letter in column_match.group(1).upper():
+            column_number = column_number * 26 + ord(letter) - ord("A") + 1
+        if column_number not in hidden_columns:
+            yield cell
+
+
+def _xlsx_cell_text(cell: ET.Element, shared_strings: list[str]) -> str:
+    kind = cell.attrib.get("t")
+    if kind == "s":
+        value = cell.findtext("{*}v", "")
+        if value.isdigit() and int(value) < len(shared_strings):
+            return shared_strings[int(value)]
+    elif kind in {"inlineStr", "str"}:
+        node = cell.find("{*}is") if kind == "inlineStr" else cell.find("{*}v")
+        return "".join(node.itertext()) if node is not None else ""
+    return ""
+
+
+def _xlsx_sheet_values(archive: zipfile.ZipFile, worksheet: str, shared_strings: list[str]) -> Iterator[str]:
+    root = ET.fromstring(archive.read(worksheet))
+    for cell in _xlsx_visible_cells(root):
+        text = _xlsx_cell_text(cell, shared_strings).strip()
+        if text:
+            yield text
+
+
+def _xlsx_source_inventory(archive: zipfile.ZipFile, names: set[str]) -> tuple[list[str], list[str], int, int]:
+    workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+    relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+    targets = {node.attrib.get("Id"): node.attrib.get("Target", "")
+               for node in relationships.findall(".//{*}Relationship")}
+    sheet_nodes = workbook.findall(".//{*}sheet")
+    sheets = [node.attrib.get("name", "") for node in sheet_nodes]
+    shared_strings = []
+    if "xl/sharedStrings.xml" in names:
+        strings = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+        shared_strings = ["".join(node.itertext()) for node in strings.findall("{*}si")]
+    values = []
+    relationship_id = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    for sheet_node in sheet_nodes:
+        target = targets.get(sheet_node.get(relationship_id), "")
+        worksheet = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join("xl", target))
+        if worksheet not in names:
+            raise RuntimeError(f"spreadsheet worksheet XML is missing: {sheet_node.get('name', '')}")
+        values.extend(_xlsx_sheet_values(archive, worksheet, shared_strings))
+    charts = sum(name.startswith("xl/charts/chart") and name.endswith(".xml") for name in names)
+    images = sum(name.startswith("xl/media/") and not name.endswith("/") for name in names)
+    return sheets, list(dict.fromkeys(values)), charts, images
+
+
+def _xls_text_values(sheet) -> Iterator[str]:
+    for row in range(sheet.nrows):
+        row_info = sheet.rowinfo_map.get(row)
+        if row_info and row_info.hidden:
+            continue
+        for column in range(sheet.ncols):
+            column_info = sheet.colinfo_map.get(column)
+            if column_info and column_info.hidden:
+                continue
+            value = sheet.cell_value(row, column)
+            if isinstance(value, str) and value.strip():
+                yield value.strip()
+
+
+def _xls_source_inventory(source: Path) -> tuple[list[str], list[str], int, int]:
+    try:
+        import xlrd
+        legacy = xlrd.open_workbook(str(source), on_demand=True)
+    except Exception as exc:
+        raise RuntimeError("spreadsheet workbook structure is unreadable") from exc
+    sheets, values = [], []
+    try:
+        for sheet in legacy.sheets():
+            sheets.append(sheet.name)
+            values.extend(_xls_text_values(sheet))
+    finally:
+        legacy.release_resources()
+    return sheets, list(dict.fromkeys(values)), 0, 0
+
+
 def spreadsheet_source_inventory(source: Path, extension: str = "") -> tuple[list[str], list[str], int, int]:
     extension = (extension or source.suffix.lower().lstrip(".")).lower().lstrip(".")
     if extension == "csv":
-        raw = source.read_bytes()
-        text = None
-        for encoding in ("utf-8-sig", "gb18030", "cp1252"):
-            try:
-                text = raw.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        if text is None:
-            raise RuntimeError("spreadsheet CSV text encoding is unreadable")
-        sample = text[:8192]
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        except csv.Error:
-            dialect = csv.excel
-        values = [cell.strip() for row in csv.reader(io.StringIO(text, newline=""), dialect)
-                  for cell in row if cell.strip()]
-        return ["Sheet1"], list(dict.fromkeys(values)), 0, 0
+        return _csv_source_inventory(source)
     try:
         with zipfile.ZipFile(source) as archive:
             names = set(archive.namelist())
             if "content.xml" in names and extension == "ods":
-                content = ET.fromstring(archive.read("content.xml"))
-                tables = content.findall(".//{*}table")
-                sheets = [next((value for key, value in table.attrib.items()
-                                if key.endswith("}name")), "") for table in tables]
-                values = []
-                for table in tables:
-                    for cell in table.findall(".//{*}table-cell"):
-                        text = "".join(node.text or "" for node in cell.findall(".//{*}p"))
-                        if text.strip():
-                            values.append(text.strip())
-                charts = sum(name.startswith("Object ") and name.endswith("/content.xml")
-                             for name in names)
-                images = sum(name.startswith("Pictures/") and not name.endswith("/")
-                             for name in names)
-                return sheets, list(dict.fromkeys(values)), charts, images
-            workbook = ET.fromstring(archive.read("xl/workbook.xml"))
-            relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-            targets = {node.attrib.get("Id"): node.attrib.get("Target", "")
-                       for node in relationships.findall(".//{*}Relationship")}
-            sheet_nodes = workbook.findall(".//{*}sheet")
-            sheets = [node.attrib.get("name", "") for node in sheet_nodes]
-            shared_strings = []
-            if "xl/sharedStrings.xml" in names:
-                strings = ET.fromstring(archive.read("xl/sharedStrings.xml"))
-                shared_strings = ["".join(node.itertext()) for node in strings.findall("{*}si")]
-            values = []
-            relationship_id = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-            for sheet_node in sheet_nodes:
-                target = targets.get(sheet_node.get(relationship_id), "")
-                worksheet = posixpath.normpath(target.lstrip("/") if target.startswith("/")
-                                               else posixpath.join("xl", target))
-                if worksheet not in names:
-                    raise RuntimeError(f"spreadsheet worksheet XML is missing: {sheet_node.get('name', '')}")
-                root = ET.fromstring(archive.read(worksheet))
-                hidden_rows = {int(row.get("r")) for row in root.findall(".//{*}row")
-                               if row.get("r", "").isdigit() and row.get("hidden") in {"1", "true"}}
-                hidden_columns = set()
-                for column in root.findall(".//{*}cols/{*}col"):
-                    if column.get("hidden") not in {"1", "true"}:
-                        continue
-                    first, last = int(column.get("min", "1")), int(column.get("max", "1"))
-                    hidden_columns.update(range(first, last + 1))
-                for cell in root.findall(".//{*}c"):
-                    coordinate = cell.get("r", "")
-                    row_match = re.search(r"([0-9]+)$", coordinate)
-                    column_match = re.match(r"([A-Z]+)", coordinate, re.IGNORECASE)
-                    if not row_match or not column_match or int(row_match.group(1)) in hidden_rows:
-                        continue
-                    column_number = 0
-                    for letter in column_match.group(1).upper():
-                        column_number = column_number * 26 + ord(letter) - ord("A") + 1
-                    if column_number in hidden_columns:
-                        continue
-                    kind = cell.attrib.get("t")
-                    if kind == "s":
-                        value = cell.findtext("{*}v", "")
-                        if value.isdigit() and int(value) < len(shared_strings):
-                            text = shared_strings[int(value)]
-                            if text.strip():
-                                values.append(text.strip())
-                    elif kind in {"inlineStr", "str"}:
-                        node = cell.find("{*}is") if kind == "inlineStr" else cell.find("{*}v")
-                        text = "".join(node.itertext()) if node is not None else ""
-                        if text.strip():
-                            values.append(text.strip())
-            charts = sum(name.startswith("xl/charts/chart") and name.endswith(".xml") for name in names)
-            images = sum(name.startswith("xl/media/") and not name.endswith("/") for name in names)
-            return sheets, list(dict.fromkeys(values)), charts, images
+                return _ods_source_inventory(archive, names)
+            return _xlsx_source_inventory(archive, names)
     except (zipfile.BadZipFile, KeyError, ET.ParseError):
-        try:
-            import xlrd
-            legacy = xlrd.open_workbook(str(source), on_demand=True)
-        except Exception as exc:
-            raise RuntimeError("spreadsheet workbook structure is unreadable") from exc
-        sheets, values = [], []
-        try:
-            for sheet in legacy.sheets():
-                sheets.append(sheet.name)
-                for row in range(sheet.nrows):
-                    row_info = sheet.rowinfo_map.get(row)
-                    if row_info and row_info.hidden:
-                        continue
-                    for column in range(sheet.ncols):
-                        column_info = sheet.colinfo_map.get(column)
-                        if column_info and column_info.hidden:
-                            continue
-                        value = sheet.cell_value(row, column)
-                        if isinstance(value, str) and value.strip():
-                            values.append(value.strip())
-        finally:
-            legacy.release_resources()
-        return sheets, list(dict.fromkeys(values)), 0, 0
+        return _xls_source_inventory(source)
 
 
 def spreadsheet_text_variants(value: str) -> set[str]:
@@ -1838,31 +1922,29 @@ def spreadsheet_text_key(value: str) -> str:
     return re.sub(r"\s+", "", value)
 
 
+def _spreadsheet_text_in_runs(key: str, rendered_text: str) -> bool:
+    position = 0
+    for offset in range(0, len(key), 24):
+        chunk = key[offset:offset + 24]
+        found = rendered_text.find(chunk, position)
+        if found >= 0:
+            position = found + len(chunk)
+            continue
+        window_end = min(len(rendered_text), position + len(chunk) * 8 + 512)
+        window = rendered_text[position:window_end]
+        for char in chunk:
+            char_position = window.find(char)
+            if char_position < 0:
+                return False
+            window = window[char_position + 1:]
+        position = window_end - len(window)
+    return True
+
+
 def spreadsheet_text_present(value: str, rendered_text: str) -> bool:
     for candidate in spreadsheet_text_variants(value):
         key = spreadsheet_text_key(candidate)
-        if not key or key in rendered_text:
-            return True
-        position = 0
-        matched = True
-        for offset in range(0, len(key), 24):
-            chunk = key[offset:offset + 24]
-            found = rendered_text.find(chunk, position)
-            if found >= 0:
-                position = found + len(chunk)
-                continue
-            window_end = min(len(rendered_text), position + len(chunk) * 8 + 512)
-            window = rendered_text[position:window_end]
-            for char in chunk:
-                char_position = window.find(char)
-                if char_position < 0:
-                    matched = False
-                    break
-                window = window[char_position + 1:]
-            if not matched:
-                break
-            position = window_end - len(window)
-        if matched:
+        if not key or key in rendered_text or _spreadsheet_text_in_runs(key, rendered_text):
             return True
         chunks = [key[offset:offset + 16] for offset in range(0, len(key), 16)]
         if all(chunk in rendered_text for chunk in chunks):
@@ -1965,197 +2047,247 @@ def convert_reader_image(source: Path, target: Path) -> None:
             Image.MAX_IMAGE_PIXELS = max_pixels
 
 
-def convert_file(item: dict, source: Path, target: Path, work: Path,
-                 source_sha256: str = "", object_path: str = "") -> None:
-    ext = item["extension"]
-    if str(ext).lower().lstrip(".") == "djvu":
+def _reject_retired_djvu(extension: str) -> None:
+    if str(extension).lower().lstrip(".") == "djvu":
         raise RuntimeError("DJVU-to-PDF conversion is retired; use the native DJVU render/OCR worker")
-    if item.get("profile") == NATIVE_MEDIA_PROFILE:
-        shutil.copyfile(source, target)
-        return
-    if item.get("reader_mode") == "swf":
-        shutil.copyfile(source, target)
-        return
-    if item.get("transcode_media"):
-        if item["reader_mode"] == "audio":
-            run_checked([
-                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
-                "-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "3", str(target),
-            ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
+
+
+def _run_ffmpeg(args: list[str], target: Path) -> None:
+    run_checked([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args, str(target),
+    ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
+
+
+def _transcode_audio(source: Path, target: Path) -> None:
+    _run_ffmpeg([
+        "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "3",
+    ], target)
+
+
+def _transcode_video(source: Path, target: Path) -> None:
+    _run_ffmpeg([
+        "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+    ], target)
+
+
+def _transcode_audio_with_black_video(source: Path, target: Path) -> None:
+    _run_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=black:s=640x360:r=1",
+        "-i", str(source), "-map", "0:v:0", "-map", "1:a:0", "-shortest",
+        "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+    ], target)
+
+
+def _convert_legacy_media(item: dict, source: Path, target: Path) -> None:
+    ext = item["extension"]
+    if ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx"} and (
+            ext != "asx" or item.get("source_media_mode") == "audio"):
+        _transcode_audio(source, target)
+    elif ext in {"asx", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv", "mov", "mp4"}:
+        if ext in {"asx", "rm", "rmvb"} and item.get("source_media_mode") == "audio":
+            _transcode_audio_with_black_video(source, target)
         else:
-            run_checked([
-                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-                "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart", str(target),
-            ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
-        return
-    office_profile = (work / "libreoffice-profile").resolve().as_uri()
+            _transcode_video(source, target)
+    else:
+        raise ValueError(f"unsupported conversion extension: {ext}")
+
+
+def _is_ole_xlsx(extension: str, source: Path) -> bool:
+    return extension == "xlsx" and source.read_bytes()[:8] == OLE_SIGNATURE
+
+
+def _prepare_office_source(item: dict, source: Path, work: Path) -> tuple[Path, str | None]:
+    ext = item["extension"]
     explicit_password = item.get("source_password") or source_password(item.get("repo", ""), item.get("path", ""))
     password = explicit_password
     if not password and ext in {"xls", "xlsx"}:
         password = os.environ.get("READER_CONVERSION_PASSWORD", "")
-    ole_xlsx = ext == "xlsx" and source.read_bytes()[:8] == OLE_SIGNATURE
-    if (password or ole_xlsx) and ext in {"doc", "docx", "ppt", "pptx", "pps", "xls", "xlsx"}:
-        import msoffcrypto
-        with source.open("rb") as encrypted:
-            document = None
-            try:
-                document = msoffcrypto.OfficeFile(encrypted)
-            except Exception:
-                if explicit_password:
-                    raise
-            if document is not None and document.is_encrypted():
-                if not password:
-                    raise RuntimeError(
-                        "encrypted spreadsheet requires READER_CONVERSION_PASSWORD or a source password"
-                    )
-                decrypted_source = work / f"decrypted.{ext}"
-                document.load_key(password=password)
-                with decrypted_source.open("wb") as decrypted:
-                    document.decrypt(decrypted)
-                source = decrypted_source
-    if ext == "pdf":
-        if item.get("profile") == GBK_PDF_CONTRACT[0]:
-            try:
-                from .repair_gbk_pdf import repair_pdf
-            except ImportError:
-                from repair_gbk_pdf import repair_pdf
-            repair_pdf(source, target)
-            return
-        if not password:
-            shutil.copyfile(source, target)
-            return
-        run_checked(["qpdf", f"--password={password}", "--decrypt", str(source), str(target)])
-    elif ext in {"htm", "html"}:
-        source_url = item.get("source_url")
-        if source_url:
-            prepared = inline_html_resources(source, source_url, work)
-        else:
-            prepared = work / "sanitized.html"
-            prepared.write_text(sanitize_html(decode_html_source(source)), encoding="utf-8")
-        shutil.copyfile(prepared, target)
-    elif ext == "doc":
-        out = work / "office"
-        out.mkdir()
-        with source.open("rb") as handle:
-            prefix = handle.read(256).lstrip(b"\xef\xbb\xbf\x00\t\r\n ")
-        office_source = source
-        if prefix.lower().startswith((b"<html", b"<!doctype html")):
-            office_source = work / "source.html"
-            shutil.copyfile(source, office_source)
-            intermediate = work / "html-office"
-            intermediate.mkdir()
-            run_checked(["libreoffice", "--headless", f"-env:UserInstallation={office_profile}", "--convert-to", "odt", "--outdir", str(intermediate), str(office_source)])
-            office_source = intermediate / "source.odt"
-            if not office_source.is_file():
-                raise RuntimeError("LibreOffice produced no ODT from HTML source")
-        run_checked(["libreoffice", "--headless", f"-env:UserInstallation={office_profile}", "--convert-to", "docx", "--outdir", str(out), str(office_source)])
-        produced = out / f"{office_source.stem}.docx"
-        if not produced.exists():
-            raise RuntimeError("LibreOffice produced no DOCX")
-        shutil.move(produced, target)
-    elif ext == "docx":
+    ole_xlsx = _is_ole_xlsx(ext, source)
+    if not (password or ole_xlsx) or ext not in {"doc", "docx", "ppt", "pptx", "pps", "xls", "xlsx"}:
+        return source, password
+    import msoffcrypto
+
+    with source.open("rb") as encrypted:
+        document = None
         try:
-            with zipfile.ZipFile(source) as archive:
-                archive.getinfo("word/document.xml")
-            shutil.copyfile(source, target)
-        except (zipfile.BadZipFile, KeyError):
-            with source.open("rb") as handle:
-                is_ole = handle.read(8) == OLE_SIGNATURE
-            if is_ole:
-                out = work / "mislabeled-office"
-                out.mkdir()
-                mislabeled = work / "mislabeled.doc"
-                shutil.copyfile(source, mislabeled)
-                run_checked(["libreoffice", "--headless", f"-env:UserInstallation={office_profile}", "--convert-to", "docx", "--outdir", str(out), str(mislabeled)])
-                produced = out / "mislabeled.docx"
-                if not produced.is_file():
-                    raise RuntimeError("LibreOffice produced no DOCX from mislabeled source")
-                shutil.move(produced, target)
-            else:
+            document = msoffcrypto.OfficeFile(encrypted)
+        except Exception:
+            if explicit_password:
                 raise
+        if document is not None and document.is_encrypted():
+            if not password:
+                raise RuntimeError(
+                    "encrypted spreadsheet requires READER_CONVERSION_PASSWORD or a source password"
+                )
+            decrypted_source = work / f"decrypted.{ext}"
+            document.load_key(password=password)
+            with decrypted_source.open("wb") as decrypted:
+                document.decrypt(decrypted)
+            source = decrypted_source
+    return source, password
+
+
+def _convert_pdf(item: dict, source: Path, target: Path, password: str | None) -> None:
+    if item.get("profile") == GBK_PDF_CONTRACT[0]:
+        try:
+            from .repair_gbk_pdf import repair_pdf
+        except ImportError:
+            from repair_gbk_pdf import repair_pdf
+        repair_pdf(source, target)
+    elif password:
+        run_checked(["qpdf", f"--password={password}", "--decrypt", str(source), str(target)])
+    else:
+        shutil.copyfile(source, target)
+
+
+def _convert_html(item: dict, source: Path, target: Path, work: Path) -> None:
+    source_url = item.get("source_url")
+    if source_url:
+        prepared = inline_html_resources(source, source_url, work)
+    else:
+        prepared = work / "sanitized.html"
+        prepared.write_text(sanitize_html(decode_html_source(source)), encoding="utf-8")
+    shutil.copyfile(prepared, target)
+
+
+def _run_libreoffice(source: Path, output: Path, office_profile: str, output_format: str) -> None:
+    run_checked([
+        "libreoffice", "--headless", f"-env:UserInstallation={office_profile}",
+        "--convert-to", output_format, "--outdir", str(output), str(source),
+    ])
+
+
+def _convert_doc(source: Path, target: Path, work: Path, office_profile: str) -> None:
+    out = work / "office"
+    out.mkdir()
+    with source.open("rb") as handle:
+        prefix = handle.read(256).lstrip(b"\xef\xbb\xbf\x00\t\r\n ")
+    office_source = source
+    if prefix.lower().startswith((b"<html", b"<!doctype html")):
+        office_source = work / "source.html"
+        shutil.copyfile(source, office_source)
+        intermediate = work / "html-office"
+        intermediate.mkdir()
+        _run_libreoffice(office_source, intermediate, office_profile, "odt")
+        office_source = intermediate / "source.odt"
+        if not office_source.is_file():
+            raise RuntimeError("LibreOffice produced no ODT from HTML source")
+    _run_libreoffice(office_source, out, office_profile, "docx")
+    produced = out / f"{office_source.stem}.docx"
+    if not produced.exists():
+        raise RuntimeError("LibreOffice produced no DOCX")
+    shutil.move(produced, target)
+
+
+def _convert_docx(source: Path, target: Path, work: Path, office_profile: str) -> None:
+    try:
+        with zipfile.ZipFile(source) as archive:
+            archive.getinfo("word/document.xml")
+        shutil.copyfile(source, target)
+    except (zipfile.BadZipFile, KeyError):
+        with source.open("rb") as handle:
+            is_ole = handle.read(8) == OLE_SIGNATURE
+        if not is_ole:
+            raise
+        out = work / "mislabeled-office"
+        out.mkdir()
+        mislabeled = work / "mislabeled.doc"
+        shutil.copyfile(source, mislabeled)
+        _run_libreoffice(mislabeled, out, office_profile, "docx")
+        produced = out / "mislabeled.docx"
+        if not produced.is_file():
+            raise RuntimeError("LibreOffice produced no DOCX from mislabeled source")
+        shutil.move(produced, target)
+
+
+def _convert_office_html(ext: str, source: Path, target: Path, work: Path, office_profile: str) -> None:
+    output = work / f"{ext}-html"
+    output.mkdir()
+    _run_libreoffice(source, output, office_profile, "html")
+    generated = output / f"{source.stem}.html"
+    if not generated.is_file():
+        raise RuntimeError(f"LibreOffice produced no HTML from {ext.upper()}")
+    document = generated.read_text(encoding="utf-8", errors="replace")
+    target.write_text(inline_local_html_resources(document, output, output), encoding="utf-8")
+
+
+def _spreadsheet_with_matching_suffix(ext: str, source: Path, work: Path, stem: str) -> Path:
+    if _is_ole_xlsx(ext, source):
+        renamed = work / f"{stem}.xls"
+    elif ext == "xls" and zipfile.is_zipfile(source):
+        with zipfile.ZipFile(source) as workbook:
+            is_ooxml_workbook = "xl/workbook.xml" in workbook.namelist()
+        if not is_ooxml_workbook:
+            return source
+        renamed = work / f"{stem}.xlsx"
+    else:
+        return source
+    shutil.copyfile(source, renamed)
+    return renamed
+
+
+def _convert_office(item: dict, source: Path, target: Path, work: Path, office_profile: str) -> None:
+    ext = item["extension"]
+    if ext == "doc":
+        _convert_doc(source, target, work, office_profile)
+        return
+    if ext == "docx":
+        _convert_docx(source, target, work, office_profile)
+        return
+    if ext in {"odt", "rtf"}:
+        _convert_office_html(ext, source, target, work, office_profile)
+        return
+    if item.get("profile") == SPREADSHEET_HTML_PROFILE:
+        spreadsheet_source = _spreadsheet_with_matching_suffix(ext, source, work, "spreadsheet-source")
+        convert_spreadsheet_to_html(spreadsheet_source, target, work, item)
+        return
+
+    out = work / "office-pdf"
+    out.mkdir()
+    if ext == 'pptx':
+        try:
+            from . import office_symbol_fonts
+        except ImportError:
+            import office_symbol_fonts
+        office_source, _ = office_symbol_fonts.prepare(source, work)
+    else:
+        office_source = _spreadsheet_with_matching_suffix(ext, source, work, "source")
+    _run_libreoffice(office_source, out, office_profile, "pdf")
+    produced = out / f"{office_source.stem}.pdf"
+    if not produced.is_file():
+        raise RuntimeError("LibreOffice produced no PDF")
+    shutil.move(produced, target)
+
+
+def _convert_image_or_copy(item: dict, source: Path, target: Path) -> None:
+    # Serve a CDN-friendly derivative without modifying the source repository.
+    if item.get("reader_mode") == "image" and item.get("output_name", "").endswith(".webp"):
+        convert_reader_image(source, target)
+    else:
+        shutil.copyfile(source, target)
+
+
+def _convert_other_format(item: dict, source: Path, target: Path, work: Path) -> None:
+    ext = item["extension"]
+    if ext in {"htm", "html"}:
+        _convert_html(item, source, target, work)
     elif ext in {"txt", "md", "markdown", "vcf", "ini"}:
         shutil.copyfile(source, target)
     elif ext in {"jpg", "jpeg", "png", "gif", "bmp", "webp", "psd"}:
-        # Keep the source repository untouched, but serve one CDN-friendly
-        # image format from the shared Reader bucket.
-        if item.get("reader_mode") == "image" and item.get("output_name", "").endswith(".webp"):
-            convert_reader_image(source, target)
-        else:
-            shutil.copyfile(source, target)
-    elif ext == "pdf" and item.get("profile") == "native-pdf-v1":
-        shutil.copyfile(source, target)
+        _convert_image_or_copy(item, source, target)
     elif ext in {"epub", "mobi", "azw3", "fb2"} and item.get("reader_mode") == "foliate":
         shutil.copyfile(source, target)
-    elif ext == "odt":
-        output = work / "odt-html"
-        output.mkdir()
-        run_checked(["libreoffice", "--headless", f"-env:UserInstallation={office_profile}", "--convert-to", "html", "--outdir", str(output), str(source)])
-        generated = output / f"{source.stem}.html"
-        if not generated.is_file():
-            raise RuntimeError("LibreOffice produced no HTML from ODT")
-        target.write_text(inline_local_html_resources(generated.read_text(encoding="utf-8", errors="replace"), output, output), encoding="utf-8")
     elif ext in {"mobi", "azw3", "fb2"}:
         run_checked(["ebook-convert", str(source), str(target), "--flow-size", "0"])
-    elif ext == "rtf":
-        intermediate = work / "rtf-html"
-        intermediate.mkdir()
-        run_checked([
-            "libreoffice", "--headless", f"-env:UserInstallation={office_profile}",
-            "--convert-to", "html", "--outdir", str(intermediate), str(source),
-        ])
-        html_source = intermediate / f"{source.stem}.html"
-        if not html_source.is_file():
-            raise RuntimeError("LibreOffice produced no HTML from RTF")
-        target.write_text(inline_local_html_resources(html_source.read_text(encoding="utf-8", errors="replace"), intermediate, intermediate), encoding="utf-8")
     elif ext == "chm":
         convert_chm(source, target, work)
     elif ext in {"tif", "tiff"}:
         convert_tiff(source, target, work)
-    elif ext in {"ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps"}:
-        if item.get("profile") == SPREADSHEET_HTML_PROFILE:
-            spreadsheet_source = source
-            if ext == "xlsx" and source.read_bytes()[:8] == OLE_SIGNATURE:
-                spreadsheet_source = work / "spreadsheet-source.xls"
-                shutil.copyfile(source, spreadsheet_source)
-            elif ext == "xls" and zipfile.is_zipfile(source):
-                with zipfile.ZipFile(source) as workbook:
-                    is_ooxml_workbook = "xl/workbook.xml" in workbook.namelist()
-                if is_ooxml_workbook:
-                    spreadsheet_source = work / "spreadsheet-source.xlsx"
-                    shutil.copyfile(source, spreadsheet_source)
-            convert_spreadsheet_to_html(spreadsheet_source, target, work, item)
-            return
-        out = work / "office-pdf"
-        out.mkdir()
-        office_source = source
-        if ext == 'pptx':
-            try:
-                from . import office_symbol_fonts
-            except ImportError:
-                import office_symbol_fonts
-            office_source, _ = office_symbol_fonts.prepare(source, work)
-        if ext == "xlsx" and source.read_bytes()[:8] == OLE_SIGNATURE:
-            office_source = work / "source.xls"
-            shutil.copyfile(source, office_source)
-        elif ext == "xls" and zipfile.is_zipfile(source):
-            with zipfile.ZipFile(source) as workbook:
-                is_ooxml_workbook = "xl/workbook.xml" in workbook.namelist()
-            if is_ooxml_workbook:
-                office_source = work / "source.xlsx"
-                shutil.copyfile(source, office_source)
-        run_checked([
-            "libreoffice", "--headless", f"-env:UserInstallation={office_profile}",
-            "--convert-to", "pdf", "--outdir", str(out), str(office_source),
-        ])
-        produced = out / f"{office_source.stem}.pdf"
-        if not produced.is_file():
-            raise RuntimeError("LibreOffice produced no PDF")
-        shutil.move(produced, target)
     elif ext in {"mht", "mhtml"}:
         mhtml_to_html(source, target)
     elif ext == "ps":
@@ -2165,33 +2297,29 @@ def convert_file(item: dict, source: Path, target: Path, work: Path,
         ], timeout_seconds=POSTSCRIPT_COMMAND_TIMEOUT_SECONDS)
     elif ext in {"caj", "kdh"}:
         convert_caj_family(source, target, work)
-    elif ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx"} and (
-            ext != "asx" or item.get("source_media_mode") == "audio"):
-        run_checked([
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
-            "-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "3", str(target),
-        ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
-    elif ext in {"asx", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv", "mov", "mp4"}:
-        if ext in {"asx", "rm", "rmvb"} and item.get("source_media_mode") == "audio":
-            run_checked([
-                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "lavfi", "-i", "color=c=black:s=640x360:r=1",
-                "-i", str(source), "-map", "0:v:0", "-map", "1:a:0", "-shortest",
-                "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(target),
-            ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
-            return
-        run_checked([
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-            "-map_metadata", "-1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-            "-movflags", "+faststart", str(target),
-        ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
     else:
-        raise ValueError(f"unsupported conversion extension: {ext}")
+        _convert_legacy_media(item, source, target)
+
+
+def convert_file(item: dict, source: Path, target: Path, work: Path,
+                 source_sha256: str = "", object_path: str = "") -> None:
+    ext = item["extension"]
+    _reject_retired_djvu(ext)
+    if item.get("profile") == NATIVE_MEDIA_PROFILE or item.get("reader_mode") == "swf":
+        shutil.copyfile(source, target)
+        return
+    if item.get("transcode_media"):
+        transcode = _transcode_audio if item["reader_mode"] == "audio" else _transcode_video
+        transcode(source, target)
+        return
+    office_profile = (work / "libreoffice-profile").resolve().as_uri()
+    source, password = _prepare_office_source(item, source, work)
+    if ext == "pdf":
+        _convert_pdf(item, source, target, password)
+    elif ext in {"doc", "docx", "odt", "rtf", "ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps"}:
+        _convert_office(item, source, target, work, office_profile)
+    else:
+        _convert_other_format(item, source, target, work)
 
 
 def normalized_office_pdf(source: Path, work: Path) -> Path:
@@ -2210,37 +2338,40 @@ def normalized_office_pdf(source: Path, work: Path) -> Path:
     return pdf
 
 
-def validate_output(path: Path, reader_mode: str, *, native_media=False) -> None:
-    if not path.exists() or path.stat().st_size == 0:
-        raise RuntimeError("conversion output is empty")
-    if path.stat().st_size > MAX_SOURCE_BYTES:
-        raise RuntimeError("conversion output exceeds size limit")
+def _validate_flat_output(path: Path, reader_mode: str) -> None:
     if reader_mode == "pdf" and not path.read_bytes()[:5] == b"%PDF-":
         raise RuntimeError("conversion output is not a PDF")
     if reader_mode == "html" and not path.read_bytes():
         raise RuntimeError("conversion output is empty HTML")
     if reader_mode in {"text", "markdown", "image"} and not path.read_bytes():
         raise RuntimeError("conversion output is empty")
+    if reader_mode == "foliate" and path.stat().st_size == 0:
+        raise RuntimeError("conversion output is empty")
+    if reader_mode == "swf" and path.read_bytes()[:3] not in {b"FWS", b"CWS", b"ZWS"}:
+        raise RuntimeError("conversion output is not a SWF")
+
+
+def validate_output(path: Path, reader_mode: str, *, native_media=False) -> None:
+    if not path.exists() or path.stat().st_size == 0:
+        raise RuntimeError("conversion output is empty")
+    if path.stat().st_size > MAX_SOURCE_BYTES:
+        raise RuntimeError("conversion output exceeds size limit")
     if reader_mode == "epub":
         with zipfile.ZipFile(path) as archive:
             if archive.read("mimetype") != b"application/epub+zip":
                 raise RuntimeError("conversion output is not an EPUB")
-    if reader_mode == "foliate" and path.stat().st_size == 0:
-        raise RuntimeError("conversion output is empty")
-    if reader_mode == "docx":
+    elif reader_mode == "docx":
         with zipfile.ZipFile(path) as archive:
             names = set(archive.namelist())
             if "[Content_Types].xml" not in names or "word/document.xml" not in names:
                 raise RuntimeError("conversion output is not a DOCX")
             if not archive.read("word/document.xml").strip():
                 raise RuntimeError("DOCX document body is empty")
-    if reader_mode in {"audio", "video"}:
-        if native_media:
-            validate_native_media_output(path, reader_mode)
-        else:
-            validate_media_output(path, reader_mode)
-    if reader_mode == "swf" and path.read_bytes()[:3] not in {b"FWS", b"CWS", b"ZWS"}:
-        raise RuntimeError("conversion output is not a SWF")
+    elif reader_mode in {"audio", "video"}:
+        validate_media = validate_native_media_output if native_media else validate_media_output
+        validate_media(path, reader_mode)
+    else:
+        _validate_flat_output(path, reader_mode)
 
 
 def validate_chm_epub(path: Path) -> None:
@@ -2253,39 +2384,23 @@ def validate_chm_epub(path: Path) -> None:
         except (KeyError, ET.ParseError, AttributeError) as exc:
             raise RuntimeError("converted CHM EPUB has no package document") from exc
 
-        manifest = {
-            item.attrib.get("id"): item
-            for item in package.findall(".//{*}manifest/{*}item")
-            if item.attrib.get("id")
-        }
-        spine = [item.attrib.get("idref") for item in package.findall(".//{*}spine/{*}itemref")]
-        if not spine:
-            raise RuntimeError("converted CHM EPUB has no spine")
-
+        label = "converted CHM EPUB"
+        manifest, spine = _epub_spine(package, label)
         readable_characters = 0
         base = posixpath.dirname(opf_path)
         for idref in spine:
-            item = manifest.get(idref)
-            if item is None or not item.attrib.get("href"):
-                raise RuntimeError("converted CHM EPUB has an invalid spine reference")
-            href = urllib.parse.unquote(item.attrib["href"].split("#", 1)[0])
-            document_path = posixpath.normpath(posixpath.join(base, href))
+            document_path = _epub_spine_path(manifest.get(idref), base, label)
             try:
                 document = archive.read(document_path).decode("utf-8", "replace")
             except KeyError as exc:
                 raise RuntimeError("converted CHM EPUB spine document is missing") from exc
-            if re.search(r"<(?:script|object|embed|iframe)\b", document, re.IGNORECASE):
-                raise RuntimeError("converted CHM EPUB contains active content")
-            if re.search(r"\b(?:src|poster)\s*=\s*[\"']\s*(?:https?:)?//", document, re.IGNORECASE):
-                raise RuntimeError("converted CHM EPUB contains an external embedded resource")
+            # CHM reports active content before attempting to parse the spine XML.
+            _validate_epub_embeds(document, label)
             try:
                 root = ET.fromstring(document)
             except ET.ParseError as exc:
                 raise RuntimeError("converted CHM EPUB has malformed spine content") from exc
-            body = root.find(".//{*}body")
-            if body is not None:
-                text = html.unescape("".join(body.itertext()))
-                readable_characters += len(re.sub(r"\s+", "", text))
+            readable_characters += _epub_body_characters(root)
         if readable_characters < 20:
             raise RuntimeError("converted CHM EPUB has no readable content")
 
@@ -2311,151 +2426,177 @@ def validate_office_pdf(path: Path, item: dict, work: Path, source: Path | None 
         validate_output(path, "pdf")
 
 
-def convert_item(item: dict, bundle: Path, reusable: dict | None = None) -> dict:
-    if str(item["extension"]).lower().lstrip(".") == "djvu":
-        # A stale generic queue must not download, reuse or create a derivative.
-        # Native DjVu admission/probing belongs to the account render worker.
-        raise RuntimeError("DJVU-to-PDF conversion is retired; use the native DJVU render/OCR worker")
-    with tempfile.TemporaryDirectory(prefix="reader-convert-") as root:
-        work = Path(root)
-        source = work / f"source.{item['extension']}"
-        digest, source_bytes = download_source(item["source_url"], source)
-        if item.get("profile") == NATIVE_MEDIA_PROFILE:
-            item = prepare_native_media_item(item, source)
+def _prepare_conversion_item(item: dict, source: Path, source_bytes: int) -> dict:
+    if item.get("profile") == NATIVE_MEDIA_PROFILE:
+        item = prepare_native_media_item(item, source)
+    if item["extension"] in {"asx", "rm", "rmvb"}:
+        item = dict(item)
+        item["source_media_mode"] = source_media_mode(source)
         if item["extension"] == "asx":
-            item = dict(item)
-            item["source_media_mode"] = source_media_mode(source)
             if item["source_media_mode"] == "audio":
                 item.update(profile="ffmpeg-audio-mp3-v1", reader_mode="audio", output_name="audio.mp3")
             else:
                 item.update(profile="ffmpeg-video-mp4-h264-aac-v1", reader_mode="video", output_name="video.mp4")
-        if item["extension"] in {"rm", "rmvb"}:
-            item = dict(item)
-            item["source_media_mode"] = source_media_mode(source)
-        if item["extension"] in {"mht", "mhtml"} and source_bytes > MAX_MHTML_SOURCE_BYTES:
-            raise RuntimeError("MHTML source exceeds size limit")
-        identity = reusable_object_key(
-            digest, item["profile"], extension=item["extension"],
-            source_revision=item["source_revision"], key=item["key"],
-        )
-        existing = (reusable or {}).get(identity)
-        profile_path = object_profile_path(
-            item["profile"], extension=item["extension"],
-            source_revision=item["source_revision"], key=item["key"],
-        )
-        if item.get("output_name") == "page-manifest.json":
-            profile_path = hashlib.sha256(
-                f"{item['key']}\0{item['profile']}".encode("utf-8")
-            ).hexdigest()[:16]
-        reusable_path = existing.get("path") if existing else None
-        object_path = reusable_path or (
-            f"objects/{digest[:2]}/{digest}/{profile_path}/{item['output_name']}"
-        )
-        validate_storage_path(object_path)
+    if item["extension"] in {"mht", "mhtml"} and source_bytes > MAX_MHTML_SOURCE_BYTES:
+        raise RuntimeError("MHTML source exceeds size limit")
+    return item
+
+
+def _artifact_location(item: dict, digest: str, reusable: dict | None) -> tuple[str, dict | None]:
+    identity = reusable_object_key(
+        digest, item["profile"], extension=item["extension"],
+        source_revision=item["source_revision"], key=item["key"],
+    )
+    existing = (reusable or {}).get(identity)
+    profile_path = object_profile_path(
+        item["profile"], extension=item["extension"],
+        source_revision=item["source_revision"], key=item["key"],
+    )
+    if item.get("output_name") == "page-manifest.json":
+        profile_path = hashlib.sha256(
+            f"{item['key']}\0{item['profile']}".encode("utf-8")
+        ).hexdigest()[:16]
+    reusable_path = existing.get("path") if existing else None
+    object_path = reusable_path or f"objects/{digest[:2]}/{digest}/{profile_path}/{item['output_name']}"
+    validate_storage_path(object_path)
+    return object_path, existing
+
+
+def _validate_artifact_output(path: Path, item: dict) -> None:
+    if item.get("output_name") == "page-manifest.json":
+        validate_page_manifest(path)
+    else:
+        validate_output(path, item["reader_mode"], native_media=item.get("profile") == NATIVE_MEDIA_PROFILE)
+
+
+def _download_reusable_artifact(target: Path, item: dict, existing: dict) -> bool:
+    try:
+        asset_url = f"https://huggingface.co/datasets/{READER_ASSETS_REPO}/resolve/main/{existing['path']}"
+        download_existing(asset_url, target, existing["sha256"])
+    except Exception as error:
+        if not is_remote_not_found(error):
+            raise
+        # The manifest can outlive the dataset object. Rebuild at the same
+        # content-addressed path from the source.
+        print(f"reusable Reader object missing; rebuilding "
+              f"{item.get('repo', '')}/{item.get('path', item['key'])}")
+        return False
+    if target.stat().st_size != existing["bytes"]:
+        raise RuntimeError("reusable reader artifact size mismatch")
+    return True
+
+
+def _install_staged_pages(temporary: Path, target: Path) -> None:
+    staged_pages = temporary.parent / "pages"
+    final_pages = target.parent / "pages"
+    if not staged_pages.is_dir():
+        raise RuntimeError("spreadsheet page stream is missing")
+    if final_pages.exists():
+        shutil.rmtree(final_pages)
+    shutil.move(staged_pages, final_pages)
+
+
+def _convert_artifact(item: dict, source: Path, target: Path, work: Path,
+                      digest: str, object_path: str) -> None:
+    temporary = work / item["output_name"]
+    if item.get("output_name") == "page-manifest.json":
+        convert_file(item, source, temporary, work, digest, object_path)
+    else:
+        convert_file(item, source, temporary, work)
+    if item["reader_mode"] == "epub" and item["extension"] != "chm":
+        sanitize_chm_epub(temporary, work)
+    _validate_artifact_output(temporary, item)
+    if item["extension"] in {"odt", "rtf", "chm"}:
+        validate_html_content(temporary)
+    if (item["extension"] in {"doc", "docx", "htm", "html", "ppt", "pptx", "pps", "odp",
+                             "xls", "xlsx", "csv", "ods", "wps"}
+            and item["reader_mode"] == "pdf" and item.get("output_name") != "page-manifest.json"):
+        validate_office_pdf(temporary, item, work, source)
+    validate_reader_content(temporary, item, work)
+    if item.get("output_name") == "page-manifest.json":
+        # Install pages before their manifest, while the artifact lock is held.
+        _install_staged_pages(temporary, target)
+    shutil.move(temporary, target)
+
+
+def _ensure_artifact(item: dict, source: Path, target: Path, work: Path,
+                     digest: str, object_path: str, existing: dict | None) -> bool:
+    reused = existing is not None
+    with artifact_lock(target):
+        if target.exists():
+            _validate_artifact_output(target, item)
+            if item["extension"] == "chm":
+                if item["reader_mode"] == "epub":
+                    validate_chm_epub(target)
+                else:
+                    validate_html_content(target)
+            validate_reader_content(target, item, work)
+            if existing and file_sha256(target) != existing["sha256"]:
+                raise RuntimeError("reusable reader artifact digest mismatch")
+            return reused
+        if existing:
+            if _download_reusable_artifact(target, item, existing):
+                _validate_artifact_output(target, item)
+                validate_reader_content(target, item, work)
+                return True
+            reused = False
+        _convert_artifact(item, source, target, work, digest, object_path)
+        return reused
+
+
+def _build_chapter_bundle(item: dict, source: Path, target: Path, work: Path,
+                          bundle: Path, object_path: str) -> str:
+    try:
+        from . import epub_chapters
+    except ImportError:
+        import epub_chapters
+    chapter_source = target
+    if item["extension"] == "epub":
+        # Preserve the original spine, text and links. Normalizing
+        # an EPUB again can split chapters and alter source text.
+        chapter_source = source
+    elif item["extension"] in {"mobi", "azw3", "fb2"}:
+        chapter_source = work / "chapter-source.epub"
+        run_checked(["ebook-convert", str(source), str(chapter_source), "--flow-size", "0"],
+                    timeout_seconds=EPUB_COMMAND_TIMEOUT_SECONDS)
+        validate_output(chapter_source, "epub")
+    # Calibre versions can produce different bytes under one profile. Hash all
+    # resources so those builds never overwrite each other's immutable URLs.
+    staged_chapters = work / "chapter-bundle"
+    epub_chapters.build_bundle(
+        chapter_source, staged_chapters,
+        include_all_documents=item["extension"] == "chm",
+        preserve_toc_targets=item["extension"] == "chm",
+    )
+    chapter_parent = (Path(*Path(object_path).parts[:3])
+                      / epub_chapters.bundle_version(staged_chapters)
+                      / f"{Path(object_path).parent.name}-{EPUB_CHAPTER_PROFILE}")
+    chapter_dir = bundle / chapter_parent / EPUB_CHAPTER_BUNDLE_DIR
+    with artifact_lock(chapter_dir):
+        if not (chapter_dir / "chapter-manifest.json").is_file():
+            chapter_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(staged_chapters, chapter_dir)
+    return (chapter_parent / EPUB_CHAPTER_BUNDLE_DIR / "chapter-manifest.json").as_posix()
+
+
+def convert_item(item: dict, bundle: Path, reusable: dict | None = None) -> dict:
+    # A stale generic queue must not download, reuse or create a derivative.
+    # Native DjVu admission/probing belongs to the account render worker.
+    _reject_retired_djvu(item["extension"])
+    with tempfile.TemporaryDirectory(prefix="reader-convert-") as root:
+        work = Path(root)
+        source = work / f"source.{item['extension']}"
+        digest, source_bytes = download_source(item["source_url"], source)
+        item = _prepare_conversion_item(item, source, source_bytes)
+        object_path, existing = _artifact_location(item, digest, reusable)
         target = bundle / object_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        reused = existing is not None
-        with artifact_lock(target):
-            if not target.exists():
-                if existing:
-                    try:
-                        asset_url = f"https://huggingface.co/datasets/{READER_ASSETS_REPO}/resolve/main/{existing['path']}"
-                        download_existing(asset_url, target, existing["sha256"])
-                    except Exception as error:
-                        if not is_remote_not_found(error):
-                            raise
-                        # The manifest can outlive the dataset object. Rebuild at
-                        # the same content-addressed path from the source instead
-                        # of publishing another broken mapping.
-                        print(f"reusable Reader object missing; rebuilding "
-                              f"{item.get('repo', '')}/{item.get('path', item['key'])}")
-                        existing = None
-                        reused = False
-                if existing:
-                    if target.stat().st_size != existing["bytes"]:
-                        raise RuntimeError("reusable reader artifact size mismatch")
-                    if item.get("output_name") == "page-manifest.json":
-                        validate_page_manifest(target)
-                    else:
-                        validate_output(target, item["reader_mode"], native_media=item.get("profile") == NATIVE_MEDIA_PROFILE)
-                    validate_reader_content(target, item, work)
-                else:
-                    temporary = work / item["output_name"]
-                    if item.get("output_name") == "page-manifest.json":
-                        convert_file(item, source, temporary, work, digest, object_path)
-                    else:
-                        convert_file(item, source, temporary, work)
-                    if item["reader_mode"] == "epub" and item["extension"] != "chm":
-                        sanitize_chm_epub(temporary, work)
-                    if item.get("output_name") == "page-manifest.json":
-                        validate_page_manifest(temporary)
-                    else:
-                        validate_output(temporary, item["reader_mode"], native_media=item.get("profile") == NATIVE_MEDIA_PROFILE)
-                    if item["extension"] in {"odt", "rtf", "chm"}:
-                        validate_html_content(temporary)
-                    if (item["extension"] in {"doc", "docx", "htm", "html", "ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps"}
-                            and item["reader_mode"] == "pdf"
-                            and item.get("output_name") != "page-manifest.json"):
-                        validate_office_pdf(temporary, item, work, source)
-                    validate_reader_content(temporary, item, work)
-                    if item.get("output_name") == "page-manifest.json":
-                        staged_pages = temporary.parent / "pages"
-                        final_pages = target.parent / "pages"
-                        if not staged_pages.is_dir():
-                            raise RuntimeError("spreadsheet page stream is missing")
-                        if final_pages.exists():
-                            shutil.rmtree(final_pages)
-                        shutil.move(staged_pages, final_pages)
-                    shutil.move(temporary, target)
-            else:
-                if item.get("output_name") == "page-manifest.json":
-                    validate_page_manifest(target)
-                else:
-                    validate_output(target, item["reader_mode"], native_media=item.get("profile") == NATIVE_MEDIA_PROFILE)
-                if item["extension"] == "chm" and item["reader_mode"] == "epub":
-                    validate_chm_epub(target)
-                elif item["extension"] == "chm":
-                    validate_html_content(target)
-                validate_reader_content(target, item, work)
-                if existing and file_sha256(target) != existing["sha256"]:
-                    raise RuntimeError("reusable reader artifact digest mismatch")
+        reused = _ensure_artifact(item, source, target, work, digest, object_path, existing)
         chapter_manifest_path = None
         chapter_bundle_error = None
         if needs_epub_chapters(item["extension"], item["reader_mode"], source_bytes):
             try:
-                try:
-                    from . import epub_chapters
-                except ImportError:
-                    import epub_chapters
-                chapter_source = target
-                if item["extension"] == "epub":
-                    # Preserve the original spine, text and links. Normalizing
-                    # an EPUB again can split chapters and alter source text.
-                    chapter_source = source
-                elif item["extension"] in {"mobi", "azw3", "fb2"}:
-                    chapter_source = work / "chapter-source.epub"
-                    run_checked(["ebook-convert", str(source), str(chapter_source), "--flow-size", "0"],
-                                timeout_seconds=EPUB_COMMAND_TIMEOUT_SECONDS)
-                    validate_output(chapter_source, "epub")
-                # Calibre versions can produce different bytes under one
-                # profile. Hash all resources so those builds never overwrite
-                # each other's immutable URLs.
-                staged_chapters = work / "chapter-bundle"
-                epub_chapters.build_bundle(
-                    chapter_source, staged_chapters,
-                    include_all_documents=item["extension"] == "chm",
-                    preserve_toc_targets=item["extension"] == "chm",
-                )
-                chapter_parent = (Path(*Path(object_path).parts[:3])
-                                  / epub_chapters.bundle_version(staged_chapters)
-                                  / f"{Path(object_path).parent.name}-{EPUB_CHAPTER_PROFILE}")
-                chapter_dir = bundle / chapter_parent / EPUB_CHAPTER_BUNDLE_DIR
-                with artifact_lock(chapter_dir):
-                    if not (chapter_dir / "chapter-manifest.json").is_file():
-                        chapter_dir.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(staged_chapters, chapter_dir)
-                chapter_manifest_path = (chapter_parent / EPUB_CHAPTER_BUNDLE_DIR
-                                         / "chapter-manifest.json").as_posix()
+                chapter_manifest_path = _build_chapter_bundle(item, source, target, work, bundle, object_path)
             except Exception as exc:
                 chapter_bundle_error = f"{type(exc).__name__}: {exc}"
                 print(f"warning: {item['repo']}/{item['path']}: EPUB chapter bundle skipped: "
@@ -2465,7 +2606,7 @@ def convert_item(item: dict, bundle: Path, reusable: dict | None = None) -> dict
             "source_sha256": digest, "source_bytes": source_bytes,
             "source_extension": item["extension"], "profile": item["profile"],
             "reader_mode": item["reader_mode"], "path": object_path, "bytes": target.stat().st_size,
-        "sha256": file_sha256(target), "reused": reused,
+            "sha256": file_sha256(target), "reused": reused,
         }
         if (work / 'symbol-conversion.json').is_file():
             evidence = target.parent/'symbol-conversion.json'

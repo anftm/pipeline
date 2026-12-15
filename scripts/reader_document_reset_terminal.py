@@ -27,11 +27,21 @@ def completed(store, reset_id, scope):
         raise ValueError('reset completion state is invalid')
     if value['complete'] is False:
         return None
+    _validate_identity(value, reset_id, scope)
+    _validate_counts(value)
+    _validate_batches(value)
+    return value
+
+
+def _validate_identity(value, reset_id, scope):
     if (value.get('kind') != 'reader-document-reset-collection' or value.get('version') != 1
             or value.get('applied') is not True or value.get('scope') != scope
             or value.get('reset_id') != reset_id or value.get('bucket') != BUCKETS[scope]
             or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('plan_sha256')))):
         raise ValueError('completed reset receipt identity differs')
+
+
+def _validate_counts(value):
     for key in ('planned_objects', 'accepted_objects', 'confirmed_deleted_objects',
                 'planned_bytes', 'confirmed_deleted_bytes', 'remaining_objects', 'retained_objects'):
         if type(value.get(key)) is not int or value[key] < 0:
@@ -41,9 +51,11 @@ def completed(store, reset_id, scope):
             or value['planned_bytes'] != value['confirmed_deleted_bytes']
             or value['remaining_objects'] < value['retained_objects']):
         raise ValueError('completed reset counts disagree')
+
+
+def _validate_batches(value):
     batches = value.get('accepted_batches')
     if (not isinstance(batches, list) or any(not isinstance(b, str) or not re.fullmatch(r'[0-9a-f]{64}', b) for b in batches)
             or len(set(batches)) != len(batches)
             or len(batches) != (value['planned_objects'] + 499) // 500):
         raise ValueError('completed reset batch receipt incomplete')
-    return value

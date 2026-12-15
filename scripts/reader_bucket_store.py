@@ -215,6 +215,17 @@ def s3_error_code(error: BaseException):
             response.get("ResponseMetadata", {}).get("HTTPStatusCode"))
 
 
+def handle_s3_client_error(error, attempt, attempts):
+    code, status = s3_error_code(error)
+    if code == 'NoSuchBucket':
+        raise
+    if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
+        raise S3NotFound(str(error)) from error
+    if (str(code) not in S3_RETRY_CODES and status not in {408, 429, 500, 502, 503, 504}) \
+            or attempt == attempts - 1:
+        raise
+
+
 def retry_s3(operation, attempts: int = 8, sleep=None):
     """Retry transient S3 transport/streaming failures; missing objects stay missing."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -223,14 +234,7 @@ def retry_s3(operation, attempts: int = 8, sleep=None):
         try:
             return operation()
         except ClientError as error:
-            code, status = s3_error_code(error)
-            if code == 'NoSuchBucket':
-                raise
-            if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
-                raise S3NotFound(str(error)) from error
-            if (str(code) not in S3_RETRY_CODES and status not in {408, 429, 500, 502, 503, 504}) \
-                    or attempt == attempts - 1:
-                raise
+            handle_s3_client_error(error, attempt, attempts)
         except (BotoCoreError, OSError) as error:
             if isinstance(error, FileNotFoundError) or attempt == attempts - 1:
                 raise
@@ -238,6 +242,61 @@ def retry_s3(operation, attempts: int = 8, sleep=None):
         print(f"transient Reader S3 request error; retrying in {delay:.1f}s "
               f"(attempt {attempt + 1}/{attempts})", flush=True)
         sleep(delay)
+
+
+def _validate_exact_version_paths(paths):
+    if not isinstance(paths, set) or any(
+            not isinstance(path, str) or not path for path in paths):
+        raise ValueError('invalid exact object-version inventory')
+
+
+def _validate_exact_prefix_limit(max_prefixes):
+    if type(max_prefixes) is not int or max_prefixes < 1:
+        raise ValueError('invalid exact version listing prefix limit')
+
+
+def _exact_version_prefix(path):
+    parts = path.split('/')
+    # Large content-addressed ebook trees contain many chapter files
+    # between manifests. One prefix per two source-hash digits skips
+    # unrelated format namespaces while keeping requests bounded.
+    if (len(parts) >= 5 and parts[0:2] == ['chapters', 'ebook']
+            and re.fullmatch(r'[0-9a-f]{64}', parts[3])):
+        return '/'.join(parts[:3]) + '/' + parts[3][:2]
+    if len(parts) >= 4 and parts[0] == 'objects' and re.fullmatch(r'[0-9a-f]{2}', parts[1]):
+        return '/'.join(parts[:2]) + '/'
+    if len(parts) == 2:
+        # The second component is the filename, not a directory.
+        # Appending a slash to it silently misses e.g. reader-index/
+        # reader_assets.json.gz and all other top-level controls.
+        return parts[0] + '/'
+    if len(parts) >= 2:
+        return '/'.join(parts[:2]) + '/'
+    return path
+
+
+def _list_exact_objects(client, name, prefix, selected):
+    found = {}
+    def listing():
+        found.clear()  # never combine pages from different retry attempts
+        for page in client.get_paginator('list_objects_v2').paginate(Bucket=name, Prefix=prefix):
+            for value in page.get('Contents', []):
+                key = value['Key']
+                if key in selected:
+                    tag = value.get('ETag')
+                    if key in found and found[key] != tag:
+                        raise ValueError('conflicting S3 versions in exact listing: ' + key)
+                    found[key] = tag
+            if len(found) == len(selected):
+                break
+    retry_s3(listing)
+    return found
+
+
+def _clear_prefixed_entries(entries, prefixes):
+    for key in list(entries):
+        if key.startswith(prefixes):
+            entries.pop(key)
 
 
 class S3BucketStore:
@@ -333,9 +392,7 @@ class S3BucketStore:
             shards.extend(nested)
         return files, shards
 
-    def list_files(self, bucket: str, prefixes: tuple[str, ...]) -> set[str]:
-        namespace, name = self._location(bucket)
-        client = self._client(namespace)
+    def _collect_listing_items(self, client, name: str, prefixes: tuple[str, ...]):
         def one(prefix):
             result = {}
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=name, Prefix=prefix):
@@ -357,17 +414,9 @@ class S3BucketStore:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(shards) or 1))) as pool:
             for result in pool.map(lambda shard: retry_s3(lambda: one(shard)), shards):
                 items.update(result)
-        predicate = getattr(self, "root_predicate", None)
-        etags = (self.__dict__.setdefault("root_etags", {}).setdefault(bucket, {}) if predicate else None)
-        object_etags = self.__dict__.setdefault('object_etags', {}).setdefault(bucket, {})
-        for key in list(object_etags):
-            if key.startswith(prefixes):
-                object_etags.pop(key)
-        sizes = self.__dict__.setdefault("object_sizes", {})
-        if etags is not None:
-            for key in list(etags):
-                if key.startswith(prefixes):
-                    etags.pop(key)
+        return items
+
+    def _record_listed_items(self, bucket, items, etags, predicate, object_etags, sizes):
         for key, item in items.items():
             size = item.get("Size")
             if type(size) is int and size >= 0:
@@ -377,7 +426,27 @@ class S3BucketStore:
             if cacheable(key):
                 object_etags[key] = item.get('ETag')
                 self.__dict__.setdefault('object_modified', {})[(bucket, key)] = item.get('LastModified')
+
+    def list_files(self, bucket: str, prefixes: tuple[str, ...]) -> set[str]:
+        namespace, name = self._location(bucket)
+        client = self._client(namespace)
+        items = self._collect_listing_items(client, name, prefixes)
+        predicate = getattr(self, "root_predicate", None)
+        etags = (self.__dict__.setdefault("root_etags", {}).setdefault(bucket, {}) if predicate else None)
+        object_etags = self.__dict__.setdefault('object_etags', {}).setdefault(bucket, {})
+        _clear_prefixed_entries(object_etags, prefixes)
+        sizes = self.__dict__.setdefault("object_sizes", {})
+        if etags is not None:
+            _clear_prefixed_entries(etags, prefixes)
+        self._record_listed_items(bucket, items, etags, predicate, object_etags, sizes)
         return set(items)
+
+    def _list_root_top(self, client, name: str):
+        top, children = {}, []
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=name, Prefix="reader-index/", Delimiter="/"):
+            top.update((item["Key"], item) for item in page.get("Contents", []))
+            children.extend(item["Prefix"] for item in page.get("CommonPrefixes", []))
+        return top, children
 
     def list_roots(self, bucket: str, parents: set[str]) -> dict[str, str | None]:
         """List only GC root locations: all of reader-index/ plus known index directories."""
@@ -394,10 +463,7 @@ class S3BucketStore:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=name, Prefix=prefix):
                 items.update((item["Key"], item) for item in page.get("Contents", []))
             return items
-        top, children = {}, []
-        for page in client.get_paginator("list_objects_v2").paginate(Bucket=name, Prefix="reader-index/", Delimiter="/"):
-            top.update((item["Key"], item) for item in page.get("Contents", []))
-            children.extend(item["Prefix"] for item in page.get("CommonPrefixes", []))
+        top, children = self._list_root_top(client, name)
         jobs = [(deep, child) for child in children] + [(flat, parent) for parent in sorted(parents)]
         workers = getattr(self, "list_workers", 32)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs) or 1))) as pool:
@@ -415,57 +481,23 @@ class S3BucketStore:
         The caller chooses exact keys; sibling objects are ignored. A missing or
         weak validator is never proof that a previously read document survived.
         """
-        if not isinstance(paths, set) or any(not isinstance(path, str) or not path for path in paths):
-            raise ValueError('invalid exact object-version inventory')
+        _validate_exact_version_paths(paths)
         if not paths:
             return {}
         namespace, name = self._location(bucket)
         client = self._client(namespace)
 
-        if type(max_prefixes) is not int or max_prefixes < 1:
-            raise ValueError('invalid exact version listing prefix limit')
+        _validate_exact_prefix_limit(max_prefixes)
         groups = {}
         for path in paths:
-            parts = path.split('/')
-            # Large content-addressed ebook trees contain many chapter files
-            # between manifests. One prefix per two source-hash digits skips
-            # unrelated format namespaces while keeping requests bounded.
-            if (len(parts) >= 5 and parts[0:2] == ['chapters', 'ebook']
-                    and re.fullmatch(r'[0-9a-f]{64}', parts[3])):
-                prefix = '/'.join(parts[:3]) + '/' + parts[3][:2]
-            elif len(parts) >= 4 and parts[0] == 'objects' and re.fullmatch(r'[0-9a-f]{2}', parts[1]):
-                prefix = '/'.join(parts[:2]) + '/'
-            elif len(parts) == 2:
-                # The second component is the filename, not a directory.
-                # Appending a slash to it silently misses e.g. reader-index/
-                # reader_assets.json.gz and all other top-level controls.
-                prefix = parts[0] + '/'
-            elif len(parts) >= 2:
-                prefix = '/'.join(parts[:2]) + '/'
-            else:
-                prefix = path
-            groups.setdefault(prefix, set()).add(path)
+            groups.setdefault(_exact_version_prefix(path), set()).add(path)
         prefixes = sorted(groups.items())
         if len(prefixes) > max_prefixes:
             prefixes = [(os.path.commonprefix(sorted(paths)), paths)]
 
         def one(item):
             prefix, selected = item
-            found = {}
-            def listing():
-                found.clear()  # never combine pages from different retry attempts
-                for page in client.get_paginator('list_objects_v2').paginate(Bucket=name, Prefix=prefix):
-                    for value in page.get('Contents', []):
-                        key = value['Key']
-                        if key in selected:
-                            tag = value.get('ETag')
-                            if key in found and found[key] != tag:
-                                raise ValueError('conflicting S3 versions in exact listing: ' + key)
-                            found[key] = tag
-                    if len(found) == len(selected):
-                        break
-            retry_s3(listing)
-            return found
+            return _list_exact_objects(client, name, prefix, selected)
 
         found = {}
         workers = max(1, min(getattr(self, 'list_workers', 4), len(prefixes)))

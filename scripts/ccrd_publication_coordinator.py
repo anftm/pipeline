@@ -105,6 +105,25 @@ def apply_space_once(store, *, candidate_plan: dict, description: dict, api, sta
                        before_commit=lambda: tx.check_write_claim(store, claimed, operation='space'))
 
 
+def _require_space_activation(current: tx.Current, observed_revision,
+                             activation_result) -> None:
+    if (not isinstance(activation_result, dict) or activation_result.get('revision') != observed_revision
+            or activation_result.get('kind') != 'ccrd-space-activation-observation'
+            or activation_result.get('generation') != current.record['candidate_generation']
+            or activation_result.get('manifest_sha256') != current.record['candidate_manifest_sha256']
+            or activation_result.get('runtime_observed_twice') is not True):
+        raise ValueError('CCRD activation and recovery identities differ')
+
+
+def _require_space_consumer(current: tx.Current, consumed, text) -> None:
+    if (not isinstance(consumed, dict) or consumed.get('generation') != current.record['candidate_generation']
+            or consumed.get('cw0') != text or consumed.get('cw0_bytes_verified') is not True
+            or consumed.get('status_observed_twice') is not True
+            or not isinstance(consumed.get('loaded_sources'), list)
+            or sorted(consumed['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']):
+        raise ValueError('CCRD consumer did not load the intended text and four sources')
+
+
 def observe_space(store, *, api, get=space._get, child_of=recovery.direct_child,
                   observe_activation=activation.observe, observe_consumer=consumer.observe) -> dict:
     """Reconcile a possibly-sent Space commit; never performs a write."""
@@ -116,22 +135,12 @@ def observe_space(store, *, api, get=space._get, child_of=recovery.direct_child,
         return result
     activation_result = observe_activation(api, generation=current.record['candidate_generation'],
                                            manifest_sha256=current.record['candidate_manifest_sha256'])
-    if (not isinstance(activation_result, dict) or activation_result.get('revision') != observed['revision']
-            or activation_result.get('kind') != 'ccrd-space-activation-observation'
-            or activation_result.get('generation') != current.record['candidate_generation']
-            or activation_result.get('manifest_sha256') != current.record['candidate_manifest_sha256']
-            or activation_result.get('runtime_observed_twice') is not True):
-        raise ValueError('CCRD activation and recovery identities differ')
+    _require_space_activation(current, observed['revision'], activation_result)
     manifest = json.loads(bytes.fromhex(intent['candidate_manifest_hex']))
     expected = manifest['source_overrides'][str(space.source.CORPUS_PATH)]
     text = {key: expected[key] for key in ('sha256', 'bytes')}
     consumed = observe_consumer(current.record['candidate_generation'], text)
-    if (not isinstance(consumed, dict) or consumed.get('generation') != current.record['candidate_generation']
-            or consumed.get('cw0') != text or consumed.get('cw0_bytes_verified') is not True
-            or consumed.get('status_observed_twice') is not True
-            or not isinstance(consumed.get('loaded_sources'), list)
-            or sorted(consumed['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']):
-        raise ValueError('CCRD consumer did not load the intended text and four sources')
+    _require_space_consumer(current, consumed, text)
     evidence = lifecycle.canonical({'version': 1, 'kind': 'ccrd-activation-evidence',
                                     'revision': observed['revision'], 'generation': current.record['candidate_generation'],
                                     'manifest_sha256': current.record['candidate_manifest_sha256'],

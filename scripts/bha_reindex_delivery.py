@@ -128,6 +128,144 @@ def apply_once(store, *, operation: str, token: str, inspect_live, post=_post) -
             'state': updated.record['state'], 'consumer_verified': False, 'external_writers_verified': False}
 
 
+def _recover_claimed(store, current, job, job_id):
+    # Identical trees alone never identify the request. Legacy jobs without
+    # an operation ID remain blocked; recovery only records acceptance.
+    # A reused operation must not adopt the job observed before this POST.
+    baseline_job = current.record['baseline_job']
+    if (not _job_matches(job, current.record, job_id)
+            or isinstance(baseline_job, dict) and job_id == baseline_job.get('job_id')
+            or job.get('state') not in {'accepted', 'running', 'succeeded', 'failed'}):
+        return {'status': 'job-uncorrelated', 'journal_advanced': False, 'external_writers_verified': False}
+    recovered = journal.accepted(store, current, job_id=job_id)
+    return {'status': 'accepted', 'job_id': job_id, 'sequence': recovered.record['sequence'],
+            'journal_advanced': True, 'external_writers_verified': False}
+
+
+def _validate_sample_targets(rows, record):
+    for row in rows:
+        key = str(row.get('archive')) if isinstance(row, dict) else ''
+        if (key not in record['archive_commits'] or row.get('commit') != record['archive_commits'][key]
+                or row.get('tree') != record['archive_revisions'][key]
+                or row.get('preview_article_equal') is not True or row.get('exact_title_search_found') is not True):
+            raise ValueError('BHA consumer sample does not match target revision')
+
+
+def _verify_consumer_samples(verify_samples, record, data):
+    if verify_samples is None:
+        raise ValueError('BHA actual consumer sample verification is required')
+    sample_report = verify_samples()
+    if (not isinstance(sample_report, dict) or sample_report.get('consumer_health_observed_twice') is not True
+            or sample_report.get('remote_writes') != 0 or not isinstance(sample_report.get('samples'), list)
+            or not sample_report['samples']):
+        raise ValueError('BHA consumer sample verification is incomplete')
+    _validate_sample_targets(sample_report['samples'], record)
+    empty_rows = sample_report.get('empty_archives', [])
+    empty_archives = empty.validate_serving(empty_rows, record['archive_commits'],
+                                           record['archive_revisions'], data.get('build_fingerprint'))
+    observed_archives = {row['archive'] for row in sample_report['samples']} | empty_archives
+    if record['mode'] == 'incremental' and not set(record['changed_archives']).issubset(observed_archives):
+        raise ValueError('BHA consumer samples do not cover all changed archives')
+    return sample_report, empty_rows
+
+
+def _require_stable_status(data, record, job, job_id, previous, message):
+    observed_job = data.get('job') if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or not _job_matches(observed_job, record, job_id)
+            or observed_job.get('state') != 'succeeded'
+            or observed_job.get('finished_at') != job.get('finished_at')
+            or observed_job.get('changed') != job.get('changed')
+            or data.get('build_fingerprint') != previous.get('build_fingerprint')
+            or data.get('index_status') != 'ready' or data.get('switch_pending') is not False
+            or planning._trees(data.get('archive_revisions'), 'consumer trees') != record['archive_revisions']):
+        raise ValueError(message)
+
+
+def _read_health_snapshot(fetch):
+    health = consumer_samples._object(fetch(consumer_samples.BASE + '/api/health',
+                                           consumer_samples.MAX_HEALTH), 'health')
+    observed = consumer_samples.health(json.dumps(health).encode('utf-8'))
+    return observed, health.get('bucket_snapshot') if isinstance(health, dict) else None
+
+
+def _snapshot_is_published(status):
+    return (isinstance(status, dict) and status.get('state') == 'published'
+            and status.get('stage') == 'complete')
+
+
+def _snapshot_is_current(status, job):
+    if (not _snapshot_is_published(status) or not isinstance(status.get('snapshot'), str)
+            or not snapshots.GEN.fullmatch(status['snapshot'])
+            or type(status.get('updated_at')) is not int or status['updated_at'] < job['finished_at']):
+        return False
+    return True
+
+
+def _snapshot_identity_is_valid(snapshot):
+    if (not isinstance(snapshot.get('generation'), str) or not snapshot['generation']
+            or not isinstance(snapshot.get('manifest_sha256'), str)
+            or not journal.SHA.fullmatch(snapshot['manifest_sha256'])):
+        return False
+    return True
+
+
+def _validate_snapshot_evidence(snapshot, status, record):
+    if (not isinstance(snapshot, dict) or snapshot.get('kind') != 'bha-durable-snapshot-observation'
+            or snapshot.get('generation') != status['snapshot']
+            or snapshot.get('manifest_verified') is not True or snapshot.get('sidecars_verified') is not True
+            or snapshot.get('archive_revisions') != record['archive_revisions']
+            or snapshot.get('remote_writes') != 0 or snapshot.get('external_writers_verified') is not False
+            or not _snapshot_identity_is_valid(snapshot)):
+        raise ValueError('BHA snapshot evidence is missing, incomplete or differs from target')
+
+
+def _validate_snapshot_serving(snapshot, observed_health, later):
+    # A snapshot hash alone cannot verify an Elasticsearch restore.
+    if (snapshot.get('restore_verified') is not False
+            or snapshot.get('document_count') != observed_health['document_count']
+            or snapshot.get('build_fingerprint') != later.get('build_fingerprint')):
+        raise ValueError('BHA snapshot evidence has an unsupported restore or serving identity claim')
+
+
+def _verify_succeeded(store, current, data, job, job_id, *, status, verify_samples, verify_snapshot, fetch):
+    record = current.record
+    if (job.get('state') != 'succeeded' or data.get('index_status') != 'ready' or data.get('switch_pending') is not False
+            or planning._trees(data.get('archive_revisions'), 'consumer trees') != record['archive_revisions']):
+        raise ValueError('BHA job has not produced the exact ready target revisions')
+    sample_report, empty_rows = _verify_consumer_samples(verify_samples, record, data)
+    later = status()
+    _require_stable_status(later, record, job, job_id, data, 'BHA consumer changed during acceptance')
+    # Snapshot publication follows job success asynchronously. Only a job that
+    # switched the serving generation can be paired to its published snapshot.
+    if verify_snapshot is None or type(job.get('finished_at')) is not int or job.get('changed') is not True:
+        return {'status': 'snapshot-unverified', 'job_id': job_id, 'journal_advanced': False,
+                'external_writers_verified': False}
+    # Match the post-job snapshot reported by the live service *and* full byte
+    # hashes; a same-tree snapshot from an earlier full rebuild is insufficient.
+    observed_health, snapshot_status = _read_health_snapshot(fetch)
+    if not _snapshot_is_current(snapshot_status, job):
+        return {'status': 'snapshot-pending', 'job_id': job_id, 'journal_advanced': False,
+                'external_writers_verified': False}
+    snapshot = verify_snapshot(record['archive_revisions'], full_sidecars=True,
+                               expected_generation=snapshot_status['snapshot'], not_before=job['finished_at'])
+    _validate_snapshot_evidence(snapshot, snapshot_status, record)
+    _validate_snapshot_serving(snapshot, observed_health, later)
+    after_health, after_snapshot = _read_health_snapshot(fetch)
+    if (after_health != observed_health or not _snapshot_is_published(after_snapshot)
+            or after_snapshot.get('snapshot') != snapshot_status['snapshot']):
+        raise ValueError('BHA snapshot status changed during acceptance')
+    final = status()
+    _require_stable_status(final, record, job, job_id, later, 'BHA consumer changed during snapshot acceptance')
+    result = {'job_id': job_id, 'state': 'succeeded', 'consumer_revisions_verified': True,
+              'samples': sample_report['samples'], 'sample_count': len(sample_report['samples']),
+              'empty_archives': empty_rows,
+              'snapshot_generation': snapshot['generation'], 'snapshot_manifest_sha256': snapshot['manifest_sha256'],
+              'snapshot_sidecars_verified': True, 'snapshot_restore_verified': False}
+    terminal = journal.terminal(store, current, state='verified', result=result)
+    return {'status': 'verified', 'job_id': job_id, 'sequence': terminal.record['sequence'],
+            'journal_advanced': True, 'external_writers_verified': False}
+
+
 def reconcile(store, *, operation: str, token: str, status=_raw_status, verify_samples=None,
               verify_snapshot=None, fetch=consumer_samples.get) -> dict:
     """Accept exact job, live target, samples and independently observed snapshot.
@@ -145,17 +283,7 @@ def reconcile(store, *, operation: str, token: str, status=_raw_status, verify_s
         return {'status': 'job-unknown', 'journal_advanced': False, 'external_writers_verified': False}
     job_id = job.get('job_id')
     if current.record['state'] == 'claimed':
-        # Identical trees alone never identify the request. Legacy jobs without
-        # an operation ID remain blocked; recovery only records acceptance.
-        # A reused operation must not adopt the job observed before this POST.
-        baseline_job = current.record['baseline_job']
-        if (not _job_matches(job, current.record, job_id)
-                or isinstance(baseline_job, dict) and job_id == baseline_job.get('job_id')
-                or job.get('state') not in {'accepted', 'running', 'succeeded', 'failed'}):
-            return {'status': 'job-uncorrelated', 'journal_advanced': False, 'external_writers_verified': False}
-        recovered = journal.accepted(store, current, job_id=job_id)
-        return {'status': 'accepted', 'job_id': job_id, 'sequence': recovered.record['sequence'],
-                'journal_advanced': True, 'external_writers_verified': False}
+        return _recover_claimed(store, current, job, job_id)
     if job_id != current.record['job_id'] or not _job_matches(job, current.record, job_id):
         raise ValueError('BHA status job does not match the accepted job and targets')
     if job.get('state') in {'accepted', 'running'}:
@@ -166,101 +294,5 @@ def reconcile(store, *, operation: str, token: str, status=_raw_status, verify_s
         terminal = journal.terminal(store, current, state='failed', result=result)
         return {'status': 'failed', 'job_id': job_id, 'sequence': terminal.record['sequence'],
                 'journal_advanced': True, 'external_writers_verified': False}
-    if (job.get('state') != 'succeeded' or data.get('index_status') != 'ready' or data.get('switch_pending') is not False
-            or planning._trees(data.get('archive_revisions'), 'consumer trees') != current.record['archive_revisions']):
-        raise ValueError('BHA job has not produced the exact ready target revisions')
-    if verify_samples is None:
-        raise ValueError('BHA actual consumer sample verification is required')
-    sample_report = verify_samples()
-    if (not isinstance(sample_report, dict) or sample_report.get('consumer_health_observed_twice') is not True
-            or sample_report.get('remote_writes') != 0 or not isinstance(sample_report.get('samples'), list)
-            or not sample_report['samples']):
-        raise ValueError('BHA consumer sample verification is incomplete')
-    for row in sample_report['samples']:
-        key = str(row.get('archive')) if isinstance(row, dict) else ''
-        if (key not in current.record['archive_commits'] or row.get('commit') != current.record['archive_commits'][key]
-                or row.get('tree') != current.record['archive_revisions'][key]
-                or row.get('preview_article_equal') is not True or row.get('exact_title_search_found') is not True):
-            raise ValueError('BHA consumer sample does not match target revision')
-    empty_rows = sample_report.get('empty_archives', [])
-    empty_archives = empty.validate_serving(empty_rows, current.record['archive_commits'],
-                                           current.record['archive_revisions'], data.get('build_fingerprint'))
-    observed_archives = {row['archive'] for row in sample_report['samples']} | empty_archives
-    if (current.record['mode'] == 'incremental'
-            and not set(current.record['changed_archives']).issubset(observed_archives)):
-        raise ValueError('BHA consumer samples do not cover all changed archives')
-    later = status(token)
-    later_job = later.get('job') if isinstance(later, dict) else None
-    if (not isinstance(later, dict) or not _job_matches(later_job, current.record, job_id)
-            or later_job.get('state') != 'succeeded'
-            or later_job.get('finished_at') != job.get('finished_at')
-            or later_job.get('changed') != job.get('changed')
-            or later.get('build_fingerprint') != data.get('build_fingerprint')
-            or later.get('index_status') != 'ready' or later.get('switch_pending') is not False
-            or planning._trees(later.get('archive_revisions'), 'consumer trees') != current.record['archive_revisions']):
-        raise ValueError('BHA consumer changed during acceptance')
-    # The service marks its job succeeded before asynchronous snapshot
-    # publication. Do not call that a durable, restart-safe index update.
-    if verify_snapshot is None or type(job.get('finished_at')) is not int:
-        return {'status': 'snapshot-unverified', 'job_id': job_id, 'journal_advanced': False,
-                'external_writers_verified': False}
-    # A successful job that did not switch the serving generation cannot be
-    # paired to a newly published snapshot by timing alone.
-    if job.get('changed') is not True:
-        return {'status': 'snapshot-unverified', 'job_id': job_id, 'journal_advanced': False,
-                'external_writers_verified': False}
-    # Match the post-job snapshot reported by the live service *and* full byte
-    # hashes; a same-tree snapshot from an earlier full rebuild is insufficient.
-    health = consumer_samples._object(fetch(consumer_samples.BASE + '/api/health',
-                                              consumer_samples.MAX_HEALTH), 'health')
-    observed_health = consumer_samples.health(json.dumps(health).encode('utf-8'))
-    snapshot_status = health.get('bucket_snapshot') if isinstance(health, dict) else None
-    if (not isinstance(snapshot_status, dict) or snapshot_status.get('state') != 'published'
-            or snapshot_status.get('stage') != 'complete' or not isinstance(snapshot_status.get('snapshot'), str)
-            or not snapshots.GEN.fullmatch(snapshot_status['snapshot'])
-            or type(snapshot_status.get('updated_at')) is not int or snapshot_status['updated_at'] < job['finished_at']):
-        return {'status': 'snapshot-pending', 'job_id': job_id, 'journal_advanced': False,
-                'external_writers_verified': False}
-    snapshot = verify_snapshot(current.record['archive_revisions'], full_sidecars=True,
-                               expected_generation=snapshot_status['snapshot'], not_before=job['finished_at'])
-    if (not isinstance(snapshot, dict) or snapshot.get('kind') != 'bha-durable-snapshot-observation'
-            or snapshot.get('generation') != snapshot_status['snapshot']
-            or snapshot.get('manifest_verified') is not True or snapshot.get('sidecars_verified') is not True
-            or snapshot.get('archive_revisions') != current.record['archive_revisions']
-            or snapshot.get('remote_writes') != 0 or snapshot.get('external_writers_verified') is not False
-            or not isinstance(snapshot.get('generation'), str) or not snapshot['generation']
-            or not isinstance(snapshot.get('manifest_sha256'), str)
-            or not journal.SHA.fullmatch(snapshot['manifest_sha256'])):
-        raise ValueError('BHA snapshot evidence is missing, incomplete or differs from target')
-    # The hashes do not verify an Elasticsearch restore. Preserve that limit in
-    # the terminal result rather than treating a snapshot as a restore test.
-    if (snapshot.get('restore_verified') is not False
-            or snapshot.get('document_count') != observed_health['document_count']
-            or snapshot.get('build_fingerprint') != later.get('build_fingerprint')):
-        raise ValueError('BHA snapshot evidence has an unsupported restore or serving identity claim')
-    health_after = consumer_samples._object(fetch(consumer_samples.BASE + '/api/health',
-                                                    consumer_samples.MAX_HEALTH), 'health')
-    after_health = consumer_samples.health(json.dumps(health_after).encode('utf-8'))
-    after_snapshot = health_after.get('bucket_snapshot') if isinstance(health_after, dict) else None
-    if (after_health != observed_health or not isinstance(after_snapshot, dict) or after_snapshot.get('state') != 'published'
-            or after_snapshot.get('stage') != 'complete'
-            or after_snapshot.get('snapshot') != snapshot_status['snapshot']):
-        raise ValueError('BHA snapshot status changed during acceptance')
-    final = status(token)
-    final_job = final.get('job') if isinstance(final, dict) else None
-    if (not isinstance(final, dict) or not _job_matches(final_job, current.record, job_id)
-            or final_job.get('state') != 'succeeded'
-            or final_job.get('finished_at') != job.get('finished_at')
-            or final_job.get('changed') != job.get('changed')
-            or final.get('build_fingerprint') != later.get('build_fingerprint')
-            or final.get('index_status') != 'ready' or final.get('switch_pending') is not False
-            or planning._trees(final.get('archive_revisions'), 'consumer trees') != current.record['archive_revisions']):
-        raise ValueError('BHA consumer changed during snapshot acceptance')
-    result = {'job_id': job_id, 'state': 'succeeded', 'consumer_revisions_verified': True,
-              'samples': sample_report['samples'], 'sample_count': len(sample_report['samples']),
-              'empty_archives': empty_rows,
-              'snapshot_generation': snapshot['generation'], 'snapshot_manifest_sha256': snapshot['manifest_sha256'],
-              'snapshot_sidecars_verified': True, 'snapshot_restore_verified': False}
-    terminal = journal.terminal(store, current, state='verified', result=result)
-    return {'status': 'verified', 'job_id': job_id, 'sequence': terminal.record['sequence'],
-            'journal_advanced': True, 'external_writers_verified': False}
+    return _verify_succeeded(store, current, data, job, job_id, status=lambda: status(token),
+                             verify_samples=verify_samples, verify_snapshot=verify_snapshot, fetch=fetch)

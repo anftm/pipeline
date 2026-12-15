@@ -64,9 +64,12 @@ def _load_posting(db: sqlite3.Connection, token: bytes, documents: int) -> list[
     return postings.decode(row[0], expected_count=row[1], maximum=documents)
 
 
-def _preflight(db: sqlite3.Connection, old_text: str, expected_documents: int) -> tuple[set[bytes], dict[bytes, int]]:
+def _validate_document_count(expected_documents: int) -> None:
     if type(expected_documents) is not int or not 1 <= expected_documents <= MAX_DOCUMENTS:
         raise ValueError('invalid expected document count')
+
+
+def _check_index_structure(db: sqlite3.Connection, expected_documents: int) -> None:
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
     if not {'metadata', 'documents', 'content_fts', 'postings', 'snippet_anchors'} <= tables:
         raise ValueError('CCRD CW index lacks required tables')
@@ -78,10 +81,16 @@ def _preflight(db: sqlite3.Connection, old_text: str, expected_documents: int) -
         raise ValueError('CCRD CW index document counts differ')
     if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
         raise ValueError('CCRD CW SQLite quick check failed')
+
+
+def _check_stored_text(db: sqlite3.Connection, old_text: str) -> None:
     target = db.execute('SELECT summary FROM documents WHERE doc_id=?', (DOC_ID,)).fetchall()
     fts = db.execute('SELECT content FROM content_fts WHERE rowid=?', (DOC_NUMBER,)).fetchall()
     if target != [(features.summarize(old_text),)] or fts != [(features.normalized(old_text),)]:
         raise ValueError('CCRD CW:0 stored text differs from the approved old text')
+
+
+def _check_snippet_anchors(db: sqlite3.Connection, old_text: str) -> dict[bytes, int]:
     expected_anchors = features.anchors(old_text)
     cursor = db.execute('SELECT token_hash,char_offset FROM snippet_anchors WHERE doc_number=?', (DOC_NUMBER,))
     actual_anchors = {}
@@ -91,10 +100,22 @@ def _preflight(db: sqlite3.Connection, old_text: str, expected_documents: int) -
         actual_anchors[token] = offset
     if actual_anchors != expected_anchors:
         raise ValueError('CCRD CW:0 snippet anchors differ from approved old text')
-    old_tokens = features.token_hashes(old_text)
+    return expected_anchors
+
+
+def _check_expected_postings(db: sqlite3.Connection, old_tokens: set[bytes], documents: int) -> None:
     for token in old_tokens:
-        if DOC_NUMBER not in _load_posting(db, token, expected_documents):
+        if DOC_NUMBER not in _load_posting(db, token, documents):
             raise ValueError('CCRD CW:0 expected posting is absent')
+
+
+def _preflight(db: sqlite3.Connection, old_text: str, expected_documents: int) -> tuple[set[bytes], dict[bytes, int]]:
+    _validate_document_count(expected_documents)
+    _check_index_structure(db, expected_documents)
+    _check_stored_text(db, old_text)
+    expected_anchors = _check_snippet_anchors(db, old_text)
+    old_tokens = features.token_hashes(old_text)
+    _check_expected_postings(db, old_tokens, expected_documents)
     return old_tokens, expected_anchors
 
 
@@ -146,11 +167,10 @@ def audit_unchanged(source: Path, candidate: Path, *, documents: int) -> dict:
         new.close()
 
 
-def _audit_postings(old: sqlite3.Connection, new: sqlite3.Connection, documents: int) -> dict:
+def _merge_posting_rows(old: sqlite3.Connection, new: sqlite3.Connection):
     first = old.execute('SELECT token_hash,docs,doc_count FROM postings ORDER BY token_hash')
     second = new.execute('SELECT token_hash,docs,doc_count FROM postings ORDER BY token_hash')
     left, right = first.fetchone(), second.fetchone()
-    old_rows = new_rows = changed = 0
     while left is not None or right is not None:
         if right is None or left is not None and left[0] < right[0]:
             old_row, new_row = left, None
@@ -161,19 +181,32 @@ def _audit_postings(old: sqlite3.Connection, new: sqlite3.Connection, documents:
         else:
             old_row, new_row = left, right
             left, right = first.fetchone(), second.fetchone()
+        yield old_row, new_row
+
+
+def _valid_posting_row(row: tuple) -> bool:
+    return (isinstance(row[0], bytes) and len(row[0]) == 16
+            and type(row[2]) is int and row[2] >= 1)
+
+
+def _check_changed_posting(old_row, new_row, documents: int) -> None:
+    old_ids = postings.decode(old_row[1], expected_count=old_row[2], maximum=documents) if old_row else []
+    new_ids = postings.decode(new_row[1], expected_count=new_row[2], maximum=documents) if new_row else []
+    if [value for value in old_ids if value != DOC_NUMBER] != [value for value in new_ids if value != DOC_NUMBER]:
+        raise ValueError('CCRD non-target posting membership changed')
+
+
+def _audit_postings(old: sqlite3.Connection, new: sqlite3.Connection, documents: int) -> dict:
+    old_rows = new_rows = changed = 0
+    for old_row, new_row in _merge_posting_rows(old, new):
         old_rows += old_row is not None
         new_rows += new_row is not None
         if old_row and new_row and old_row[1:] == new_row[1:]:
             continue
-        if ((old_row and (not isinstance(old_row[0], bytes) or len(old_row[0]) != 16
-                         or type(old_row[2]) is not int or old_row[2] < 1))
-                or (new_row and (not isinstance(new_row[0], bytes) or len(new_row[0]) != 16
-                                 or type(new_row[2]) is not int or new_row[2] < 1))):
+        if ((old_row and not _valid_posting_row(old_row))
+                or (new_row and not _valid_posting_row(new_row))):
             raise ValueError('CCRD changed posting row has an invalid identity or count')
-        old_ids = postings.decode(old_row[1], expected_count=old_row[2], maximum=documents) if old_row else []
-        new_ids = postings.decode(new_row[1], expected_count=new_row[2], maximum=documents) if new_row else []
-        if [value for value in old_ids if value != DOC_NUMBER] != [value for value in new_ids if value != DOC_NUMBER]:
-            raise ValueError('CCRD non-target posting membership changed')
+        _check_changed_posting(old_row, new_row, documents)
         changed += 1
     return {'old_posting_rows': old_rows, 'new_posting_rows': new_rows, 'changed_posting_keys_checked': changed}
 

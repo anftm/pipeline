@@ -38,14 +38,15 @@ def _validate_description(value: dict) -> None:
         raise ValueError('CCRD candidate description identity differs')
 
 
-def make(pointer: bytes, description: dict) -> dict:
-    _validate_description(description)
-    parent = assembly._parent(pointer, description.get('parent_pointer_sha256'))
+def _validate_parent_description(parent: dict, description: dict) -> None:
     if description.get('parent_generation') != parent['generation']:
         raise ValueError('CCRD candidate parent generation differs')
     preserved = description.get('preserved_databases')
     if preserved != {name: parent['databases'][name] for name in ('CCRD', 'RMRB', 'PLA')}:
         raise ValueError('CCRD candidate changed unrelated source database identities')
+
+
+def _validate_metadata(parent: dict, description: dict) -> dict:
     metadata = description.get('metadata')
     archives = description.get('archives')
     if not isinstance(metadata, dict) or set(metadata) != assembly.transport.METADATA_FILES:
@@ -54,10 +55,17 @@ def make(pointer: bytes, description: dict) -> dict:
         raise ValueError('CCRD candidate archive identities differ from parent')
     if description.get('metadata_target_files') != sorted(patch.PATHS):
         raise ValueError('CCRD candidate metadata target inventory differs')
+    return metadata
+
+
+def _validate_source_override(parent: dict, description: dict) -> dict:
     if (not isinstance(parent.get('source_overrides'), dict)
             or set(parent['source_overrides']) != {str(source.CORPUS_PATH)}):
         raise ValueError('CCRD parent has unsupported source overrides')
-    parent_override = parent['source_overrides'][str(source.CORPUS_PATH)]
+    return parent['source_overrides'][str(source.CORPUS_PATH)]
+
+
+def _validate_text_identity(parent_override: dict, description: dict) -> dict:
     old_text, new_text = description.get('old_text'), description.get('new_text')
     if (not isinstance(old_text, dict) or set(old_text) != {'bytes', 'sha256'}
             or old_text != {key: parent_override.get(key) for key in ('bytes', 'sha256')}
@@ -65,11 +73,17 @@ def make(pointer: bytes, description: dict) -> dict:
             or type(new_text['bytes']) is not int or new_text['bytes'] < 1 or new_text == old_text):
         raise ValueError('CCRD text identity differs from parent or is unchanged')
     lifecycle.sha(new_text['sha256'])
+    return new_text
+
+
+def _validate_source_observation(new_text: dict, description: dict) -> None:
     observed_source = description.get('source_observation')
     if (not isinstance(observed_source, dict) or observed_source.get('sha256') != new_text['sha256']
             or observed_source.get('bytes') != new_text['bytes'] or observed_source.get('source_stable') is not True):
         raise ValueError('CCRD candidate source observation differs')
-    parent_refs = assembly._metadata_parent(parent)
+
+
+def _validate_metadata_members(metadata: dict, parent_refs: dict) -> None:
     for name, item in metadata.items():
         old = parent_refs[name]
         if (not isinstance(item, dict) or set(item) != {'source', 'parent_path', 'sha256', 'bytes'}
@@ -79,11 +93,27 @@ def make(pointer: bytes, description: dict) -> dict:
         lifecycle.sha(item['sha256'])
         if name not in patch.PATHS and (item['sha256'], item['bytes']) != (old['sha256'], old['bytes']):
             raise ValueError('unchanged CCRD metadata differs from parent')
+
+
+def _validate_cw_database(parent: dict, description: dict) -> None:
     cw = description.get('cw_database')
     if (not isinstance(cw, dict) or set(cw) != {'parent_path', 'sha256', 'bytes'}
             or cw['parent_path'] != parent['databases']['CW']['path'] or type(cw['bytes']) is not int or cw['bytes'] < 1):
         raise ValueError('invalid CCRD CW candidate identity')
     lifecycle.sha(cw['sha256'])
+
+
+def make(pointer: bytes, description: dict) -> dict:
+    _validate_description(description)
+    parent = assembly._parent(pointer, description.get('parent_pointer_sha256'))
+    _validate_parent_description(parent, description)
+    metadata = _validate_metadata(parent, description)
+    parent_override = _validate_source_override(parent, description)
+    new_text = _validate_text_identity(parent_override, description)
+    _validate_source_observation(new_text, description)
+    parent_refs = assembly._metadata_parent(parent)
+    _validate_metadata_members(metadata, parent_refs)
+    _validate_cw_database(parent, description)
     return _construct(parent, description)
 
 

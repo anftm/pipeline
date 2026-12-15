@@ -189,58 +189,86 @@ def build(item, work, token, bucket):
     return {"key": f"{item['repo']}\0{item['path']}", "repo": item["repo"], "path": item["path"], "extension": ext, "source_revision": item["revision"], "source_sha256": source_hash, "mode": "document-stream", "bucket": bucket, "object": object_path, "manifest": manifest_path, "bytes": output.stat().st_size, "sha256": digest}, {object_path: str(output), manifest_path: str(manifest)}
 
 
+def _validate_options(a):
+    if a.limit < 0:
+        raise ValueError("limit must be non-negative")
+    ext = a.extension.lower().lstrip(".")
+    if ext != "all" and ext not in EXTENSIONS:
+        raise ValueError(f"unsupported office extension: {ext}")
+    return ext
+
+
+def _category(ext):
+    if ext == "all":
+        raise ValueError("office worker must process one extension")
+    return f"documents/office/{ext}"
+
+
+def _load_published_state(bucket, category, token):
+    old = index(bucket, category, token)
+    merged = {e.get("key"): e for e in old.get("files", [])
+              if isinstance(e, dict) and e.get("key")}
+    failures = {e.get("key"): e for e in old.get("failures", [])
+                if isinstance(e, dict) and e.get("key")}
+    return merged, failures
+
+
+def _item_key(item):
+    return f"{item['repo']}\0{item['path']}"
+
+
+def _process_item(key, item, number, root, token, bucket, merged, failures, entries, uploads):
+    try:
+        entry, files = build(item, root / str(number), token, bucket)
+    except Exception as error:
+        failures[key] = {
+            "key": key, "repo": item["repo"], "path": item["path"],
+            "source_revision": item["revision"],
+            "error": f"{type(error).__name__}: {error}"[:1000],
+        }
+        print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
+    else:
+        entries.append(entry)
+        merged[key] = entry
+        failures.pop(key, None)
+        uploads.update(files)
+
+
+def _report(entries, failures, apply):
+    if not entries and not failures:
+        print("no pending office sources")
+        return 0
+    print(f"processed {len(entries)} office stream(s), failures={len(failures)}")
+    if not apply:
+        print("report-only; pass --apply to publish")
+    return 0
+
+
 def main():
     a = args()
-    if a.limit < 0: raise ValueError("limit must be non-negative")
-    ext = a.extension.lower().lstrip(".")
-    if ext != "all" and ext not in EXTENSIONS: raise ValueError(f"unsupported office extension: {ext}")
+    ext = _validate_options(a)
     token = os.environ.get("HF_TOKEN")
     revisions = json.loads(a.revisions.read_text(encoding="utf-8"))
     selected = records(a.search_data, revisions, ext)
     entries, uploads = [], {}
     with tempfile.TemporaryDirectory(prefix="reader-office-") as directory:
         root = Path(directory)
-        if ext == "all":
-            raise ValueError("office worker must process one extension")
-        category = f"documents/office/{ext}"
-        old = index(a.bucket, category, token)
-        merged = {e.get("key"): e for e in old.get("files", [])
-                  if isinstance(e, dict) and e.get("key")}
-        failures = {e.get("key"): e for e in old.get("failures", [])
-                    if isinstance(e, dict) and e.get("key")}
+        category = _category(ext)
+        merged, failures = _load_published_state(a.bucket, category, token)
         checkpoint_count = 0
         for number, item in enumerate(selected):
             if a.limit and len(entries) >= a.limit: break
-            key = f"{item['repo']}\0{item['path']}"
+            key = _item_key(item)
             if merged.get(key, {}).get("source_revision") == item["revision"]:
                 continue
-            try: entry, files = build(item, root / str(number), token, a.bucket)
-            except Exception as error:
-                failures[key] = {
-                    "key": key, "repo": item["repo"], "path": item["path"],
-                    "source_revision": item["revision"],
-                    "error": f"{type(error).__name__}: {error}"[:1000],
-                }
-                checkpoint_count += 1
-                print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
-            else:
-                entries.append(entry)
-                merged[key] = entry
-                failures.pop(key, None)
-                uploads.update(files)
-                checkpoint_count += 1
+            _process_item(key, item, number, root, token, a.bucket, merged, failures, entries, uploads)
+            checkpoint_count += 1
             if checkpoint_count >= CHECKPOINT_SIZE:
                 publish_checkpoint(a.bucket, category, root, merged, failures, uploads, token, a.apply)
                 checkpoint_count = 0
         if checkpoint_count or entries or failures:
             publish_checkpoint(a.bucket, category, root, merged, failures, uploads, token, a.apply)
-        if not entries and not failures:
-            print("no pending office sources")
-            return 0
-        print(f"processed {len(entries)} office stream(s), failures={len(failures)}")
-        if not a.apply:
-            print("report-only; pass --apply to publish")
-    return 0
+        return _report(entries, failures, a.apply)
 
 
 if __name__ == "__main__": raise SystemExit(main())

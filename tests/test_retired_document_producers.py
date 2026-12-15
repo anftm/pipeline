@@ -119,7 +119,9 @@ class RetiredDocumentProducerTests(unittest.TestCase):
         self.assertEqual(inputs['operation']['options'],
                          ['inspect', 'unify', 'ack', 'retire', 'withdraw', 'reset-documents',
                           'remove-route', 'restore-route', 'verify-route', 'migrate-derived', 'resume-derived',
-                          'redirect-derived', 'reconcile-derived-index', 'reconcile-sidecar', 'compact-legacy-history', 'publish-generation', 'verify-generation'])
+                          'redirect-derived', 'finalize-derived-redirects', 'replace-derived-history',
+                          'refresh-reader-consumers', 'reconcile-derived-index', 'reconcile-sidecar',
+                          'compact-legacy-history', 'publish-generation', 'verify-generation', 'verify-pages-lane'])
         self.assertEqual(inputs['operation']['default'], 'inspect')
         self.assertFalse(inputs['apply']['default'])
 

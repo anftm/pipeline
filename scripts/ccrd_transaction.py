@@ -77,7 +77,7 @@ def _head(raw: bytes) -> dict:
     return value
 
 
-def _record(raw: bytes) -> dict:
+def _record_schema(raw):
     keys = {'version', 'kind', 'transaction', 'sequence', 'prior', 'state', 'parent_sha256', 'candidate_generation',
             'candidate_manifest_sha256', 'activation_plan_sha256', 'durable_intent_sha256', 'parent_space_revision', 'space_revision',
             'evidence_sha256', 'rollback_revision', 'rollback_evidence_sha256'}
@@ -91,12 +91,19 @@ def _record(raw: bytes) -> dict:
         keys.add('previous_transaction')
     if isinstance(preview, dict) and preview.get('version') == 3:
         keys.add('write_claim')
-    value = _exact(raw, keys)
-    if (type(value['version']) is not int or value['version'] not in {1, 2, 3} or value['kind'] != 'ccrd-cw0-transaction-record'
+    return _exact(raw, keys)
+
+
+def _record_identity(value):
+    if (type(value['version']) is not int or value['version'] not in {1, 2, 3}
+            or value['kind'] != 'ccrd-cw0-transaction-record'
             or type(value['sequence']) is not int or not 0 <= value['sequence'] <= 1_000_000
             or not isinstance(value['state'], str) or value['state'] not in STATES):
         raise ValueError('invalid CCRD transaction record')
     _match(value['transaction'], ID, 'transaction ID')
+
+
+def _record_previous_reference(value):
     if value['version'] in {2, 3} and value['previous_transaction'] is not None:
         previous = value['previous_transaction']
         if not isinstance(previous, dict) or set(previous) != {'transaction', 'record', 'sequence'}:
@@ -106,6 +113,9 @@ def _record(raw: bytes) -> dict:
         if (previous['transaction'] == value['transaction'] or type(previous['sequence']) is not int
                 or not 0 <= previous['sequence'] < MAX_TRANSACTION_RECORDS):
             raise ValueError('invalid CCRD previous transaction identity')
+
+
+def _record_digests(value):
     for key in ('parent_sha256', 'candidate_manifest_sha256', 'activation_plan_sha256', 'durable_intent_sha256'):
         _match(value[key], SHA, key)
     _match(value['candidate_generation'], GEN, 'candidate generation')
@@ -120,6 +130,9 @@ def _record(raw: bytes) -> dict:
         _match(value['rollback_evidence_sha256'], SHA, 'rollback evidence digest')
     if value['prior'] is not None:
         _match(value['prior'], SHA, 'prior record')
+
+
+def _record_sequence(value):
     if value['version'] in {1, 2}:
         valid_sequence = value['sequence'] in STATE_SEQUENCE.get(value['state'], set())
     else:
@@ -136,6 +149,9 @@ def _record(raw: bytes) -> dict:
     if (not valid_sequence or (value['sequence'] == 0) != (value['prior'] is None)
             or (value['sequence'] == 0) != (value['state'] == 'prepared')):
         raise ValueError('CCRD transaction predecessor or state sequence differs')
+
+
+def _record_activation_state(value):
     if value['state'] in {'prepared', 'space-intent', 'space-claimed'}:
         if value['space_revision'] is not None or value['evidence_sha256'] is not None:
             raise ValueError('CCRD transaction reports Space evidence before activation')
@@ -144,15 +160,32 @@ def _record(raw: bytes) -> dict:
         raise ValueError('CCRD transaction lacks Space activation evidence')
     if (value['space_revision'] is None) != (value['evidence_sha256'] is None):
         raise ValueError('CCRD activation revision and evidence must occur together')
+
+
+def _record_rollback_state(value):
     if value['state'] == 'rolled-back':
         if value['rollback_revision'] is None or value['rollback_evidence_sha256'] is None:
             raise ValueError('CCRD rollback evidence is missing')
     elif value['rollback_revision'] is not None or value['rollback_evidence_sha256'] is not None:
         raise ValueError('CCRD rollback evidence appears before rollback completion')
+
+
+def _record_evidence_state(value):
+    _record_activation_state(value)
+    _record_rollback_state(value)
+
+
+def _record(raw: bytes) -> dict:
+    value = _record_schema(raw)
+    _record_identity(value)
+    _record_previous_reference(value)
+    _record_digests(value)
+    _record_sequence(value)
+    _record_evidence_state(value)
     return value
 
 
-def _advance(previous: dict, current: dict, previous_digest: str) -> None:
+def _advance_identity(previous, current, previous_digest):
     immutable = {'version', 'kind', 'transaction', 'parent_sha256', 'candidate_generation',
                  'candidate_manifest_sha256', 'activation_plan_sha256', 'durable_intent_sha256', 'parent_space_revision'}
     if previous.get('previous_transaction') != current.get('previous_transaction'):
@@ -160,25 +193,27 @@ def _advance(previous: dict, current: dict, previous_digest: str) -> None:
     if (any(previous[key] != current[key] for key in immutable)
             or current['sequence'] != previous['sequence'] + 1 or current['prior'] != previous_digest):
         raise ValueError('CCRD transaction immutable identity or predecessor changed')
-    pair = (previous['state'], current['state'])
-    if previous['version'] in {1, 2}:
-        allowed = {('prepared', 'space-intent'), ('space-intent', 'space-verified'),
-                   ('space-verified', 'pointer-intent'), ('pointer-intent', 'pointer-verified'),
-                   ('pointer-verified', 'complete'), ('space-intent', 'rollback-intent'),
-                   ('space-verified', 'rollback-intent'), ('pointer-intent', 'rollback-intent'),
-                   ('pointer-verified', 'rollback-intent'), ('rollback-intent', 'rolled-back')}
-    else:
-        allowed = {('prepared', 'space-intent'), ('space-intent', 'space-claimed'),
-                   ('space-intent', 'space-verified'), ('space-claimed', 'space-verified'),
-                   ('space-verified', 'pointer-intent'), ('pointer-intent', 'pointer-claimed'),
-                   ('pointer-intent', 'pointer-verified'), ('pointer-claimed', 'pointer-verified'),
-                   ('pointer-verified', 'complete'), ('space-intent', 'rollback-intent'),
-                   ('space-claimed', 'rollback-intent'), ('space-verified', 'rollback-intent'),
-                   ('pointer-intent', 'rollback-intent'), ('pointer-claimed', 'rollback-intent'),
-                   ('pointer-verified', 'rollback-intent'), ('rollback-intent', 'rollback-claimed'),
-                   ('rollback-intent', 'rolled-back'), ('rollback-claimed', 'rolled-back')}
-    if pair not in allowed:
-        raise ValueError('invalid CCRD transaction state transition')
+
+
+def _allowed_transition(version):
+    legacy = {('prepared', 'space-intent'), ('space-intent', 'space-verified'),
+              ('space-verified', 'pointer-intent'), ('pointer-intent', 'pointer-verified'),
+              ('pointer-verified', 'complete'), ('space-intent', 'rollback-intent'),
+              ('space-verified', 'rollback-intent'), ('pointer-intent', 'rollback-intent'),
+              ('pointer-verified', 'rollback-intent'), ('rollback-intent', 'rolled-back')}
+    current = {('prepared', 'space-intent'), ('space-intent', 'space-claimed'),
+               ('space-intent', 'space-verified'), ('space-claimed', 'space-verified'),
+               ('space-verified', 'pointer-intent'), ('pointer-intent', 'pointer-claimed'),
+               ('pointer-intent', 'pointer-verified'), ('pointer-claimed', 'pointer-verified'),
+               ('pointer-verified', 'complete'), ('space-intent', 'rollback-intent'),
+               ('space-claimed', 'rollback-intent'), ('space-verified', 'rollback-intent'),
+               ('pointer-intent', 'rollback-intent'), ('pointer-claimed', 'rollback-intent'),
+               ('pointer-verified', 'rollback-intent'), ('rollback-intent', 'rollback-claimed'),
+               ('rollback-intent', 'rolled-back'), ('rollback-claimed', 'rolled-back')}
+    return legacy if version in {1, 2} else current
+
+
+def _advance_claim(previous, current):
     if previous['version'] == 3:
         before, after = previous['write_claim'], current['write_claim']
         if current['state'] in {'space-claimed', 'pointer-claimed', 'rollback-claimed'}:
@@ -186,13 +221,26 @@ def _advance(previous: dict, current: dict, previous_digest: str) -> None:
                 raise ValueError('invalid CCRD write claim transition')
         elif before is not None and after is not None:
             raise ValueError('invalid CCRD write claim removal')
-    if pair not in {('space-intent', 'space-verified'), ('space-claimed', 'space-verified')} and (
-            previous['space_revision'] != current['space_revision'] or previous['evidence_sha256'] != current['evidence_sha256']):
+
+
+def _advance_evidence(previous, current, pair):
+    activation_write = pair in {('space-intent', 'space-verified'), ('space-claimed', 'space-verified')}
+    if not activation_write and (previous['space_revision'] != current['space_revision']
+                                 or previous['evidence_sha256'] != current['evidence_sha256']):
         raise ValueError('CCRD transaction activation evidence changed')
-    if pair not in {('rollback-intent', 'rolled-back'), ('rollback-claimed', 'rolled-back')} and (
-            previous['rollback_revision'] != current['rollback_revision']
-            or previous['rollback_evidence_sha256'] != current['rollback_evidence_sha256']):
+    rollback_write = pair in {('rollback-intent', 'rolled-back'), ('rollback-claimed', 'rolled-back')}
+    if not rollback_write and (previous['rollback_revision'] != current['rollback_revision']
+                               or previous['rollback_evidence_sha256'] != current['rollback_evidence_sha256']):
         raise ValueError('CCRD transaction rollback evidence changed')
+
+
+def _advance(previous: dict, current: dict, previous_digest: str) -> None:
+    _advance_identity(previous, current, previous_digest)
+    pair = (previous['state'], current['state'])
+    if pair not in _allowed_transition(previous['version']):
+        raise ValueError('invalid CCRD transaction state transition')
+    _advance_claim(previous, current)
+    _advance_evidence(previous, current, pair)
 
 
 def _successor(previous: dict, current: dict, previous_digest: str) -> None:
@@ -227,7 +275,7 @@ def _intent_key(transaction: str, digest: str) -> str:
     return f'{ROOT}{transaction}/intents/{digest}.json'
 
 
-def _intent(raw: bytes, record: dict) -> dict:
+def _decode_intent(raw):
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_BYTES:
         raise ValueError('bounded CCRD durable intent is required')
     try:
@@ -238,15 +286,21 @@ def _intent(raw: bytes, record: dict) -> dict:
             or set(value) != {'version', 'kind', 'parent_pointer_hex', 'candidate_manifest_hex', 'activation_plan'}
             or type(value['version']) is not int or value['version'] != 1 or value['kind'] != 'ccrd-cw0-durable-intent'):
         raise ValueError('invalid CCRD durable intent schema')
+    return value
+
+
+def _intent_snapshots(value):
     if (not isinstance(value['parent_pointer_hex'], str) or not isinstance(value['candidate_manifest_hex'], str)
             or not re.fullmatch(r'(?:[0-9a-f]{2})+', value['parent_pointer_hex'])
             or not re.fullmatch(r'(?:[0-9a-f]{2})+', value['candidate_manifest_hex'])):
         raise ValueError('invalid CCRD durable intent snapshots')
     try:
-        parent = bytes.fromhex(value['parent_pointer_hex'])
-        candidate = bytes.fromhex(value['candidate_manifest_hex'])
+        return bytes.fromhex(value['parent_pointer_hex']), bytes.fromhex(value['candidate_manifest_hex'])
     except (ValueError, TypeError) as error:
         raise ValueError('invalid CCRD durable intent snapshots') from error
+
+
+def _intent_manifests(parent, candidate, record):
     if hashlib.sha256(parent).hexdigest() != record['parent_sha256']:
         raise ValueError('CCRD durable intent parent bytes differ')
     if hashlib.sha256(candidate).hexdigest() != record['candidate_manifest_sha256']:
@@ -261,17 +315,35 @@ def _intent(raw: bytes, record: dict) -> dict:
             or lifecycle.canonical(candidate_value) != candidate
             or candidate_value.get('previous_index_manifest_sha256') != record['parent_sha256']):
         raise ValueError('CCRD durable intent candidate does not name the parent')
-    plan = value['activation_plan']
+    return parent_value
+
+
+def _intent_plan_identity(plan, parent_value, record):
     if (not isinstance(plan, dict) or plan.get('kind') != 'ccrd-space-activation-plan'
-            or plan.get('space') != 'vomebook/Search' or plan.get('parent_revision') != record['parent_space_revision']
+            or plan.get('space') != 'vomebook/Search'
+            or plan.get('parent_revision') != record['parent_space_revision']
             or plan.get('parent_generation') != parent_value.get('generation')
-            or plan.get('parent_pointer_sha256') != record['parent_sha256']
-            or plan.get('candidate_generation') != record['candidate_generation']
+            or plan.get('parent_pointer_sha256') != record['parent_sha256']):
+        raise ValueError('CCRD durable activation plan identity differs')
+
+
+def _intent_candidate_identity(plan, record):
+    if (plan.get('candidate_generation') != record['candidate_generation']
             or plan.get('candidate_manifest_sha256') != record['candidate_manifest_sha256']
             or plan.get('plan_sha256') != record['activation_plan_sha256']):
         raise ValueError('CCRD durable activation plan identity differs')
-    if hashlib.sha256(lifecycle.canonical({k: v for k, v in plan.items() if k != 'plan_sha256'})).hexdigest() != plan['plan_sha256']:
+
+
+def _validate_intent_plan(plan, parent_value, record):
+    _intent_plan_identity(plan, parent_value, record)
+    _intent_candidate_identity(plan, record)
+    expected = hashlib.sha256(lifecycle.canonical(
+        {k: v for k, v in plan.items() if k != 'plan_sha256'})).hexdigest()
+    if expected != plan['plan_sha256']:
         raise ValueError('CCRD durable activation plan hash differs')
+
+
+def _validate_parent_activation(plan, parent_value, record):
     old_activation = plan.get('parent_activation_hex')
     if (not isinstance(old_activation, str) or len(old_activation) > 2 * activation.MAX_ACTIVATION
             or not re.fullmatch(r'(?:[0-9a-f]{2})+', old_activation)):
@@ -283,6 +355,15 @@ def _intent(raw: bytes, record: dict) -> dict:
     activation.decode(activation_bytes, parent_value['generation'], record['parent_sha256'])
     if hashlib.sha256(activation_bytes).hexdigest() != plan.get('parent_activation_sha256'):
         raise ValueError('CCRD durable parent activation bytes differ')
+
+
+def _intent(raw: bytes, record: dict) -> dict:
+    value = _decode_intent(raw)
+    parent, candidate = _intent_snapshots(value)
+    parent_value = _intent_manifests(parent, candidate, record)
+    plan = value['activation_plan']
+    _validate_intent_plan(plan, parent_value, record)
+    _validate_parent_activation(plan, parent_value, record)
     return value
 
 
@@ -294,14 +375,23 @@ def _activation_evidence(raw: bytes, record: dict, revision: str | None) -> dict
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError('invalid CCRD activation evidence JSON') from error
     if (not isinstance(parsed, dict) or lifecycle.canonical(parsed) != raw
-            or parsed.get('kind') != 'ccrd-activation-evidence'
-            or parsed.get('revision') != revision
-            or parsed.get('generation') != record['candidate_generation']
-            or parsed.get('manifest_sha256') != record['candidate_manifest_sha256']
-            or parsed.get('space_plan_sha256') != record['activation_plan_sha256']
-            or parsed.get('consumer_verified') is not True or parsed.get('activation_verified') is not True):
+            or parsed.get('kind') != 'ccrd-activation-evidence' or parsed.get('revision') != revision):
         raise ValueError('CCRD activation evidence identity differs')
+    _activation_identity(parsed, record)
+    _activation_proof(parsed)
     return parsed
+
+
+def _activation_identity(parsed, record):
+    if (parsed.get('generation') != record['candidate_generation']
+            or parsed.get('manifest_sha256') != record['candidate_manifest_sha256']
+            or parsed.get('space_plan_sha256') != record['activation_plan_sha256']):
+        raise ValueError('CCRD activation evidence identity differs')
+
+
+def _activation_proof(parsed):
+    if parsed.get('consumer_verified') is not True or parsed.get('activation_verified') is not True:
+        raise ValueError('CCRD activation evidence identity differs')
 
 
 def _rollback_evidence(raw: bytes, record: dict, revision: str | None) -> dict:
@@ -312,43 +402,59 @@ def _rollback_evidence(raw: bytes, record: dict, revision: str | None) -> dict:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError('invalid CCRD rollback evidence JSON') from error
     if (not isinstance(value, dict) or lifecycle.canonical(value) != raw
-            or value.get('kind') != 'ccrd-rollback-evidence' or value.get('revision') != revision
-            or value.get('parent_sha256') != record['parent_sha256']
-            or value.get('candidate_generation') != record['candidate_generation']
-            or value.get('space_plan_sha256') != record['activation_plan_sha256']
-            or value.get('consumer_parent_verified') is not True
-            or value.get('activation_parent_verified') is not True
-            or value.get('pointer_parent_verified') is not True):
+            or value.get('kind') != 'ccrd-rollback-evidence' or value.get('revision') != revision):
         raise ValueError('CCRD rollback evidence identity differs')
+    _validate_rollback_identity(value, record)
+    _validate_rollback_proof(value)
     return value
 
 
-def load(store: Store) -> Current | None:
-    raw, etag = store.read_head()
-    if raw is None:
-        if etag is not None: raise ValueError('missing CCRD head has an ETag')
-        return None
-    strong_etag(etag); head = _head(raw)
-    record_raw = store.read_record(_record_key(head['transaction'], head['record']))
-    if record_raw is None or hashlib.sha256(record_raw).hexdigest() != head['record']:
+def _validate_rollback_identity(value, record):
+    if (value.get('parent_sha256') != record['parent_sha256']
+            or value.get('candidate_generation') != record['candidate_generation']
+            or value.get('space_plan_sha256') != record['activation_plan_sha256']):
+        raise ValueError('CCRD rollback evidence identity differs')
+
+
+def _validate_rollback_proof(value):
+    if (value.get('consumer_parent_verified') is not True
+            or value.get('activation_parent_verified') is not True
+            or value.get('pointer_parent_verified') is not True):
+        raise ValueError('CCRD rollback evidence identity differs')
+
+
+def _read_current_record(store, head):
+    raw = store.read_record(_record_key(head['transaction'], head['record']))
+    if raw is None or hashlib.sha256(raw).hexdigest() != head['record']:
         raise ValueError('CCRD transaction head record is missing or altered')
-    value = _record(record_raw)
+    value = _record(raw)
     if value['transaction'] != head['transaction'] or value['sequence'] != head['sequence']:
         raise ValueError('CCRD transaction head and record differ')
-    intent = store.read_intent(_intent_key(value['transaction'], value['durable_intent_sha256']))
-    if intent is None or hashlib.sha256(intent).hexdigest() != value['durable_intent_sha256']:
+    return value, raw
+
+
+def _read_current_intent(store, value):
+    raw = store.read_intent(_intent_key(value['transaction'], value['durable_intent_sha256']))
+    if raw is None or hashlib.sha256(raw).hexdigest() != value['durable_intent_sha256']:
         raise ValueError('CCRD durable transaction intent is missing or altered')
-    _intent(intent, value)
-    if value['evidence_sha256'] is not None:
-        evidence = store.read_evidence(_evidence_key(value['transaction'], value['evidence_sha256']))
-        if evidence is None or hashlib.sha256(evidence).hexdigest() != value['evidence_sha256']:
-            raise ValueError('CCRD transaction evidence is missing or altered')
-        _activation_evidence(evidence, value, value['space_revision'])
-    if value['rollback_evidence_sha256'] is not None:
-        evidence = store.read_evidence(_evidence_key(value['transaction'], value['rollback_evidence_sha256']))
-        if evidence is None or hashlib.sha256(evidence).hexdigest() != value['rollback_evidence_sha256']:
-            raise ValueError('CCRD rollback evidence is missing or altered')
-        _rollback_evidence(evidence, value, value['rollback_revision'])
+    _intent(raw, value)
+
+
+def _read_activation_evidence(store, value):
+    raw = store.read_evidence(_evidence_key(value['transaction'], value['evidence_sha256']))
+    if raw is None or hashlib.sha256(raw).hexdigest() != value['evidence_sha256']:
+        raise ValueError('CCRD transaction evidence is missing or altered')
+    _activation_evidence(raw, value, value['space_revision'])
+
+
+def _read_rollback_evidence(store, value):
+    raw = store.read_evidence(_evidence_key(value['transaction'], value['rollback_evidence_sha256']))
+    if raw is None or hashlib.sha256(raw).hexdigest() != value['rollback_evidence_sha256']:
+        raise ValueError('CCRD rollback evidence is missing or altered')
+    _rollback_evidence(raw, value, value['rollback_revision'])
+
+
+def _read_predecessor(store, head, value):
     if value['prior'] is not None:
         prior_raw = store.read_record(_record_key(head['transaction'], value['prior']))
         if prior_raw is None or hashlib.sha256(prior_raw).hexdigest() != value['prior']:
@@ -360,6 +466,22 @@ def load(store: Store) -> Current | None:
         if prior_raw is None or hashlib.sha256(prior_raw).hexdigest() != previous['record']:
             raise ValueError('CCRD previous transaction record is missing or altered')
         _successor(_record(prior_raw), value, previous['record'])
+
+
+def load(store: Store) -> Current | None:
+    raw, etag = store.read_head()
+    if raw is None:
+        if etag is not None: raise ValueError('missing CCRD head has an ETag')
+        return None
+    strong_etag(etag)
+    head = _head(raw)
+    value, record_raw = _read_current_record(store, head)
+    _read_current_intent(store, value)
+    if value['evidence_sha256'] is not None:
+        _read_activation_evidence(store, value)
+    if value['rollback_evidence_sha256'] is not None:
+        _read_rollback_evidence(store, value)
+    _read_predecessor(store, head, value)
     return Current(head, raw, etag, value, record_raw)
 
 
@@ -379,6 +501,36 @@ def _audit_payloads(store: Store, value: dict) -> None:
         validate(raw, value, value[revision])
 
 
+def _history_reference(value):
+    return value.get('previous_transaction') if value['prior'] is None else None
+
+
+def _is_history_root(value, reference):
+    if value['prior'] is not None or reference is not None:
+        return False
+    if value['sequence'] != 0 or value['state'] != 'prepared':
+        raise ValueError('CCRD transaction does not have an exact prepared root')
+    return True
+
+
+def _history_predecessor(store, value, reference, visited):
+    owner = reference['transaction'] if reference else value['transaction']
+    digest = reference['record'] if reference else value['prior']
+    key = _record_key(owner, digest)
+    if key in visited:
+        raise ValueError('CCRD transaction history has a cycle')
+    visited.add(key)
+    prior_raw = store.read_record(key)
+    if prior_raw is None or hashlib.sha256(prior_raw).hexdigest() != digest:
+        raise ValueError('CCRD transaction history is missing or altered')
+    prior = _record(prior_raw)
+    if reference:
+        _successor(prior, value, digest)
+    else:
+        _advance(prior, value, digest)
+    return prior
+
+
 def audit(store: Store, current: Current, *, max_records: int = MAX_HISTORY_RECORDS) -> int:
     """Verify every linked transaction, intent and evidence within a hard bound."""
     if type(max_records) is not int or not 1 <= max_records <= MAX_HISTORY_RECORDS:
@@ -389,30 +541,13 @@ def audit(store: Store, current: Current, *, max_records: int = MAX_HISTORY_RECO
         if count > max_records:
             raise ValueError('CCRD transaction history exceeds audit limit')
         _audit_payloads(store, value)
-        reference = value.get('previous_transaction') if value['prior'] is None else None
-        if value['prior'] is None and reference is None:
-            if value['sequence'] != 0 or value['state'] != 'prepared':
-                raise ValueError('CCRD transaction does not have an exact prepared root')
+        reference = _history_reference(value)
+        if _is_history_root(value, reference):
             return count
-        owner = reference['transaction'] if reference else value['transaction']
-        digest = reference['record'] if reference else value['prior']
-        key = _record_key(owner, digest)
-        if key in visited:
-            raise ValueError('CCRD transaction history has a cycle')
-        visited.add(key)
-        prior_raw = store.read_record(key)
-        if prior_raw is None or hashlib.sha256(prior_raw).hexdigest() != digest:
-            raise ValueError('CCRD transaction history is missing or altered')
-        prior = _record(prior_raw)
-        if reference:
-            _successor(prior, value, digest)
-        else:
-            _advance(prior, value, digest)
-        value = prior
+        value = _history_predecessor(store, value, reference, visited)
 
 
-def _commit(store: Store, value: dict, previous: Current | None) -> Current:
-    raw = lifecycle.canonical(value); _record(raw)
+def _validate_commit_transition(value, previous):
     if previous is None:
         if value['sequence'] != 0 or value['state'] != 'prepared':
             raise ValueError('first CCRD transaction record must be prepared')
@@ -420,29 +555,48 @@ def _commit(store: Store, value: dict, previous: Current | None) -> Current:
         _successor(previous.record, value, previous.head['record'])
     else:
         _advance(previous.record, value, previous.head['record'])
-    digest = hashlib.sha256(raw).hexdigest(); key = _record_key(value['transaction'], digest)
+
+
+def _retain_commit_record(store, value, raw):
+    digest = hashlib.sha256(raw).hexdigest()
+    key = _record_key(value['transaction'], digest)
     observed = store.read_record(key)
     if observed is None:
         try:
             store.put_record(key, raw)
         except Exception:
             observed = store.read_record(key)
-            if observed != raw: raise
+            if observed != raw:
+                raise
         else:
             observed = store.read_record(key)
-    if observed != raw: raise ValueError('CCRD transaction immutable record conflicts')
+    if observed != raw:
+        raise ValueError('CCRD transaction immutable record conflicts')
+    return digest
+
+
+def _commit_head(store, value, digest, previous):
     head = lifecycle.canonical({'version': 1, 'kind': 'ccrd-cw0-transaction-head',
                                 'transaction': value['transaction'], 'sequence': value['sequence'], 'record': digest})
     try:
         store.put_head(head, previous.etag if previous else None)
     except Exception:
         actual = load(store)
-        if actual is not None and actual.head_raw == head: return actual
+        if actual is not None and actual.head_raw == head:
+            return actual
         raise
     actual = load(store)
     if actual is None or actual.head_raw != head:
         raise RuntimeError('CCRD transaction head readback differs')
     return actual
+
+
+def _commit(store: Store, value: dict, previous: Current | None) -> Current:
+    raw = lifecycle.canonical(value)
+    _record(raw)
+    _validate_commit_transition(value, previous)
+    digest = _retain_commit_record(store, value, raw)
+    return _commit_head(store, value, digest, previous)
 
 
 def begin(store: Store, *, parent_sha256: str, candidate_generation: str, candidate_manifest_sha256: str,

@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / 'config/chm-history-inventory-20261030.json'
 OUTPUT = Path('output/chm-epub-retirement')
 MAINTENANCE = OUTPUT / 'maintenance.json'
+_BATCH_BARRIER_POLICY = 'full-closure-sha256-and-four-bucket-root-inventory-per-batch'
 
 
 class ExactStore(CollectionStore):
@@ -142,6 +143,43 @@ def initial(store, fence, client, rows, maintenance_state):
     return state
 
 
+def _recover_reader_acceptance(store, fence, client, plan, before, checkpoint):
+    # Validate that the staged controls can be reconstructed before handoff.
+    safety.staged_pre_ack_controls(plan, before)
+    reports = recover_pages_handoff(store, fence, client, plan, before, checkpoint)
+    if reports is not None:
+        return reports
+    deadline = time.monotonic() + 1200
+    while True:
+        try:
+            return safety.observe_planned_projection(store, client, plan)
+        except (ValueError, OSError, httpx.HTTPError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(15)
+
+
+def _verify_fresh_recovery_simulation(store, fence, rows, plan, updates, staged):
+    # A failure prior to the durable start can restart only after a
+    # complete, fresh proposed graph over the still-live controls.
+    overlays = {**plan['overrides'], **{p: v['after'] for p, v in updates.items()}}
+    details = {}
+    proof = chm.simulate_complete_withdrawal(store, overlays, rows, fence,
+                                             immutable=plan['immutable'], details=details)
+    if proof.get('graph_complete') is not True or proof.get('retained_targets') != 0:
+        raise ValueError('fresh CHM recovery simulation retains targets')
+    versions = safety.capture_graph_versions(store, details['graph'], omitted=details['overlay_paths'])
+    safety.recheck_simulation_by_version(store, details, fence, versions=versions,
+                                         applied={**plan['immutable'], **staged})
+
+
+def _verify_retired_controls(store, plan, state, updates):
+    safety.verify_live_chm_controls(store, plan)
+    safety.verify_live_processing_controls(store, updates)
+    safety.verify_predelete_chapter_inventory(store, state, updates)
+    safety.verify_retired_rollback_aliases(store, plan)
+
+
 def resume_isolated(store, fence, client, rows, maintenance_state):
     """Resume reference publication only; later jobs rebuild the actual graph."""
     plan, before, updates, digest = journal.load_plan(store, rows)
@@ -172,33 +210,13 @@ def resume_isolated(store, fence, client, rows, maintenance_state):
         persist(phase)
     try:
         if not state.get('both_surfaces_accepted'):
-            staged=safety.staged_pre_ack_controls(plan,before)
-            reports=recover_pages_handoff(store,fence,client,plan,before,checkpoint)
-            if reports is None:
-                deadline=time.monotonic()+1200
-                while True:
-                    try:
-                        reports=safety.observe_planned_projection(store,client,plan)
-                        break
-                    except (ValueError,OSError,httpx.HTTPError):
-                        if time.monotonic()>=deadline:raise
-                        time.sleep(15)
+            reports = _recover_reader_acceptance(store, fence, client, plan, before, checkpoint)
             state['both_surfaces_accepted']=True
             state['consumer_receipts']=reports
             persist('both-readers-accepted')
         staged=safety.staged_pre_ack_controls(plan,before)
         if not state.get('retirement_started'):
-            # A failure prior to the durable start can restart only after a
-            # complete, fresh proposed graph over the still-live controls.
-            overlays={**plan['overrides'],**{p:v['after'] for p,v in updates.items()}}
-            details={}
-            proof=chm.simulate_complete_withdrawal(store,overlays,rows,fence,
-                                                   immutable=plan['immutable'],details=details)
-            if proof.get('graph_complete') is not True or proof.get('retained_targets') != 0:
-                raise ValueError('fresh CHM recovery simulation retains targets')
-            versions=safety.capture_graph_versions(store,details['graph'],omitted=details['overlay_paths'])
-            safety.recheck_simulation_by_version(store,details,fence,versions=versions,
-                                                 applied={**plan['immutable'],**staged})
+            _verify_fresh_recovery_simulation(store, fence, rows, plan, updates, staged)
             state['retirement_started']=True
             persist('retirement-started')
         if state.get('delete_started'):
@@ -206,10 +224,7 @@ def resume_isolated(store, fence, client, rows, maintenance_state):
         safety.apply_acknowledged_controls(store,plan,before,staged,client,fence,checkpoint)
         safety.apply_processing_protection_updates(store,rows,fence,client,plan,updates,checkpoint,
                                                    deleted={p for bucket,p in reconciled['missing']})
-        safety.verify_live_chm_controls(store,plan)
-        safety.verify_live_processing_controls(store,updates)
-        safety.verify_predelete_chapter_inventory(store,state,updates)
-        safety.verify_retired_rollback_aliases(store,plan)
+        _verify_retired_controls(store, plan, state, updates)
         safety.observe_planned_projection(store,client,plan)
         state['handoff_complete']=True
         state.pop('error',None);state.pop('error_type',None);state.pop('reconciliation_error',None)
@@ -230,84 +245,65 @@ def resume_isolated(store, fence, client, rows, maintenance_state):
         raise
 
 
-def continue_staged(store, fence, client, rows, maintenance_state, *, max_batches=1, batch_size=100):
-    """Build the actual graph once, then individually fence each exact batch.
+def _mark_callback_committed(maintenance_state):
+    maintenance_state.update(callback_committed=True, callback_recovery_required=False,
+                             callback_handoff_ready=False)
+    maintenance.journal(MAINTENANCE, maintenance_state)
 
-    A stage normally submits at most one batch. A full graph rebuild followed
-    by the per-batch SHA-256 barrier can take hours, so starting another batch
-    in the same time-limited Actions job risks interrupting its durable receipt.
-    The complete SHA-256 closure, all root inventories, both sites, versions
-    and producer isolation are still rechecked before every batch.
-    An interrupted job resumes from durable batch receipts with a fresh graph.
-    """
-    plan, before, updates, digest = journal.load_plan(store, rows)
-    state = journal.load_progress(store, digest)
-    if state.get('complete') is True:
-        if (state.get('maintenance_id') != maintenance_state.get('maintenance_id')
-                or maintenance_state.get('callback_plan_sha256') != digest
-                or state.get('barrier_policy') != 'full-closure-sha256-and-four-bucket-root-inventory-per-batch'):
-            raise ValueError('completed CHM transaction identity changed')
-        counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
-        if counts['present_objects'] or counts['confirmed_absent_objects'] != len(rows):
-            raise ValueError('completed CHM target reappeared before isolation restore')
-        safety.verify_live_chm_controls(store, plan)
-        safety.verify_live_processing_controls(store, updates)
-        safety.verify_predelete_chapter_inventory(store, state, updates)
-        safety.verify_retired_rollback_aliases(store, plan)
-        safety.observe_planned_projection(store, client, plan)
-        fence.check()
-        maintenance_state.update(callback_committed=True, callback_recovery_required=False,
-                                 callback_handoff_ready=False)
-        maintenance.journal(MAINTENANCE, maintenance_state)
-        return state
+
+def _resume_completed_stage(store, fence, client, rows, maintenance_state, plan, updates, digest, state):
+    if (state.get('maintenance_id') != maintenance_state.get('maintenance_id')
+            or maintenance_state.get('callback_plan_sha256') != digest
+            or state.get('barrier_policy') != _BATCH_BARRIER_POLICY):
+        raise ValueError('completed CHM transaction identity changed')
+    counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
+    if counts['present_objects'] or counts['confirmed_absent_objects'] != len(rows):
+        raise ValueError('completed CHM target reappeared before isolation restore')
+    _verify_retired_controls(store, plan, state, updates)
+    safety.observe_planned_projection(store, client, plan)
+    fence.check()
+    _mark_callback_committed(maintenance_state)
+    return state
+
+
+def _validate_staged_handoff(state, maintenance_state, digest):
     if (state.get('maintenance_id') != maintenance_state.get('maintenance_id')
             or maintenance_state.get('callback_plan_sha256') != digest
             or state.get('handoff_complete') is not True or state.get('retirement_started') is not True
             or state.get('both_surfaces_accepted') is not True):
         raise ValueError('CHM staged continuation does not bind a completed reference handoff')
-    if (state.get('delete_started') and state.get('barrier_policy') !=
-            'full-closure-sha256-and-four-bucket-root-inventory-per-batch'):
+    if state.get('delete_started') and state.get('barrier_policy') != _BATCH_BARRIER_POLICY:
         raise ValueError('partial CHM deletion lacks the required SHA-256 barrier policy')
-    journal.verify_initial_chapter_evidence(plan, updates, state)
-    safety.verify_live_chapter_reader_limits(store, plan, state, updates)
-    safety.validate_publication_order(plan, state)
-    counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
-    fence.check()
-    safety.verify_live_chm_controls(store, plan)
-    safety.verify_live_processing_controls(store, updates)
-    safety.verify_predelete_chapter_inventory(store, state, updates)
-    safety.verify_retired_rollback_aliases(store, plan)
-    reports = safety.observe_planned_projection(store, client, plan)
-    safety.validate_document_reset_identity(plan, reports)
-    safety.verify_document_reset_prerequisites(store, plan)
-    actual, traversal = safety.actual_graph_evidence(store, fence, client, rows, plan)
-    safety.require_actual_zero_graph(actual, rows)
-    previous = state.get('actual_graph')
-    if state.get('delete_started'):
-        safety.require_actual_zero_graph(previous or {}, rows)
-        if (previous.get('root_members') != actual.get('root_members')
-                or previous.get('root_sha256') != actual.get('root_sha256')
-                or not {(item['bucket'],item['path']) for item in previous.get('retired_roots', [])}
-                       <= {(item['bucket'],item['path']) for item in actual.get('retired_roots', [])}):
-            raise ValueError('CHM active root closure changed after partial deletion')
-        old_closure = {(item['bucket'], item['path']):item['sha256'] for item in previous['closure_sha256']}
-        new_closure = {(item['bucket'], item['path']):item['sha256'] for item in actual['closure_sha256']}
-        if (len(old_closure) != len(previous['closure_sha256'])
-                or len(new_closure) != len(actual['closure_sha256'])
-                or any(old_closure.get(ref) != digest for ref,digest in new_closure.items())):
-            raise ValueError('CHM reference closure grew or changed after partial deletion')
-    versions = safety.capture_graph_versions(store, traversal)
+
+
+def _require_unchanged_graph_closure(previous, actual):
+    if (previous.get('root_members') != actual.get('root_members')
+            or previous.get('root_sha256') != actual.get('root_sha256')
+            or not {(item['bucket'], item['path']) for item in previous.get('retired_roots', [])}
+                   <= {(item['bucket'], item['path']) for item in actual.get('retired_roots', [])}):
+        raise ValueError('CHM active root closure changed after partial deletion')
+    old_closure = {(item['bucket'], item['path']): item['sha256'] for item in previous['closure_sha256']}
+    new_closure = {(item['bucket'], item['path']): item['sha256'] for item in actual['closure_sha256']}
+    if (len(old_closure) != len(previous['closure_sha256'])
+            or len(new_closure) != len(actual['closure_sha256'])
+            or any(old_closure.get(ref) != digest for ref, digest in new_closure.items())):
+        raise ValueError('CHM reference closure grew or changed after partial deletion')
+
+
+def _record_deletion_start(store, plan, updates, state, actual, counts):
     state['actual_graph_verified'] = True
     state['actual_graph'] = actual
     state['confirmed_deleted_objects'] = counts['confirmed_absent_objects']
     state['confirmed_deleted_bytes'] = counts['confirmed_absent_bytes']
-    state['barrier_policy'] = 'full-closure-sha256-and-four-bucket-root-inventory-per-batch'
+    state['barrier_policy'] = _BATCH_BARRIER_POLICY
     journal.save_progress(store, 'stage-actual-graph-verified', state, OUTPUT)
     safety.verify_predelete_chapter_inventory(store, state, updates)
     state['delete_started'] = True
     safety.validate_publication_order(plan, state)
     journal.save_progress(store, 'deletion-started', state, OUTPUT)
 
+
+def _run_deletion_batches(store, fence, client, rows, plan, state, traversal, actual, versions, *, max_batches, batch_size):
     # Submitted batches can be partially accepted if the previous request was
     # interrupted. Reconcile them before scanning and carry only independently
     # confirmed absences into each subsequent full-inventory barrier.
@@ -340,10 +336,10 @@ def continue_staged(store, fence, client, rows, maintenance_state, *, max_batche
     # submitted key. Verify every target after the last write before relying on
     # the post-stage barrier; that barrier remains fail-closed on graph drift.
     safety.finish_actual_graph_barrier(store, traversal, actual, rows, fence, client, plan, versions)
-    safety.verify_live_chm_controls(store, plan)
-    safety.verify_live_processing_controls(store, updates)
-    safety.verify_predelete_chapter_inventory(store, state, updates)
-    safety.verify_retired_rollback_aliases(store, plan)
+    return final
+
+
+def _finish_deletion_stage(store, rows, state, final, maintenance_state):
     state.pop('error', None)
     state.pop('error_type', None)
     state.pop('reconciliation_error', None)
@@ -352,18 +348,52 @@ def continue_staged(store, fence, client, rows, maintenance_state, *, max_batche
             raise ValueError('CHM final byte count differs from exact inventory')
         state['complete'] = True
         journal.save_progress(store, 'complete', state, OUTPUT)
-        maintenance_state.update(callback_committed=True, callback_recovery_required=False,
-                                 callback_handoff_ready=False)
-        maintenance.journal(MAINTENANCE, maintenance_state)
+        _mark_callback_committed(maintenance_state)
         return state
     state['complete'] = False
     journal.save_progress(store, 'deletion-stage-complete', state, OUTPUT)
     return state
 
 
-def require_owned_continuation(current, owner, run_id, stage, *, allow_committed=False):
-    """A stage may use only its own active owner or a terminal predecessor."""
-    owner_id = str(current.get('callback_owner_run_id') or '')
+def continue_staged(store, fence, client, rows, maintenance_state, *, max_batches=1, batch_size=100):
+    """Build the actual graph once, then individually fence each exact batch.
+
+    A stage normally submits at most one batch. A full graph rebuild followed
+    by the per-batch SHA-256 barrier can take hours, so starting another batch
+    in the same time-limited Actions job risks interrupting its durable receipt.
+    The complete SHA-256 closure, all root inventories, both sites, versions
+    and producer isolation are still rechecked before every batch.
+    An interrupted job resumes from durable batch receipts with a fresh graph.
+    """
+    plan, before, updates, digest = journal.load_plan(store, rows)
+    state = journal.load_progress(store, digest)
+    if state.get('complete') is True:
+        return _resume_completed_stage(store, fence, client, rows, maintenance_state, plan, updates, digest, state)
+    _validate_staged_handoff(state, maintenance_state, digest)
+    journal.verify_initial_chapter_evidence(plan, updates, state)
+    safety.verify_live_chapter_reader_limits(store, plan, state, updates)
+    safety.validate_publication_order(plan, state)
+    counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
+    fence.check()
+    _verify_retired_controls(store, plan, state, updates)
+    reports = safety.observe_planned_projection(store, client, plan)
+    safety.validate_document_reset_identity(plan, reports)
+    safety.verify_document_reset_prerequisites(store, plan)
+    actual, traversal = safety.actual_graph_evidence(store, fence, client, rows, plan)
+    safety.require_actual_zero_graph(actual, rows)
+    previous = state.get('actual_graph')
+    if state.get('delete_started'):
+        safety.require_actual_zero_graph(previous or {}, rows)
+        _require_unchanged_graph_closure(previous, actual)
+    versions = safety.capture_graph_versions(store, traversal)
+    _record_deletion_start(store, plan, updates, state, actual, counts)
+    final = _run_deletion_batches(store, fence, client, rows, plan, state, traversal, actual, versions,
+                                  max_batches=max_batches, batch_size=batch_size)
+    _verify_retired_controls(store, plan, state, updates)
+    return _finish_deletion_stage(store, rows, state, final, maintenance_state)
+
+
+def _require_recoverable_owner(current, owner, run_id, owner_id, allow_committed):
     if (not str(run_id).isdigit() or not owner_id.isdigit()
             or owner.get('id') != int(owner_id)
             or owner.get('path', '').split('@',1)[0] != WORKFLOW
@@ -372,18 +402,141 @@ def require_owned_continuation(current, owner, run_id, stage, *, allow_committed
             or current.get('callback_mutation_started') is not True
             or current.get('callback_committed') and not allow_committed):
         raise ValueError('CHM recovery does not own an interrupted isolated window')
-    if current.get('callback_committed') and stage == 'continue' and (
-            owner_id != str(run_id) or current.get('callback_recovery_required')):
-        raise ValueError('committed CHM continuation must belong to the current verified owner')
+
+
+def _require_owner_status(owner, run_id, owner_id):
     if owner_id == str(run_id):
         if owner.get('status') != 'in_progress':
             raise ValueError('CHM current owner is not active')
     elif owner.get('status') != 'completed':
         raise ValueError('previous CHM owner is still active')
+
+
+def require_owned_continuation(current, owner, run_id, stage, *, allow_committed=False):
+    """A stage may use only its own active owner or a terminal predecessor."""
+    owner_id = str(current.get('callback_owner_run_id') or '')
+    _require_recoverable_owner(current, owner, run_id, owner_id, allow_committed)
+    if current.get('callback_committed') and stage == 'continue' and (
+            owner_id != str(run_id) or current.get('callback_recovery_required')):
+        raise ValueError('committed CHM continuation must belong to the current verified owner')
+    _require_owner_status(owner, run_id, owner_id)
     if stage == 'continue' and (owner_id != str(run_id) or
             not (current.get('callback_handoff_ready') is True or current.get('callback_committed') is True)):
         raise ValueError('CHM continuation must share the original staged Actions run')
     return True
+
+
+def restore_committed_transaction(rows):
+    store, fence = ExactStore(rows), GitHubProducerFence()
+    current = json.loads(store.read_bytes(chm.ASSETS, maintenance.DURABLE_JOURNAL))
+    if (str(current.get('callback_owner_run_id')) != os.environ.get('GITHUB_RUN_ID')
+            or current.get('callback_recovery_required')
+            or not (current.get('callback_committed') is True or current.get('restored') is True)):
+        raise ValueError('CHM final restoration requires this run and a committed transaction')
+    plan, before, updates, digest = journal.load_plan(store, rows)
+    state = journal.load_progress(store, digest)
+    if (state.get('maintenance_id') != current.get('maintenance_id') or state.get('complete') is not True
+            or current.get('callback_plan_sha256') != digest
+            or state.get('barrier_policy') != _BATCH_BARRIER_POLICY):
+        raise ValueError('CHM final restoration does not bind the completed exact plan')
+    counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
+    if counts['present_objects'] or counts['confirmed_absent_objects'] != len(rows):
+        raise ValueError('CHM target reappeared before final restoration')
+    fence.check()
+    MAINTENANCE.write_text(json.dumps(current,sort_keys=True,indent=2)+'\n')
+    maintenance.restore(MAINTENANCE, expected_owner=os.environ.get('GITHUB_RUN_ID'),
+                        expected_maintenance_id=current['maintenance_id'])
+    return state
+
+
+def start_initial_transaction(store, fence, client, rows):
+    if journal.read_optional(store,journal.PLAN) is not None or journal.read_optional(store,journal.PROGRESS) is not None:
+        raise ValueError('existing CHM transaction requires its recovery path')
+    return maintenance.run(MAINTENANCE, preserve_queued_runs=True, suppress_resume_dispatch=True,
+        require_callback_commit=True, allow_staged_handoff=True,
+        isolated_callback=lambda state:initial(store,fence,client,rows,state))
+
+
+def prepare_owned_continuation(store, fence, stage, resume):
+    current=json.loads(store.read_bytes(chm.ASSETS,maintenance.DURABLE_JOURNAL))
+    run_id = os.environ.get('GITHUB_RUN_ID', '')
+    owner_id = current.get('callback_owner_run_id')
+    if not str(run_id).isdigit() or not str(owner_id).isdigit():
+        raise ValueError('CHM continuation has no valid Actions owner identity')
+    owner=fence.single(f'repos/anftm/pipeline/actions/runs/{owner_id}')
+    require_owned_continuation(current,owner,run_id,stage,
+                               allow_committed=stage == 'continue' or resume and stage == 'initial')
+    MAINTENANCE.write_text(json.dumps(current,sort_keys=True,indent=2)+'\n')
+    return current, run_id, owner_id, owner
+
+
+def continue_owned_transaction(store, fence, client, rows, current):
+    if current.get('callback_committed'):
+        plan, before, updates, digest = journal.load_plan(store, rows)
+        completed = journal.load_progress(store, digest)
+        if (completed.get('complete') is not True or completed.get('maintenance_id') != current.get('maintenance_id')
+                or current.get('callback_plan_sha256') != digest):
+            raise ValueError('committed CHM continuation lacks its completed exact transaction')
+    return continue_staged(store,fence,client,rows,current)
+
+
+def resume_after_handoff(store, fence, client, rows, current, run_id, owner_id, owner):
+    plan, before, updates, digest = journal.load_plan(store, rows)
+    state = journal.load_progress(store, digest)
+    if (state.get('maintenance_id') != current.get('maintenance_id')
+            or current.get('callback_plan_sha256') != digest
+            or state.get('handoff_complete') is not True):
+        raise ValueError('CHM recovery owner cannot adopt a different transaction')
+    if current.get('callback_committed') and state.get('complete') is not True:
+        raise ValueError('committed CHM maintenance lacks a completed transaction')
+    safety.validate_publication_order(plan, state)
+    safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
+    journal.verify_initial_chapter_evidence(plan, updates, state)
+    safety.verify_live_chapter_reader_limits(store, plan, state, updates)
+    fence.check()
+    previous = {'run_id': str(owner_id), 'status': owner.get('status'),
+                'resumed_by': run_id, 'at': publication.reader_lifecycle.now_iso()}
+    current.setdefault('callback_owner_history', []).append(previous)
+    current.update(callback_owner_run_id=run_id, callback_handoff_owner_run_id=run_id,
+                   callback_handoff_ready=True, callback_recovery_required=True)
+    maintenance.journal(MAINTENANCE,current)
+    return continue_staged(store,fence,client,rows,current)
+
+
+def resume_before_handoff(store, fence, client, rows, current, run_id, owner_id, owner):
+    plan, before, updates, digest = journal.load_plan(store, rows)
+    checked = journal.load_progress(store, digest)
+    if checked.get('maintenance_id') != current.get('maintenance_id') or current.get('callback_plan_sha256') != digest:
+        raise ValueError('CHM recovery owner cannot adopt a different transaction')
+    safety.validate_publication_order(plan,checked)
+    safety.reconcile_epub_deletions(store,rows,checked.get('batches',[]))
+    journal.verify_initial_chapter_evidence(plan,updates,checked)
+    safety.verify_live_chapter_reader_limits(store,plan,checked,updates)
+    fence.check()
+    current.setdefault('callback_owner_history',[]).append({
+        'run_id':str(owner_id),'status':owner.get('status'),'resumed_by':run_id,
+        'at':publication.reader_lifecycle.now_iso()})
+    current.update(callback_owner_run_id=run_id,callback_recovery_required=True)
+    current.pop('callback_handoff_ready',None)
+    current.pop('callback_handoff_owner_run_id',None)
+    maintenance.journal(MAINTENANCE,current)
+    return resume_isolated(store,fence,client,rows,current)
+
+
+def resume_owned_transaction(store, fence, client, rows, current, run_id, owner_id, owner):
+    state = json.loads(store.read_bytes(chm.ASSETS, journal.PROGRESS))
+    if state.get('handoff_complete') is True:
+        return resume_after_handoff(store, fence, client, rows, current, run_id, owner_id, owner)
+    return resume_before_handoff(store, fence, client, rows, current, run_id, owner_id, owner)
+
+
+def run_continuation_stage(store, fence, client, rows, stage, resume):
+    current, run_id, owner_id, owner = prepare_owned_continuation(store, fence, stage, resume)
+    if stage == 'continue':
+        return continue_owned_transaction(store, fence, client, rows, current)
+    if not resume:
+        raise ValueError('unexpected CHM retirement stage')
+    return resume_owned_transaction(store, fence, client, rows, current, run_id, owner_id, owner)
 
 
 def main():
@@ -391,26 +544,7 @@ def main():
     rows=chm.preview.load_inventory(INVENTORY)['targets']
     OUTPUT.mkdir(parents=True,exist_ok=True)
     if sys.argv[1:] == ['--restore-committed']:
-        store, fence = ExactStore(rows), GitHubProducerFence()
-        current = json.loads(store.read_bytes(chm.ASSETS, maintenance.DURABLE_JOURNAL))
-        if (str(current.get('callback_owner_run_id')) != os.environ.get('GITHUB_RUN_ID')
-                or current.get('callback_recovery_required')
-                or not (current.get('callback_committed') is True or current.get('restored') is True)):
-            raise ValueError('CHM final restoration requires this run and a committed transaction')
-        plan, before, updates, digest = journal.load_plan(store, rows)
-        state = journal.load_progress(store, digest)
-        if (state.get('maintenance_id') != current.get('maintenance_id') or state.get('complete') is not True
-                or current.get('callback_plan_sha256') != digest
-                or state.get('barrier_policy') != 'full-closure-sha256-and-four-bucket-root-inventory-per-batch'):
-            raise ValueError('CHM final restoration does not bind the completed exact plan')
-        counts = safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
-        if counts['present_objects'] or counts['confirmed_absent_objects'] != len(rows):
-            raise ValueError('CHM target reappeared before final restoration')
-        fence.check()
-        MAINTENANCE.write_text(json.dumps(current,sort_keys=True,indent=2)+'\n')
-        maintenance.restore(MAINTENANCE, expected_owner=os.environ.get('GITHUB_RUN_ID'),
-                            expected_maintenance_id=current['maintenance_id'])
-        return state
+        return restore_committed_transaction(rows)
     if sys.argv[1:]:
         raise ValueError('unexpected CHM retirement arguments')
     resume=os.environ.get('RESUME','false').lower()=='true'
@@ -418,69 +552,8 @@ def main():
     store,fence=ExactStore(rows),GitHubProducerFence()
     with httpx.Client(timeout=120,follow_redirects=True) as client:
         if stage == 'initial' and not resume:
-            if journal.read_optional(store,journal.PLAN) is not None or journal.read_optional(store,journal.PROGRESS) is not None:
-                raise ValueError('existing CHM transaction requires its recovery path')
-            return maintenance.run(MAINTENANCE, preserve_queued_runs=True, suppress_resume_dispatch=True,
-                require_callback_commit=True, allow_staged_handoff=True,
-                isolated_callback=lambda state:initial(store,fence,client,rows,state))
-        current=json.loads(store.read_bytes(chm.ASSETS,maintenance.DURABLE_JOURNAL))
-        run_id = os.environ.get('GITHUB_RUN_ID', '')
-        owner_id = current.get('callback_owner_run_id')
-        if not str(run_id).isdigit() or not str(owner_id).isdigit():
-            raise ValueError('CHM continuation has no valid Actions owner identity')
-        owner=fence.single(f'repos/anftm/pipeline/actions/runs/{owner_id}')
-        require_owned_continuation(current,owner,run_id,stage,
-                                   allow_committed=stage == 'continue' or resume and stage == 'initial')
-        MAINTENANCE.write_text(json.dumps(current,sort_keys=True,indent=2)+'\n')
-        if stage == 'continue':
-            if current.get('callback_committed'):
-                plan, before, updates, digest = journal.load_plan(store, rows)
-                completed = journal.load_progress(store, digest)
-                if (completed.get('complete') is not True or completed.get('maintenance_id') != current.get('maintenance_id')
-                        or current.get('callback_plan_sha256') != digest):
-                    raise ValueError('committed CHM continuation lacks its completed exact transaction')
-            return continue_staged(store,fence,client,rows,current)
-        if not resume:
-            raise ValueError('unexpected CHM retirement stage')
-        state = json.loads(store.read_bytes(chm.ASSETS, journal.PROGRESS))
-        if state.get('handoff_complete') is True:
-            plan, before, updates, digest = journal.load_plan(store, rows)
-            state = journal.load_progress(store, digest)
-            if (state.get('maintenance_id') != current.get('maintenance_id')
-                    or current.get('callback_plan_sha256') != digest
-                    or state.get('handoff_complete') is not True):
-                raise ValueError('CHM recovery owner cannot adopt a different transaction')
-            if current.get('callback_committed') and state.get('complete') is not True:
-                raise ValueError('committed CHM maintenance lacks a completed transaction')
-            safety.validate_publication_order(plan, state)
-            safety.reconcile_epub_deletions(store, rows, state.get('batches', []))
-            journal.verify_initial_chapter_evidence(plan, updates, state)
-            safety.verify_live_chapter_reader_limits(store, plan, state, updates)
-            fence.check()
-            previous = {'run_id': str(owner_id), 'status': owner.get('status'),
-                        'resumed_by': run_id, 'at': publication.reader_lifecycle.now_iso()}
-            current.setdefault('callback_owner_history', []).append(previous)
-            current.update(callback_owner_run_id=run_id, callback_handoff_owner_run_id=run_id,
-                           callback_handoff_ready=True, callback_recovery_required=True)
-            maintenance.journal(MAINTENANCE,current)
-            return continue_staged(store,fence,client,rows,current)
-        plan, before, updates, digest = journal.load_plan(store, rows)
-        checked = journal.load_progress(store, digest)
-        if checked.get('maintenance_id') != current.get('maintenance_id') or current.get('callback_plan_sha256') != digest:
-            raise ValueError('CHM recovery owner cannot adopt a different transaction')
-        safety.validate_publication_order(plan,checked)
-        safety.reconcile_epub_deletions(store,rows,checked.get('batches',[]))
-        journal.verify_initial_chapter_evidence(plan,updates,checked)
-        safety.verify_live_chapter_reader_limits(store,plan,checked,updates)
-        fence.check()
-        current.setdefault('callback_owner_history',[]).append({
-            'run_id':str(owner_id),'status':owner.get('status'),'resumed_by':run_id,
-            'at':publication.reader_lifecycle.now_iso()})
-        current.update(callback_owner_run_id=run_id,callback_recovery_required=True)
-        current.pop('callback_handoff_ready',None)
-        current.pop('callback_handoff_owner_run_id',None)
-        maintenance.journal(MAINTENANCE,current)
-        return resume_isolated(store,fence,client,rows,current)
+            return start_initial_transaction(store, fence, client, rows)
+        return run_continuation_stage(store, fence, client, rows, stage, resume)
 
 
 if __name__=='__main__':

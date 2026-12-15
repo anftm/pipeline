@@ -99,11 +99,7 @@ def observe(store, rows, old, plan, state):
     return {row['path']: status for row, status in zip(rows, statuses)}
 
 
-def run(store, writer, fence, rows, old, plan):
-    fence.check()
-    preflight._identity(store)
-    final_before = final_head(store, plan)
-    cursor = chain.Cursor(writer, plan)
+def _initialize_cursor(cursor, writer, plan) -> None:
     names = writer.names()
     if not names:
         cursor.initialize(nonce=storage.INITIAL_NONCE)
@@ -116,6 +112,51 @@ def run(store, writer, fence, rows, old, plan):
         if model.digest(initial) != storage.INITIAL_SHA or writer.read('plan.json') != model.encode(plan):
             raise ValueError('prior fixed initial event differs')
         writer.create('event-00000000.json', model.encode(initial))
+
+
+def _append_event(cursor, head, plan, state):
+    event = model.make_envelope(plan, state, sequence=head['sequence'] + 1,
+                                parent_sha256=model.digest(head), nonce=secrets.token_hex(16))
+    cursor.append(model.digest(head), event)
+    return cursor.head()
+
+
+def _advance_without_pending(cursor, head, plan, statuses):
+    state = head['state']
+    verified = sum(len(item['paths']) for item in state['receipts'])
+    if verified == len(plan['selected']):
+        return _append_event(cursor, head, plan, {**state, 'subset_complete': True}), True
+    paths = [row['path'] for row in plan['selected'][verified:verified + 100]]
+    if not paths or any(statuses[path] != 'unsubmitted-present' for path in paths):
+        raise ValueError('remaining 352 target observation differs')
+    pending = {'bucket': model.subset.ASSETS, 'status': 'submitted', 'paths': paths}
+    return _append_event(cursor, head, plan, {**state, 'pending': pending}), False
+
+
+def _settle_pending(cursor, head, writer, plan, statuses, check):
+    state = head['state']
+    pending = set(state['pending']['paths'])
+    present = [row['path'] for row in plan['selected']
+               if row['path'] in pending and statuses[row['path']] == 'pending-present']
+    if present:
+        writer.delete_once(present)
+        statuses = check()
+    if any(statuses[path] != 'pending-absent' for path in pending):
+        raise ValueError('pending 352 paths are not all absent')
+    receipt = {**state['pending'], 'status': 'verified-absent'}
+    head = _append_event(cursor, head, plan, {**state, 'pending': None,
+                                              'receipts': [*state['receipts'], receipt]})
+    print(json.dumps({'stage': '352-receipted',
+                      'objects': sum(len(item['paths']) for item in head['state']['receipts'])}), flush=True)
+    return head
+
+
+def run(store, writer, fence, rows, old, plan):
+    fence.check()
+    preflight._identity(store)
+    final_before = final_head(store, plan)
+    cursor = chain.Cursor(writer, plan)
+    _initialize_cursor(cursor, writer, plan)
     head = cursor.head()
     def check():
         preflight._identity(store)
@@ -125,41 +166,12 @@ def run(store, writer, fence, rows, old, plan):
         return observe(store, rows, old, plan, head['state'])
     while not head['state']['subset_complete']:
         statuses = check()
-        state = head['state']
-        if state['pending'] is None:
-            verified = sum(len(item['paths']) for item in state['receipts'])
-            if verified == len(plan['selected']):
-                event = model.make_envelope(plan, {**state, 'subset_complete': True}, sequence=head['sequence'] + 1,
-                                            parent_sha256=model.digest(head), nonce=secrets.token_hex(16))
-                cursor.append(model.digest(head), event)
-                head = cursor.head()
+        if head['state']['pending'] is None:
+            head, done = _advance_without_pending(cursor, head, plan, statuses)
+            if done:
                 break
-            paths = [row['path'] for row in plan['selected'][verified:verified + 100]]
-            if not paths or any(statuses[path] != 'unsubmitted-present' for path in paths):
-                raise ValueError('remaining 352 target observation differs')
-            event = model.make_envelope(plan, {**state, 'pending': {'bucket': model.subset.ASSETS,
-                                        'status': 'submitted', 'paths': paths}}, sequence=head['sequence'] + 1,
-                                        parent_sha256=model.digest(head), nonce=secrets.token_hex(16))
-            cursor.append(model.digest(head), event)
-            head = cursor.head()
             statuses = check()
-            state = head['state']
-        pending = set(state['pending']['paths'])
-        present = [row['path'] for row in plan['selected']
-                   if row['path'] in pending and statuses[row['path']] == 'pending-present']
-        if present:
-            writer.delete_once(present)
-            statuses = check()
-        if any(statuses[path] != 'pending-absent' for path in pending):
-            raise ValueError('pending 352 paths are not all absent')
-        receipt = {**state['pending'], 'status': 'verified-absent'}
-        event = model.make_envelope(plan, {**state, 'pending': None, 'receipts': [*state['receipts'], receipt]},
-                                    sequence=head['sequence'] + 1, parent_sha256=model.digest(head),
-                                    nonce=secrets.token_hex(16))
-        cursor.append(model.digest(head), event)
-        head = cursor.head()
-        print(json.dumps({'stage': '352-receipted',
-                          'objects': sum(len(item['paths']) for item in head['state']['receipts'])}), flush=True)
+        head = _settle_pending(cursor, head, writer, plan, statuses, check)
     check()
     return {'kind': 'chm-remaining352-after-final20', 'subset_complete': head['state']['subset_complete'],
             'subset_verified_absent': sum(len(item['paths']) for item in head['state']['receipts']),

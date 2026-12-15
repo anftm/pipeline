@@ -52,6 +52,36 @@ def unique_object(pairs):
     return result
 
 
+def _transition_header_matches(value, legacy_raw, v1):
+    if not isinstance(value, dict) or set(value) != FIELDS:
+        return False
+    if (value.get('version') != 2 or value.get('kind') != KIND
+            or value.get('status') != 'prepared-not-active'):
+        return False
+    if value.get('publisher_repository') != 'anftm/pipeline':
+        return False
+    if (type(value.get('publisher_repository_id')) is not int
+            or value.get('publisher_repository_id') != 1260985830):
+        return False
+    if value.get('legacy_scope_sha256') != sha(legacy_raw):
+        return False
+    return value.get('legacy_repositories') == v1['repositories']
+
+
+def _transition_ids_match(value):
+    if value.get('retired_repository_ids') != EXPECTED:
+        return False
+    if any(type(item) is not int for item in value.get('retired_repository_ids', {}).values()):
+        return False
+    if value.get('additional_repository_ids') != ADDITIONAL:
+        return False
+    if any(type(item) is not int for item in value.get('additional_repository_ids', {}).values()):
+        return False
+    if value.get('future_active_repositories') != ['anftm/pipeline']:
+        return False
+    return value.get('activation_receipt') is None
+
+
 def prepare(path=TRANSITION, legacy_path=legacy.SCOPE):
     """Load the entire fixed transition and bind it to exact v1 bytes."""
     raw = Path(path).read_bytes()
@@ -61,19 +91,7 @@ def prepare(path=TRANSITION, legacy_path=legacy.SCOPE):
         raise ValueError('invalid producer scope transition') from error
     legacy_raw = Path(legacy_path).read_bytes()
     v1 = legacy.load_config(legacy_path)
-    if (not isinstance(value, dict) or set(value) != FIELDS or value.get('version') != 2
-            or value.get('kind') != KIND or value.get('status') != 'prepared-not-active'
-            or value.get('publisher_repository') != 'anftm/pipeline'
-            or type(value.get('publisher_repository_id')) is not int
-            or value.get('publisher_repository_id') != 1260985830
-            or value.get('legacy_scope_sha256') != sha(legacy_raw)
-            or value.get('legacy_repositories') != v1['repositories']
-            or value.get('retired_repository_ids') != EXPECTED
-            or any(type(item) is not int for item in value.get('retired_repository_ids', {}).values())
-            or value.get('additional_repository_ids') != ADDITIONAL
-            or any(type(item) is not int for item in value.get('additional_repository_ids', {}).values())
-            or value.get('future_active_repositories') != ['anftm/pipeline']
-            or value.get('activation_receipt') is not None):
+    if not _transition_header_matches(value, legacy_raw, v1) or not _transition_ids_match(value):
         raise ValueError('producer scope transition identity or activation differs')
     return {'version': 2, 'sha256': sha(raw), 'legacy_sha256': sha(legacy_raw),
             'status': value['status'], 'value': copy.deepcopy(value)}
@@ -98,6 +116,29 @@ def journal_binding(path=legacy.SCOPE, *, config=None):
     return {'version': 1, 'sha256': sha(raw), 'repositories': sorted(parsed['repositories'])}
 
 
+def _binding_repositories_valid(binding):
+    repositories = binding.get('repositories')
+    if not isinstance(repositories, list) or not repositories:
+        return False
+    for repo in repositories:
+        if not isinstance(repo, str) or not legacy.REPOSITORY.fullmatch(repo):
+            return False
+    if repositories != sorted(set(repositories)):
+        return False
+    return len({repo.lower() for repo in repositories}) == len(repositories)
+
+
+def _binding_fields_valid(binding, state):
+    if not isinstance(binding, dict) or set(binding) != {'version', 'sha256', 'repositories'}:
+        return False
+    if (type(binding.get('version')) is not int or binding.get('version') != 1
+            or not re.fullmatch(r'[0-9a-f]{64}', str(binding.get('sha256', '')))):
+        return False
+    if not _binding_repositories_valid(binding):
+        return False
+    return isinstance(state.get('repositories'), dict)
+
+
 def validate_journal_binding(state, *, expected=None, require_complete=True):
     """Validate bound windows; legacy journals without this field are unchanged.
 
@@ -110,15 +151,7 @@ def validate_journal_binding(state, *, expected=None, require_complete=True):
     if JOURNAL_FIELD not in state:
         return None
     binding = state[JOURNAL_FIELD]
-    if (not isinstance(binding, dict) or set(binding) != {'version', 'sha256', 'repositories'}
-            or type(binding.get('version')) is not int or binding.get('version') != 1
-            or not re.fullmatch(r'[0-9a-f]{64}', str(binding.get('sha256', '')))
-            or not isinstance(binding.get('repositories'), list) or not binding['repositories']
-            or any(not isinstance(repo, str) or not legacy.REPOSITORY.fullmatch(repo)
-                   for repo in binding['repositories'])
-            or binding['repositories'] != sorted(set(binding['repositories']))
-            or len({repo.lower() for repo in binding['repositories']}) != len(binding['repositories'])
-            or not isinstance(state.get('repositories'), dict)):
+    if not _binding_fields_valid(binding, state):
         raise ValueError('invalid producer scope journal binding')
     recorded = set(state['repositories'])
     bound = set(binding['repositories'])

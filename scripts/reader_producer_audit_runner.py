@@ -49,45 +49,66 @@ def require_context():
         raise RuntimeError('producer migration audit requires its locked central workflow')
 
 
-def load_inputs(root=INPUTS):
-    root = Path(root)
+def _validate_input_root(root):
     expected = {'candidate.json', 'writer-inventory.json', 'intent.json', 'receipts'}
     if not root.is_dir() or {p.name for p in root.iterdir()} != expected:
         raise ValueError('producer audit input directory differs')
-    def fixed(name, sha):
-        path = root / name
-        if not path.is_file() or path.is_symlink():
-            raise ValueError('producer audit input file invalid')
-        raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != sha:
-            raise ValueError('producer audit input digest differs: ' + name)
-        return raw
-    candidate_raw = fixed('candidate.json', CANDIDATE_SHA)
-    writer_raw = fixed('writer-inventory.json', WRITER_SHA)
-    intent_raw = fixed('intent.json', INTENT_SHA)
-    directory = root / 'receipts'
+
+
+def _read_fixed_input(root, name, sha):
+    path = root / name
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('producer audit input file invalid')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError('producer audit input digest differs: ' + name)
+    return raw
+
+
+def _validate_receipt_directory(directory):
     if not directory.is_dir() or {x.name for x in directory.iterdir()} != {x + '.json' for x in EXPECTED_RECEIPTS}:
         raise ValueError('producer audit receipt inventory differs')
-    raws = {}
-    for sha in EXPECTED_RECEIPTS:
-        path = directory / (sha + '.json')
-        if not path.is_file() or path.is_symlink():
-            raise ValueError('producer audit receipt file invalid')
-        raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != sha:
-            raise ValueError('producer audit receipt digest differs')
-        value = json.loads(raw, object_pairs_hook=model.scope.unique_object)
-        repo = value.get('repository') if isinstance(value, dict) else None
-        if not isinstance(repo, str) or repo in raws:
-            raise ValueError('producer audit receipt identity differs')
-        raws[repo] = raw
-    candidate = json.loads(candidate_raw, object_pairs_hook=model.scope.unique_object)
-    planned = publication.intent.plan(candidate, raws, writer_raw)
+
+
+def _load_receipt(directory, sha):
+    path = directory / (sha + '.json')
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('producer audit receipt file invalid')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError('producer audit receipt digest differs')
+    value = json.loads(raw, object_pairs_hook=model.scope.unique_object)
+    repo = value.get('repository') if isinstance(value, dict) else None
+    if not isinstance(repo, str):
+        raise ValueError('producer audit receipt identity differs')
+    return repo, raw
+
+
+def _verify_planned_intent(planned, intent_raw):
     if planned['candidate_sha256'] != CANDIDATE_SHA or planned['intent_sha256'] != INTENT_SHA:
         raise ValueError('producer audit candidate or intent differs')
     intent_path = publication.intent.PREFIX + 'intents/' + INTENT_SHA + '.json'
     if planned['objects'][intent_path] != intent_raw:
         raise ValueError('producer audit intent bytes differ')
+
+
+def load_inputs(root=INPUTS):
+    root = Path(root)
+    _validate_input_root(root)
+    candidate_raw = _read_fixed_input(root, 'candidate.json', CANDIDATE_SHA)
+    writer_raw = _read_fixed_input(root, 'writer-inventory.json', WRITER_SHA)
+    intent_raw = _read_fixed_input(root, 'intent.json', INTENT_SHA)
+    directory = root / 'receipts'
+    _validate_receipt_directory(directory)
+    raws = {}
+    for sha in EXPECTED_RECEIPTS:
+        repo, raw = _load_receipt(directory, sha)
+        if repo in raws:
+            raise ValueError('producer audit receipt identity differs')
+        raws[repo] = raw
+    candidate = json.loads(candidate_raw, object_pairs_hook=model.scope.unique_object)
+    planned = publication.intent.plan(candidate, raws, writer_raw)
+    _verify_planned_intent(planned, intent_raw)
     return candidate, raws, writer_raw
 
 

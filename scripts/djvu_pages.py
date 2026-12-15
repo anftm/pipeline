@@ -67,29 +67,72 @@ def _form(raw: bytes, offset: int):
     return raw[offset + 8:offset + 12], offset + 12, end
 
 
+def _info_details(raw: bytes, body: int, size: int) -> dict:
+    if size < 5:
+        raise ValueError("invalid DjVu INFO chunk")
+    data = raw[body:body + size]
+    width, height = struct.unpack(">HH", data[:4])
+    dpi = struct.unpack("<H", data[6:8])[0] if size >= 8 else 300
+    flags = data[9] if size >= 10 else 0
+    return {"width": width, "height": height,
+            "dpi": dpi if 25 <= dpi <= 6000 else 300,
+            "rotation": ROTATION_DEGREES.get(flags & 7, 0)}
+
+
+def _layer_classification(names: set) -> str:
+    has_color = bool(names & COLOR_CHUNKS)
+    has_mask = bool(names & MASK_CHUNKS)
+    return "bitonal" if has_mask and not has_color else "color" if has_color else "empty"
+
+
 def _page_info(raw: bytes, start: int, end: int, includes: dict[int, set]) -> dict:
     info, names = None, set()
     for name, body, size in _chunks(raw, start, end):
         names.add(name)
         if name == b"INFO":
-            if size < 5:
-                raise ValueError("invalid DjVu INFO chunk")
-            data = raw[body:body + size]
-            width, height = struct.unpack(">HH", data[:4])
-            dpi = struct.unpack("<H", data[6:8])[0] if size >= 8 else 300
-            flags = data[9] if size >= 10 else 0
-            info = {"width": width, "height": height,
-                    "dpi": dpi if 25 <= dpi <= 6000 else 300,
-                    "rotation": ROTATION_DEGREES.get(flags & 7, 0)}
+            info = _info_details(raw, body, size)
         elif name == b"INCL":
             names.update(includes.get(-1, set()))
     if not info or info["width"] < 1 or info["height"] < 1:
         raise ValueError("DjVu page lacks INFO geometry")
-    has_color = bool(names & COLOR_CHUNKS)
-    has_mask = bool(names & MASK_CHUNKS)
-    info["layers"] = "bitonal" if has_mask and not has_color else "color" if has_color else "empty"
+    info["layers"] = _layer_classification(names)
     info["has_text"] = bool(names & TEXT_CHUNKS)
     return info
+
+
+def _directory_offsets(raw: bytes, start: int, end: int) -> tuple[int, ...]:
+    chunks = list(_chunks(raw, start, end))
+    if not chunks or chunks[0][0] != b"DIRM":
+        raise ValueError("DjVu document lacks a directory")
+    _, body, size = chunks[0]
+    flags = raw[body]
+    if not flags & 0x80:
+        raise ValueError("indirect DjVu documents are not self-contained")
+    count = struct.unpack(">H", raw[body + 1:body + 3])[0]
+    if size < 3 + 4 * count:
+        raise ValueError("truncated DjVu directory")
+    return struct.unpack(f">{count}I", raw[body + 3:body + 3 + 4 * count])
+
+
+def _form_components(raw: bytes, offsets):
+    # Shared dictionaries (DJVI) can hold the JB2 shapes used by every page;
+    # their chunk names classify an INCL-ing page as well.
+    shared_names = set()
+    components = []
+    for offset in offsets:
+        component, cstart, cend = _form(raw, offset)
+        components.append((component, cstart, cend))
+        if component == b"DJVI":
+            shared_names.update(name for name, _, _ in _chunks(raw, cstart, cend))
+    return components, shared_names
+
+
+def _page_entries(raw: bytes, components, shared_names) -> list[dict]:
+    pages = [_page_info(raw, cstart, cend, {-1: shared_names})
+             for component, cstart, cend in components if component == b"DJVU"]
+    if not pages:
+        raise ValueError("DjVu document has no pages")
+    return pages
 
 
 def inspect(raw: bytes) -> list[dict]:
@@ -101,31 +144,9 @@ def inspect(raw: bytes) -> list[dict]:
         return [_page_info(raw, start, end, {})]
     if kind != b"DJVM":
         raise ValueError("unsupported DjVu FORM type")
-    chunks = list(_chunks(raw, start, end))
-    if not chunks or chunks[0][0] != b"DIRM":
-        raise ValueError("DjVu document lacks a directory")
-    _, body, size = chunks[0]
-    flags = raw[body]
-    if not flags & 0x80:
-        raise ValueError("indirect DjVu documents are not self-contained")
-    count = struct.unpack(">H", raw[body + 1:body + 3])[0]
-    if size < 3 + 4 * count:
-        raise ValueError("truncated DjVu directory")
-    offsets = struct.unpack(f">{count}I", raw[body + 3:body + 3 + 4 * count])
-    # Shared dictionaries (DJVI) can hold the JB2 shapes used by every page;
-    # their chunk names classify an INCL-ing page as well.
-    shared_names = set()
-    components = []
-    for offset in offsets:
-        component, cstart, cend = _form(raw, offset)
-        components.append((component, cstart, cend))
-        if component == b"DJVI":
-            shared_names.update(name for name, _, _ in _chunks(raw, cstart, cend))
-    pages = [_page_info(raw, cstart, cend, {-1: shared_names})
-             for component, cstart, cend in components if component == b"DJVU"]
-    if not pages:
-        raise ValueError("DjVu document has no pages")
-    return pages
+    offsets = _directory_offsets(raw, start, end)
+    components, shared_names = _form_components(raw, offsets)
+    return _page_entries(raw, components, shared_names)
 
 
 def page_map(raw: bytes, source_sha256: str) -> dict:

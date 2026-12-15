@@ -211,44 +211,61 @@ def validate_chapter_manifest(manifest: dict) -> dict:
         raise ValueError("invalid EPUB chapter manifest")
     seen = set()
     for index, chapter in enumerate(chapters, 1):
-        if not isinstance(chapter, dict) or chapter.get("index") != index:
-            raise ValueError("EPUB chapters must be ordered")
-        path = chapter.get("path")
-        if (not isinstance(path, str) or path.startswith("/") or "\\" in path
-                or any(part in {"", ".", ".."} for part in path.split("/"))
-                or not path.startswith("chapters/") or path in seen):
-            raise ValueError("invalid EPUB chapter path")
-        seen.add(path)
-        if not isinstance(chapter.get("title", ""), str) or not isinstance(chapter.get("bytes"), int) or chapter["bytes"] <= 0:
-            raise ValueError("invalid EPUB chapter metadata")
-        if not re.fullmatch(r"[0-9a-f]{64}", str(chapter.get("sha256", ""))):
-            raise ValueError("invalid EPUB chapter digest")
+        _validate_epub_chapter(chapter, index, seen)
     toc = manifest.get("toc")
     if toc is not None:
-        if not isinstance(toc, list):
-            raise ValueError("invalid EPUB TOC")
-        for entry in toc:
-            if (not isinstance(entry, dict) or not isinstance(entry.get("title"), str)
-                    or not entry["title"].strip()
-                    or type(entry.get("chapter")) is not int
-                    or not 1 <= entry["chapter"] <= len(chapters)
-                    or type(entry.get("depth")) is not int or not 0 <= entry["depth"] <= 64
-                    or not isinstance(entry.get("fragment"), str)):
-                raise ValueError("invalid EPUB TOC entry")
+        _validate_epub_toc(toc, len(chapters))
     search_index = manifest.get("search_index")
     if search_index is not None:
-        if not isinstance(search_index, dict):
-            raise ValueError("invalid EPUB search index metadata")
-        search_path = search_index.get("path")
-        if (not isinstance(search_path, str) or search_path != "epub-search-index.json.gz"
-                or search_index.get("bytes", 0) <= 0
-                or not re.fullmatch(r"[0-9a-f]{64}", str(search_index.get("sha256", "")))):
-            raise ValueError("invalid EPUB search index metadata")
-        if "text_profile" in search_index and search_index["text_profile"] != "dom-text-v1":
-            raise ValueError("unsupported EPUB search text profile")
+        _validate_epub_search_index(search_index)
     if manifest.get("fallback") is not None:
         validate_object_path(manifest["fallback"])
     return manifest
+
+
+def _validate_epub_chapter(chapter, index, seen):
+    if not isinstance(chapter, dict) or chapter.get("index") != index:
+        raise ValueError("EPUB chapters must be ordered")
+    path = chapter.get("path")
+    if (not isinstance(path, str) or path.startswith("/") or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or not path.startswith("chapters/") or path in seen):
+        raise ValueError("invalid EPUB chapter path")
+    seen.add(path)
+    _validate_epub_chapter_metadata(chapter)
+
+
+def _validate_epub_chapter_metadata(chapter):
+    if (not isinstance(chapter.get("title", ""), str)
+            or not isinstance(chapter.get("bytes"), int) or chapter["bytes"] <= 0):
+        raise ValueError("invalid EPUB chapter metadata")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(chapter.get("sha256", ""))):
+        raise ValueError("invalid EPUB chapter digest")
+
+
+def _validate_epub_toc(toc, chapter_count):
+    if not isinstance(toc, list):
+        raise ValueError("invalid EPUB TOC")
+    for entry in toc:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("title"), str)
+                or not entry["title"].strip()
+                or type(entry.get("chapter")) is not int
+                or not 1 <= entry["chapter"] <= chapter_count
+                or type(entry.get("depth")) is not int or not 0 <= entry["depth"] <= 64
+                or not isinstance(entry.get("fragment"), str)):
+            raise ValueError("invalid EPUB TOC entry")
+
+
+def _validate_epub_search_index(search_index):
+    if not isinstance(search_index, dict):
+        raise ValueError("invalid EPUB search index metadata")
+    search_path = search_index.get("path")
+    if (not isinstance(search_path, str) or search_path != "epub-search-index.json.gz"
+            or search_index.get("bytes", 0) <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", str(search_index.get("sha256", "")))):
+        raise ValueError("invalid EPUB search index metadata")
+    if "text_profile" in search_index and search_index["text_profile"] != "dom-text-v1":
+        raise ValueError("unsupported EPUB search text profile")
 
 
 def source_conversion_contract(repo: str, path: str, extension: str, source_bytes: int = 0):
@@ -293,6 +310,37 @@ def empty_manifest() -> dict:
     return {"version": MANIFEST_VERSION, "files": {}}
 
 
+def _validate_ready_storage(entry):
+    validate_storage_path(entry.get("path"))
+    if "chapter_manifest" in entry:
+        validate_chapter_manifest_path(entry["chapter_manifest"])
+    if "fallback_path" in entry:
+        validate_object_path(entry["fallback_path"])
+    if entry.get("chapter_bucket") not in {None, READER_ASSETS_BUCKET}:
+        raise ValueError("invalid chapter bucket")
+    if "chapter_manifest" in entry and not entry["chapter_manifest"].endswith("/chapter-manifest.json"):
+        raise ValueError("invalid chapter manifest path")
+    if "chapter_manifest" in entry and entry.get("reader_mode") not in {"epub", "foliate", "pdf"}:
+        raise ValueError("chapter manifest requires EPUB or PDF reader mode")
+
+
+def _validate_manifest_entry(key, entry):
+    if not isinstance(key, str) or not isinstance(entry, dict):
+        raise ValueError("reader manifest file entries must be objects")
+    status = entry.get("status", "ready")
+    if status not in {"ready", "failed"}:
+        raise ValueError("reader manifest file entry has invalid status")
+    if status != "ready":
+        return
+    _validate_ready_storage(entry)
+    if "reader_mode" in entry and entry.get("reader_mode") not in {"pdf", "epub", "foliate", "docx", "html", "text", "markdown", "image", "audio", "video", "swf"}:
+        raise ValueError("reader manifest ready entry has invalid reader mode")
+    if "bytes" in entry and (not isinstance(entry.get("bytes"), int) or entry["bytes"] <= 0):
+        raise ValueError("reader manifest ready entry has invalid byte count")
+    if "sha256" in entry and not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
+        raise ValueError("reader manifest ready entry has invalid digest")
+
+
 def validate_manifest(manifest: dict) -> dict:
     if not isinstance(manifest, dict) or manifest.get("version") != MANIFEST_VERSION:
         raise ValueError("unsupported reader manifest version")
@@ -301,29 +349,7 @@ def validate_manifest(manifest: dict) -> dict:
     if "orphans" in manifest and not isinstance(manifest["orphans"], dict):
         raise ValueError("reader manifest orphans must be an object")
     for key, entry in manifest["files"].items():
-        if not isinstance(key, str) or not isinstance(entry, dict):
-            raise ValueError("reader manifest file entries must be objects")
-        status = entry.get("status", "ready")
-        if status not in {"ready", "failed"}:
-            raise ValueError("reader manifest file entry has invalid status")
-        if status == "ready":
-            validate_storage_path(entry.get("path"))
-            if "chapter_manifest" in entry:
-                validate_chapter_manifest_path(entry["chapter_manifest"])
-            if "fallback_path" in entry:
-                validate_object_path(entry["fallback_path"])
-            if entry.get("chapter_bucket") not in {None, READER_ASSETS_BUCKET}:
-                raise ValueError("invalid chapter bucket")
-            if "chapter_manifest" in entry and not entry["chapter_manifest"].endswith("/chapter-manifest.json"):
-                raise ValueError("invalid chapter manifest path")
-            if "chapter_manifest" in entry and entry.get("reader_mode") not in {"epub", "foliate", "pdf"}:
-                raise ValueError("chapter manifest requires EPUB or PDF reader mode")
-            if "reader_mode" in entry and entry.get("reader_mode") not in {"pdf", "epub", "foliate", "docx", "html", "text", "markdown", "image", "audio", "video", "swf"}:
-                raise ValueError("reader manifest ready entry has invalid reader mode")
-            if "bytes" in entry and (not isinstance(entry.get("bytes"), int) or entry["bytes"] <= 0):
-                raise ValueError("reader manifest ready entry has invalid byte count")
-            if "sha256" in entry and not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
-                raise ValueError("reader manifest ready entry has invalid digest")
+        _validate_manifest_entry(key, entry)
     for path, entry in manifest.get("orphans", {}).items():
         validate_object_path(path)
         if isinstance(entry, dict) and entry.get("path") not in {None, path}:

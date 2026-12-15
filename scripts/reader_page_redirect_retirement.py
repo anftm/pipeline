@@ -65,15 +65,14 @@ def _verify(store, api, plan):
     _verify_resources(store, plan)
 
 
-def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
-            expected_generation, workers=4):
-    """Read-only plan bound to exact canonical roots and the current v3 catalog."""
-    expected = dict(expected_index=expected_index, expected_sidecar=expected_sidecar,
-                    expected_catalog=expected_catalog, expected_generation=expected_generation)
+def _expected_identities(expected):
     if any(not isinstance(value, str) or not audit.SHA.fullmatch(value) for value in expected.values()):
         raise ValueError('exact PDF index, sidecar, legacy catalog and v3 SHA-256 identities are required')
-    reconciled = reconcile.prepare(store, api, expected_index=expected_index,
-                                   expected_generation=expected_generation, workers=workers)
+
+
+def _reconciled_roots(store, api, expected, workers):
+    reconciled = reconcile.prepare(store, api, expected_index=expected['expected_index'],
+                                   expected_generation=expected['expected_generation'], workers=workers)
     if reconciled['changed']:
         raise ValueError('canonical PDF index migration is not complete')
     pointer, current = publication.current(store)
@@ -81,19 +80,25 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
         raise ValueError('v3 pointer changed during finalize planning')
     mapping = redirects.validated(current)
     snapshot = reconciled['snapshot']
-    if snapshot['canonical_sidecar_sha256'] != expected_sidecar:
+    if snapshot['canonical_sidecar_sha256'] != expected['expected_sidecar']:
         raise ValueError('canonical sidecar changed during finalize audit')
     by_old = reconcile.validate_snapshot(snapshot, mapping)
     if set(by_old) != set(mapping) or any(row['index_location'] != 'objects' for row in by_old.values()):
         raise ValueError('every audited PDF must be a completed active redirect')
     old_bundles = sorted({old.rsplit('/', 1)[0] for old in mapping})
     _no_selected_bundle(json.loads(reconciled['before']), 'canonical PDF index', old_bundles)
+    return reconciled, pointer, current, mapping, snapshot, old_bundles
+
+
+def _read_legacy_roots(store, expected):
     canonical = store.read_bytes(audit.ASSETS, audit.SIDECAR)
     legacy_raw = store.read_bytes(audit.ASSETS, migration.CATALOG)
-    if _sha(canonical) != expected_sidecar or _sha(legacy_raw) != expected_catalog:
+    if _sha(canonical) != expected['expected_sidecar'] or _sha(legacy_raw) != expected['expected_catalog']:
         raise ValueError('canonical sidecar or legacy catalog changed after audit')
-    base = audit.decode_sidecar(canonical)
-    legacy = json.loads(legacy_raw)
+    return canonical, audit.decode_sidecar(canonical), json.loads(legacy_raw)
+
+
+def _current_legacy_entry(legacy, base):
     if 'redirect_sidecar_pending' in legacy:
         raise ValueError('sidecar reconciliation is pending')
     current_id = (legacy.get('current') or {}).get('generation')
@@ -103,15 +108,21 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
             or entry.get('status') != 'current'
             or entry.get('sidecar_sha256') != _sha(audit.encode(base))):
         raise ValueError('current legacy generation does not bind canonical sidecar')
+    return current_id, entry
+
+
+def _validate_legacy_refs(entry, base):
     refs = entry.get('references')
     if not isinstance(refs, list) or any(not isinstance(ref, dict)
             or not isinstance(ref.get('bucket'), str) or not isinstance(ref.get('path'), str) for ref in refs):
         raise ValueError('current legacy references are invalid')
-    if not {(ref['bucket'], ref['path']) for ref in publication.reader_lifecycle.sidecar_references(base)} <= {
-            (ref['bucket'], ref['path']) for ref in refs}:
+    required = {(ref['bucket'], ref['path'])
+                for ref in publication.reader_lifecycle.sidecar_references(base)}
+    if not required <= {(ref['bucket'], ref['path']) for ref in refs}:
         raise ValueError('current legacy references do not cover canonical sidecar')
-    _no_selected_bundle(base, 'canonical sidecar', old_bundles)
-    _no_selected_bundle(entry, 'current legacy generation', old_bundles)
+
+
+def _candidate_catalog(store, pointer, current, canonical, old_bundles):
     pinned = publication.pinned_base(store, current, {})
     _no_selected_bundle(pinned, 'pinned base', old_bundles)
     candidate = copy.deepcopy(current)
@@ -120,11 +131,13 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
     candidate['parent_generation'] = pointer['generation']
     _no_selected_bundle(candidate, 'current catalog outside redirect table', old_bundles)
     packed = store.read_bytes(current['base_sidecar']['bucket'], current['base_sidecar']['path'])
-    # Keep the exact pinned bytes; canonical routes must already agree after
-    # existing suppressions. No route rewrite is part of this operation.
     canonical_packed, _ = control.prepare_base(candidate, canonical)
     if audit.decode_sidecar(canonical_packed) != pinned:
         raise ValueError('canonical sidecar differs from full pinned base')
+    return pinned, candidate, packed
+
+
+def _stamp_candidate(pinned, current, candidate):
     generation = publication.text.digest(candidate)
     candidate['generation'] = generation
     publication.validate_catalog(candidate)
@@ -132,29 +145,57 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
         raise ValueError('full Reader projection changed during finalization')
     raw = publication.encode(candidate)
     ref = publication.metadata(audit.ASSETS, f'reader-index/v3/generations/{generation}/catalog.json', raw)
-    new_pointer = {'version': 1, 'kind': 'reader-reading-pointer', 'generation': generation,
-                   'catalog': ref, 'resources': [ref]}
-    evidence = [copy.deepcopy(current['base_sidecar'])]
-    # A current legacy snapshot, when present, must describe the same base.
+    pointer = {'version': 1, 'kind': 'reader-reading-pointer', 'generation': generation,
+               'catalog': ref, 'resources': [ref]}
+    return raw, pointer
+
+
+def _legacy_snapshot(store, entry, base, current_id):
     legacy_ref = entry.get('snapshot')
-    if legacy_ref is not None:
-        if (not isinstance(legacy_ref, dict) or legacy_ref.get('bucket') != audit.ASSETS
-                or legacy_ref.get('path') != f'reader-index/generations/{current_id}/reader_assets.json.gz'
-                or not audit.SHA.fullmatch(str(legacy_ref.get('sha256', '')))
-                or type(legacy_ref.get('bytes')) is not int or legacy_ref['bytes'] < 1):
-            raise ValueError('invalid current legacy snapshot identity')
-        legacy_packed = store.read_bytes(legacy_ref['bucket'], legacy_ref['path'])
-        if audit.decode_sidecar(legacy_packed) != base:
-            raise ValueError('current legacy snapshot differs from canonical sidecar')
-        evidence.append(copy.deepcopy(legacy_ref))
-    snapshot['legacy_catalog_sha256'] = expected_catalog
-    plan = {'audit': snapshot, 'old_pointer': pointer, 'pointer': new_pointer,
+    if legacy_ref is None:
+        return []
+    if (not isinstance(legacy_ref, dict) or legacy_ref.get('bucket') != audit.ASSETS
+            or legacy_ref.get('path') != f'reader-index/generations/{current_id}/reader_assets.json.gz'
+            or not audit.SHA.fullmatch(str(legacy_ref.get('sha256', '')))
+            or type(legacy_ref.get('bytes')) is not int or legacy_ref['bytes'] < 1):
+        raise ValueError('invalid current legacy snapshot identity')
+    legacy_packed = store.read_bytes(legacy_ref['bucket'], legacy_ref['path'])
+    if audit.decode_sidecar(legacy_packed) != base:
+        raise ValueError('current legacy snapshot differs from canonical sidecar')
+    return [copy.deepcopy(legacy_ref)]
+
+
+def _build_plan(pointer, current, mapping, snapshot, expected, old_bundles,
+                candidate, raw, new_pointer, packed, evidence):
+    snapshot['legacy_catalog_sha256'] = expected['expected_catalog']
+    return {'audit': snapshot, 'old_pointer': pointer, 'pointer': new_pointer,
             'catalog': candidate, 'catalog_raw': raw, 'packed': packed,
             'snapshot_ref': copy.deepcopy(current['base_sidecar']), 'changed_routes': 0,
             'expected': expected, 'evidence_resources': evidence, 'redirects_removed': len(mapping),
             'finalized_redirects': len(mapping), 'finalized_old_bundles': old_bundles,
             'finalization_scope': 'active-redirect-old-bundles',
             'unrelated_derived_references_preserved': True}
+
+
+def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog,
+            expected_generation, workers=4):
+    """Read-only plan bound to exact canonical roots and the current v3 catalog."""
+    expected = dict(expected_index=expected_index, expected_sidecar=expected_sidecar,
+                    expected_catalog=expected_catalog, expected_generation=expected_generation)
+    _expected_identities(expected)
+    reconciled, pointer, current, mapping, snapshot, old_bundles = _reconciled_roots(
+        store, api, expected, workers)
+    canonical, base, legacy = _read_legacy_roots(store, expected)
+    current_id, entry = _current_legacy_entry(legacy, base)
+    _validate_legacy_refs(entry, base)
+    _no_selected_bundle(base, 'canonical sidecar', old_bundles)
+    _no_selected_bundle(entry, 'current legacy generation', old_bundles)
+    pinned, candidate, packed = _candidate_catalog(store, pointer, current, canonical, old_bundles)
+    raw, new_pointer = _stamp_candidate(pinned, current, candidate)
+    evidence = [copy.deepcopy(current['base_sidecar'])]
+    evidence.extend(_legacy_snapshot(store, entry, base, current_id))
+    plan = _build_plan(pointer, current, mapping, snapshot, expected, old_bundles,
+                       candidate, raw, new_pointer, packed, evidence)
     _verify(store, api, plan)
     return plan
 

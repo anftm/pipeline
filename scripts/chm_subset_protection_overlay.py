@@ -81,13 +81,15 @@ def view(store, withheld, identity):
     return ReadOnlyView(), candidate
 
 
-def capture(traversal, report, rows, selected, withheld, *, candidate, expected_absent):
-    """Capture target reachability from the synthetic root, never authorize it."""
+def _capture_graph(traversal, report):
     if (not isinstance(report, dict) or report.get('graph_complete') is not True
             or report.get('blockers') != [] or report.get('missing') != []
             or report.get('ambiguous_paths') != [] or report.get('deletion_enabled') is not False
             or set(traversal.files) != set(graph.BUCKETS)):
         raise ValueError('hypothetical independent-root graph is incomplete')
+
+
+def _capture_candidate(candidate, rows, selected, withheld):
     if (not isinstance(candidate, dict) or not isinstance(candidate.get('raw'), bytes)
             or not isinstance(candidate.get('path'), str)
             or isolated.subset.chm.digest(candidate['raw']) != candidate.get('sha256')):
@@ -96,6 +98,9 @@ def capture(traversal, report, rows, selected, withheld, *, candidate, expected_
     if (not isolated.ROOT.fullmatch(expected_path) or not isinstance(rows, list)
             or not isinstance(selected, list) or not isinstance(withheld, list)):
         raise ValueError('hypothetical root candidate path differs')
+
+
+def _diagnostic_targets(rows):
     target_map = {}
     for row in rows:
         if not isinstance(row, dict) or row.get('bucket') != isolated.subset.ASSETS:
@@ -104,6 +109,10 @@ def capture(traversal, report, rows, selected, withheld, *, candidate, expected_
         if not isinstance(path, str) or not isolated.subset.TARGET.fullmatch(path) or path in target_map:
             raise ValueError('invalid or duplicate diagnostic target')
         target_map[path] = row
+    return target_map
+
+
+def _diagnostic_groups(target_map, selected, withheld):
     groups = []
     for group in (selected, withheld):
         refs = set()
@@ -116,6 +125,10 @@ def capture(traversal, report, rows, selected, withheld, *, candidate, expected_
     chosen, kept = groups
     if not chosen or not kept or chosen & kept:
         raise ValueError('diagnostic scopes are empty or overlap')
+    return chosen, kept
+
+
+def _diagnostic_presence(traversal, target_map, chosen, kept, expected_absent):
     all_refs = {(isolated.subset.ASSETS, path) for path in target_map}
     absent = set(expected_absent)
     actual_missing = {(isolated.subset.ASSETS, path) for path in target_map
@@ -126,6 +139,10 @@ def capture(traversal, report, rows, selected, withheld, *, candidate, expected_
     retained = all_refs & traversal.references
     if retained != {(isolated.subset.ASSETS, path) for path in kept}:
         raise ValueError('hypothetical graph does not protect exactly the withheld targets')
+    return retained
+
+
+def _capture_closure(traversal, candidate):
     root = (isolated.subset.ASSETS, candidate['path'])
     members = {(bucket, path) for bucket, files in traversal.files.items()
                for path in files if graph.is_root(path, bucket)}
@@ -134,6 +151,17 @@ def capture(traversal, report, rows, selected, withheld, *, candidate, expected_
             or closure.get(root) != candidate['sha256'] or not (members - retired) <= set(roots)
             or not set(roots) <= members or any(closure.get(ref) != sha for ref, sha in roots.items())):
         raise ValueError('hypothetical root or complete closure identity differs')
+    return members, roots, closure, retired
+
+
+def capture(traversal, report, rows, selected, withheld, *, candidate, expected_absent):
+    """Capture target reachability from the synthetic root, never authorize it."""
+    _capture_graph(traversal, report)
+    _capture_candidate(candidate, rows, selected, withheld)
+    target_map = _diagnostic_targets(rows)
+    chosen, kept = _diagnostic_groups(target_map, selected, withheld)
+    retained = _diagnostic_presence(traversal, target_map, chosen, kept, expected_absent)
+    members, roots, closure, retired = _capture_closure(traversal, candidate)
     return {'mode': 'hypothetical-overlay', 'graph_complete': True, 'blockers': [], 'ambiguous_paths': [],
             'target_count': len(target_map), 'retained_target_paths': [
                 {'bucket': bucket, 'path': path} for bucket, path in sorted(retained)],

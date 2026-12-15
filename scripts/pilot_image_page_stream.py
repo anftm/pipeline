@@ -108,29 +108,76 @@ def download(url: str, target: Path, token: str | None) -> None:
             time.sleep(delay)
 
 
+def _source_file_info(record):
+    extension = str(record.get("Extension") or "").lower().lstrip(".")
+    size = int(record.get("Size") or 0)
+    return extension, size
+
+
+def _source_in_scope(extension, size, max_bytes, extension_filter):
+    return not (extension not in SUPPORTED_EXTENSIONS
+                or (extension_filter != "all" and extension != extension_filter)
+                or size <= 0 or (max_bytes and size > max_bytes))
+
+
+def _selected_source_record(record, revisions, max_bytes, extension_filter):
+    extension, size = _source_file_info(record)
+    if not _source_in_scope(extension, size, max_bytes, extension_filter):
+        return None
+    repo = str(record.get("Repo") or "")
+    revision = str(revisions.get(repo) or "")
+    if not repo or not revision:
+        return None
+    return {
+        "repo": repo,
+        "path": relative_path(record),
+        "extension": extension,
+        "bytes": size,
+        "revision": revision,
+    }
+
+
 def source_records(path: Path, revisions: dict, max_bytes: int, extension_filter: str) -> list[dict]:
     records = decode_search_payload(json.loads(path.read_text(encoding="utf-8")))
     selected = []
     for record in records:
-        extension = str(record.get("Extension") or "").lower().lstrip(".")
-        size = int(record.get("Size") or 0)
-        if (extension not in SUPPORTED_EXTENSIONS
-                or (extension_filter != "all" and extension != extension_filter)
-                or size <= 0 or (max_bytes and size > max_bytes)):
-            continue
-        repo = str(record.get("Repo") or "")
-        revision = str(revisions.get(repo) or "")
-        if not repo or not revision:
-            continue
-        selected.append({
-            "repo": repo,
-            "path": relative_path(record),
-            "extension": extension,
-            "bytes": size,
-            "revision": revision,
-        })
+        item = _selected_source_record(record, revisions, max_bytes, extension_filter)
+        if item is not None:
+            selected.append(item)
     selected.sort(key=lambda item: (item["bytes"], item["repo"], item["path"]))
     return selected
+
+
+def _verify_source_pins(item, source, source_digest):
+    if item.get("source_sha256") and item["source_sha256"] != source_digest:
+        raise ValueError("image source checksum differs from pinned repair identity")
+    if item.get("bytes") and source.stat().st_size != item["bytes"]:
+        raise ValueError("image source byte count differs from pinned metadata")
+
+
+def _convert_frame(image):
+    converted = image.convert("RGB")
+    if max(converted.size) > MAX_WEBP_EDGE:
+        scale = MAX_WEBP_EDGE / max(converted.size)
+        resized = converted.resize(
+            (max(1, round(converted.width * scale)),
+             max(1, round(converted.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        converted.close()
+        converted = resized
+    return converted
+
+
+def _write_static_webp(image, target):
+    # GIF (and any other animated image) is represented by its first frame.
+    try:
+        image.seek(0)
+    except EOFError:
+        pass
+    converted = _convert_frame(image)
+    converted.save(target, "WEBP", quality=85, method=6)
+    converted.close()
 
 
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
@@ -139,10 +186,7 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
     source = work / "source"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
     source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    if item.get("source_sha256") and item["source_sha256"] != source_digest:
-        raise ValueError("image source checksum differs from pinned repair identity")
-    if item.get("bytes") and source.stat().st_size != item["bytes"]:
-        raise ValueError("image source byte count differs from pinned metadata")
+    _verify_source_pins(item, source, source_digest)
     extension = item["extension"]
     with Image.open(source) as image:
         if image.width < 1 or image.height < 1:
@@ -150,23 +194,7 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
         if extension in {"tif", "tiff"} and int(getattr(image, "n_frames", 1) or 1) > 1:
             return build_pages(item, source, image, work, extension, source_digest, bucket,
                                legacy_source_addressed=legacy_source_addressed)
-        # GIF (and any other animated image) is represented by its first frame.
-        try:
-            image.seek(0)
-        except EOFError:
-            pass
-        converted = image.convert("RGB")
-        if max(converted.size) > MAX_WEBP_EDGE:
-            scale = MAX_WEBP_EDGE / max(converted.size)
-            resized = converted.resize(
-                (max(1, round(converted.width * scale)),
-                 max(1, round(converted.height * scale))),
-                Image.Resampling.LANCZOS,
-            )
-            converted.close()
-            converted = resized
-        converted.save(work / "document.webp", "WEBP", quality=85, method=6)
-        converted.close()
+        _write_static_webp(image, work / "document.webp")
     output = work / "document.webp"
     data = output.read_bytes()
     root = (f'{IMAGE_ROOT}/{extension}/{source_digest}' if legacy_source_addressed else
@@ -204,14 +232,7 @@ def build_pages(item, source, image, work, extension, source_digest, bucket, *, 
     entries, local_pages = [], {}
     for number in range(1, int(image.n_frames) + 1):
         image.seek(number - 1)
-        converted = image.convert("RGB")
-        if max(converted.size) > MAX_WEBP_EDGE:
-            scale = MAX_WEBP_EDGE / max(converted.size)
-            resized = converted.resize((max(1, round(converted.width * scale)),
-                                        max(1, round(converted.height * scale))),
-                                       Image.Resampling.LANCZOS)
-            converted.close()
-            converted = resized
+        converted = _convert_frame(image)
         target = pages / f"page-{number:06d}.webp"
         converted.save(target, "WEBP", quality=85, method=6)
         converted.close()
@@ -249,6 +270,28 @@ def existing_index(bucket: str, token: str | None, name: str) -> dict:
     return payload
 
 
+def _shard_replaces_canonical(old, entry):
+    if old is None or old == entry:
+        return True
+    a, b = old.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
+    if not b:
+        if not a:
+            raise ValueError('ambiguous image shard and canonical mapping')
+        return False
+    if a and a == b:
+        raise ValueError('ambiguous image shard and canonical mapping')
+    if a and b < a:
+        return False
+    return True
+
+
+def _owned_shard_failures(shard, number, count):
+    failures = [e for e in shard.get('failures', []) if shard_for(e['key'], count) == number]
+    if len(failures) != len(shard.get('failures', [])):
+        raise ValueError('image shard contains a foreign failure')
+    return failures
+
+
 def shard_baseline(shard, canonical, number, count):
     """Keep canonical routes; never let an unversioned stale shard replace one."""
     validate_index(shard, 'image shard')
@@ -264,42 +307,29 @@ def shard_baseline(shard, canonical, number, count):
         if key in seen or shard_for(key, count) != number:
             raise ValueError('image shard contains a duplicate or foreign key')
         seen.add(key)
-        old = current.get(key)
-        if old is not None and old != entry:
-            a, b = old.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
-            if not b:
-                if not a:
-                    raise ValueError('ambiguous image shard and canonical mapping')
-                continue
-            if a and a == b:
-                raise ValueError('ambiguous image shard and canonical mapping')
-            if a and b < a:
-                continue
-        current[key] = entry
-    failures = [e for e in shard.get('failures', []) if shard_for(e['key'], count) == number]
-    if len(failures) != len(shard.get('failures', [])):
-        raise ValueError('image shard contains a foreign failure')
+        if _shard_replaces_canonical(current.get(key), entry):
+            current[key] = entry
+    failures = _owned_shard_failures(shard, number, count)
     return {'version': 1, 'kind': 'image-stream-index',
             'files': [current[k] for k in sorted(current)], 'failures': failures}
 
 
-def main() -> int:
-    args = parse_args()
+def _validate_args(args):
     if args.limit < 0 or args.max_source_bytes < 0:
         raise ValueError("limit and max-source-bytes must be non-negative")
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid shard")
-    token = os.environ.get("HF_TOKEN")
+
+
+def _load_plan_inputs(args):
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
     extension = args.extension.lower().lstrip(".")
     if extension != "all" and extension not in SUPPORTED_EXTENSIONS:
         raise ValueError(f"unsupported image extension: {extension}")
-    selected = source_records(args.search_data, revisions, args.max_source_bytes, extension)
-    index_name = INDEX_NAME if args.shard_count == 1 else f"{INDEX_PREFIX}-{args.shard_index:02d}.json"
-    shard = existing_index(args.bucket, token, index_name)
-    canonical = shard if args.shard_count == 1 else existing_index(args.bucket, token, INDEX_NAME)
-    previous = shard_baseline(shard, canonical, args.shard_index, args.shard_count)
-    retry_failures = getattr(args, 'retry_failures', False)
+    return revisions, extension
+
+
+def _completed_map(previous, retry_failures):
     completed = {entry['key']: entry.get('source_revision') for entry in previous['files']}
     if not retry_failures:
         completed.update({entry['key']: entry.get('source_revision') for entry in previous.get('failures', [])})
@@ -309,10 +339,17 @@ def main() -> int:
         # and worker, rather than silently turning into a no-op.
         for failure in previous.get('failures', []):
             completed.pop(failure['key'], None)
-    selected = [item for item in selected
-                if int.from_bytes(hashlib.sha256(
-                    f"{item['repo']}\0{item['path']}".encode()).digest()[:8], "big") % args.shard_count == args.shard_index
-                if completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
+    return completed
+
+
+def _pending_for_shard(selected, completed, shard_count, shard_index):
+    return [item for item in selected
+            if int.from_bytes(hashlib.sha256(
+                f"{item['repo']}\0{item['path']}".encode()).digest()[:8], "big") % shard_count == shard_index
+            if completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
+
+
+def _filter_reusable(selected, previous, token):
     # Dataset commits often advance because unrelated files changed. Reuse an
     # existing image only when the source's pinned LFS SHA-256 still matches;
     # absent/unknown hashes continue through normal download and conversion.
@@ -320,30 +357,58 @@ def main() -> int:
     reuse = {**previous, 'files': [e for e in previous['files'] if e['key'] not in failed_keys]}
     unchanged = unchanged_sources(selected, reuse, token)
     selected = [item for item in selected if f"{item['repo']}\0{item['path']}" not in unchanged]
-    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
-    if args.limit:
-        selected = selected[:args.limit]
-    if not selected:
-        print("no matching image sources")
-        return 0
+    return selected, unchanged
+
+
+def _build_item_entries(item, folder, token, bucket):
+    try:
+        result, files = build_one(item, folder / 'bundle', token, bucket)
+        return [result], [], files, True
+    except Exception as error:
+        failure = source_failure(item, error)
+        print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
+        return [], [failure], {}, False
+
+
+def _convert_selected(selected, args, token, index_name, previous):
     converted = failed = 0
     with tempfile.TemporaryDirectory(prefix="reader-image-v2-") as directory:
         work_root = Path(directory)
         for number, item in enumerate(selected):
             folder = work_root / str(number)
             folder.mkdir()
-            try:
-                result, files = build_one(item, folder / 'bundle', token, args.bucket)
-                entries, failures = [result], []
+            entries, failures, files, success = _build_item_entries(item, folder, token, args.bucket)
+            if success:
                 converted += 1
-            except Exception as error:
-                entries, failures, files = [], [source_failure(item, error)], {}
+            else:
                 failed += 1
-                print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
             previous = publish_checkpoint(args.bucket, f'{IMAGE_ROOT}/{index_name}', previous,
                                           entries, failures, files, folder, token,
                                           apply=args.apply, kind='image-stream-index')
         print(f'attempted={len(selected)} converted={converted} failures={failed} apply={args.apply}')
+    return failed
+
+
+def main() -> int:
+    args = parse_args()
+    _validate_args(args)
+    token = os.environ.get("HF_TOKEN")
+    revisions, extension = _load_plan_inputs(args)
+    selected = source_records(args.search_data, revisions, args.max_source_bytes, extension)
+    index_name = INDEX_NAME if args.shard_count == 1 else f"{INDEX_PREFIX}-{args.shard_index:02d}.json"
+    shard = existing_index(args.bucket, token, index_name)
+    canonical = shard if args.shard_count == 1 else existing_index(args.bucket, token, INDEX_NAME)
+    previous = shard_baseline(shard, canonical, args.shard_index, args.shard_count)
+    completed = _completed_map(previous, getattr(args, 'retry_failures', False))
+    selected = _pending_for_shard(selected, completed, args.shard_count, args.shard_index)
+    selected, unchanged = _filter_reusable(selected, previous, token)
+    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
+    if args.limit:
+        selected = selected[:args.limit]
+    if not selected:
+        print("no matching image sources")
+        return 0
+    failed = _convert_selected(selected, args, token, index_name, previous)
     return 1 if args.strict and failed else 0
 
 

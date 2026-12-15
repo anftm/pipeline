@@ -101,6 +101,30 @@ def stage_index(root: Path, name: str, payload: bytes | str) -> Path:
     return path
 
 
+def _publish_failure(error: Exception):
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    text = str(error).lower()
+    retryable = (
+        status in {408, 425, 429, 500, 502, 503, 504}
+        or "too many requests" in text
+        or "xet-write-token" in text
+        or "timeout" in text
+        or isinstance(error, (ConnectionError, TimeoutError, httpx.TransportError))
+    )
+    return response, status, retryable
+
+
+def _publish_retry_delay(response, attempt: int) -> float:
+    headers = getattr(response, "headers", {}) or {}
+    retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    try:
+        delay = max(0, min(300, int(float(retry_after)))) if retry_after else min(120, 2 ** attempt)
+    except (TypeError, ValueError):
+        delay = min(120, 2 ** attempt)
+    return delay + random.uniform(0, 3)
+
+
 def _publish_additions(additions: list[tuple[str, str]], token: str | None = None,
                        max_attempts: int = 12) -> None:
     """Publish bucket metadata while absorbing account-wide HF/Xet throttling."""
@@ -109,25 +133,10 @@ def _publish_additions(additions: list[tuple[str, str]], token: str | None = Non
             batch_bucket_files(READER_ASSETS_BUCKET, add=additions, token=token)
             return
         except Exception as error:
-            response = getattr(error, "response", None)
-            status = getattr(response, "status_code", None)
-            text = str(error).lower()
-            retryable = (
-                status in {408, 425, 429, 500, 502, 503, 504}
-                or "too many requests" in text
-                or "xet-write-token" in text
-                or "timeout" in text
-                or isinstance(error, (ConnectionError, TimeoutError, httpx.TransportError))
-            )
+            response, status, retryable = _publish_failure(error)
             if not retryable or attempt + 1 == max_attempts:
                 raise
-            headers = getattr(response, "headers", {}) or {}
-            retry_after = headers.get("Retry-After") or headers.get("retry-after")
-            try:
-                delay = max(0, min(300, int(float(retry_after)))) if retry_after else min(120, 2 ** attempt)
-            except (TypeError, ValueError):
-                delay = min(120, 2 ** attempt)
-            delay += random.uniform(0, 3)
+            delay = _publish_retry_delay(response, attempt)
             print(f"transient Reader index upload error ({status or type(error).__name__}); "
                   f"retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})", flush=True)
             time.sleep(delay)

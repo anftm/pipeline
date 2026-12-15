@@ -34,21 +34,33 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _document(raw):
-    value = json.loads(raw)
+def _check_document_schema(value):
     if (not isinstance(value, dict) or type(value.get('version')) is not int
             or value['version'] != 1 or value.get('kind') != 'reader-gc-consumers'
             or not isinstance(value.get('resources'), list)
             or not isinstance(value.get('receipts'), dict)):
         raise ValueError('unsupported consumer root schema')
-    for ref in value['resources']:
-        if (not isinstance(ref, dict) or not isinstance(ref.get('bucket'), str)
-                or not ref['bucket'] or not any(isinstance(ref.get(key), str)
-                    and ref[key] for key in ('path', 'root'))):
-            raise ValueError('invalid consumer resource identity')
+
+
+def _check_resource_identity(ref):
+    if (not isinstance(ref, dict) or not isinstance(ref.get('bucket'), str)
+            or not ref['bucket'] or not any(isinstance(ref.get(key), str)
+                and ref[key] for key in ('path', 'root'))):
+        raise ValueError('invalid consumer resource identity')
+
+
+def _check_receipts(receipts):
     for surface in ('hf', 'pages'):
-        if surface in value['receipts'] and not isinstance(value['receipts'][surface], dict):
+        if surface in receipts and not isinstance(receipts[surface], dict):
             raise ValueError('invalid Reader consumer receipt')
+
+
+def _document(raw):
+    value = json.loads(raw)
+    _check_document_schema(value)
+    for ref in value['resources']:
+        _check_resource_identity(ref)
+    _check_receipts(value['receipts'])
     return value
 
 
@@ -81,25 +93,21 @@ def _verify(store, plan):
         raise ValueError('consumer root changed from reviewed bytes')
 
 
-def prepare(store, httpclient, *, current_generation, old_root_sha256):
-    """Read-only plan bound to explicit current generation and old raw root SHA.
-
-    Observations always come from the collector's complete deployed projections,
-    including its independent current CCRD acceptance. CCRD evidence is recorded
-    in the plan, but its old root references and receipt remain untouched.
-    """
+def _validate_request(current_generation, old_root_sha256):
     for value in (current_generation, old_root_sha256):
         if not isinstance(value, str) or not SHA.fullmatch(value):
             raise ValueError('exact current generation and old root SHA256 are required')
-    before = store.read_bytes(ASSETS, CONSUMERS)
-    if _sha(before) != old_root_sha256:
-        raise ValueError('consumer root SHA256 differs from requested old root')
-    old = _document(before)
-    sources = _sources(store, current_generation)
+
+
+def _observe_projections(store, httpclient, canonical_catalog_sha256):
     identity, observed = collector.observe_projections(store, httpclient)
     _document(collector.encode(observed))
-    if identity['digest'] != sources['canonical_catalog_sha256']:
+    if identity['digest'] != canonical_catalog_sha256:
         raise ValueError('canonical catalog changed during consumer refresh')
+    return observed
+
+
+def _verify_receipts(store, observed, current_generation):
     for surface in ('hf', 'pages'):
         receipt = observed['receipts'].get(surface)
         if (not isinstance(receipt, dict) or receipt.get('projection_verified') is not True
@@ -107,6 +115,9 @@ def prepare(store, httpclient, *, current_generation, old_root_sha256):
                 or receipt.get('generation') != current_generation):
             raise ValueError('fresh current Reader projection evidence required')
         publication.acknowledge(store, surface, receipt, apply=False)
+
+
+def _merge_consumer_root(old, observed):
     after = copy.deepcopy(old)
     after['resources'] = [copy.deepcopy(ref) for ref in old['resources']
                           if ref['bucket'] not in READER_BUCKETS]
@@ -117,6 +128,25 @@ def prepare(store, httpclient, *, current_generation, old_root_sha256):
         # the fields it actually supplies. Other domains are never rewritten.
         after['receipts'][surface] = {**after['receipts'].get(surface, {}),
                                       **copy.deepcopy(observed['receipts'][surface])}
+    return after
+
+
+def prepare(store, httpclient, *, current_generation, old_root_sha256):
+    """Read-only plan bound to explicit current generation and old raw root SHA.
+
+    Observations always come from the collector's complete deployed projections,
+    including its independent current CCRD acceptance. CCRD evidence is recorded
+    in the plan, but its old root references and receipt remain untouched.
+    """
+    _validate_request(current_generation, old_root_sha256)
+    before = store.read_bytes(ASSETS, CONSUMERS)
+    if _sha(before) != old_root_sha256:
+        raise ValueError('consumer root SHA256 differs from requested old root')
+    old = _document(before)
+    sources = _sources(store, current_generation)
+    observed = _observe_projections(store, httpclient, sources['canonical_catalog_sha256'])
+    _verify_receipts(store, observed, current_generation)
+    after = _merge_consumer_root(old, observed)
     plan = {'version': 1, 'kind': 'reader-page-consumer-refresh-plan',
             'current_generation': current_generation, 'old_root_sha256': old_root_sha256,
             'before': before, 'after': collector.encode(after), 'sources': sources,

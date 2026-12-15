@@ -36,6 +36,40 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _eligible_source(entry: dict) -> tuple[str, str] | None:
+    extension = str(entry.get("source_extension") or "").lower().lstrip(".")
+    source_path = entry.get("path")
+    if (entry.get("reader_mode") != "pdf" or extension not in PAGE_SOURCE_EXTENSIONS
+            or not isinstance(source_path, str) or not source_path.endswith("/document.pdf")
+            or not isinstance(entry.get("bytes"), int) or not entry.get("sha256")):
+        return None
+    return extension, source_path
+
+
+def _migration_entry(key, entry, repo, generation, bucket, extension, source_path):
+    identity = "\0".join((key, str(entry.get("source_revision") or ""),
+                          str(entry.get("source_sha256") or ""), str(entry.get("profile") or "")))
+    object_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    root = f"derived/{generation}/{object_id}"
+    return {
+        "key": key,
+        "repo": key.split("\0", 1)[0],
+        "source_path": key.split("\0", 1)[1],
+        "source_extension": extension,
+        "profile": entry.get("profile", ""),
+        "source_revision": entry.get("source_revision", ""),
+        "source_sha256": entry.get("source_sha256", ""),
+        "derived_sha256": entry["sha256"],
+        "derived_bytes": entry["bytes"],
+        "old_path": source_path,
+        "new_path": f"{root}/document.pdf",
+        "manifest_path": f"{root}/derived-manifest.json",
+        "source_uri": f"hf://datasets/{repo}/{source_path}",
+        "bucket": bucket,
+        "generation": generation,
+    }
+
+
 def load_entries(api: HfApi, repo: str, revision: str, generation: str, bucket: str) -> list[dict]:
     local = api.hf_hub_download(repo_id=repo, repo_type="dataset", filename="manifest.json", revision=revision)
     manifest = json.loads(Path(local).read_text(encoding="utf-8"))
@@ -43,33 +77,11 @@ def load_entries(api: HfApi, repo: str, revision: str, generation: str, bucket: 
     for key, entry in manifest.get("files", {}).items():
         if not isinstance(entry, dict) or entry.get("status", "ready") != "ready":
             continue
-        extension = str(entry.get("source_extension") or "").lower().lstrip(".")
-        source_path = entry.get("path")
-        if (entry.get("reader_mode") != "pdf" or extension not in PAGE_SOURCE_EXTENSIONS
-                or not isinstance(source_path, str) or not source_path.endswith("/document.pdf")
-                or not isinstance(entry.get("bytes"), int) or not entry.get("sha256")):
+        source = _eligible_source(entry)
+        if source is None:
             continue
-        identity = "\0".join((key, str(entry.get("source_revision") or ""),
-                              str(entry.get("source_sha256") or ""), str(entry.get("profile") or "")))
-        object_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
-        root = f"derived/{generation}/{object_id}"
-        entries.append({
-            "key": key,
-            "repo": key.split("\0", 1)[0],
-            "source_path": key.split("\0", 1)[1],
-            "source_extension": extension,
-            "profile": entry.get("profile", ""),
-            "source_revision": entry.get("source_revision", ""),
-            "source_sha256": entry.get("source_sha256", ""),
-            "derived_sha256": entry["sha256"],
-            "derived_bytes": entry["bytes"],
-            "old_path": source_path,
-            "new_path": f"{root}/document.pdf",
-            "manifest_path": f"{root}/derived-manifest.json",
-            "source_uri": f"hf://datasets/{repo}/{source_path}",
-            "bucket": bucket,
-            "generation": generation,
-        })
+        extension, source_path = source
+        entries.append(_migration_entry(key, entry, repo, generation, bucket, extension, source_path))
     return sorted(entries, key=lambda item: item["key"])
 
 
@@ -84,16 +96,19 @@ def source_hashes(api: HfApi, repo: str, revision: str, paths: list[str]) -> dic
     return result
 
 
-def main() -> int:
-    args = parse_args()
-    if args.workers < 1 or args.workers > 16:
-        raise ValueError("workers must be between 1 and 16")
+def _required_token() -> str:
     token = os.environ.get("HF_TOKEN")
     if not token:
         raise RuntimeError("HF_TOKEN is required")
-    api = HfApi(token=token)
-    entries = load_entries(api, args.assets_repo, args.assets_revision, args.generation, args.bucket)
-    report = {
+    return token
+
+
+def _write_report(path: Path, report: dict) -> None:
+    path.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _initial_report(args, entries):
+    return {
         "version": 1,
         "kind": "pdf-derived-migration",
         "assets_repo": args.assets_repo,
@@ -103,54 +118,94 @@ def main() -> int:
         "source_extensions": sorted(PAGE_SOURCE_EXTENSIONS),
         "entries": entries,
     }
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _extension_counts(entries):
     counts = {}
     for item in entries:
         counts[item["source_extension"]] = counts.get(item["source_extension"], 0) + 1
-    print(f"planned={len(entries)} by_extension={counts} report={args.report}")
-    if not args.apply:
-        print("dry-run; pass --apply to copy existing derived PDFs")
-        return 0
-    hashes = source_hashes(api, args.assets_repo, args.assets_revision,
-                           [item["old_path"] for item in entries])
+    return counts
+
+
+def _partition_copies(entries, hashes, assets_repo):
     server_copies = [
-        ("dataset", args.assets_repo, hashes[item["old_path"]], item["new_path"])
+        ("dataset", assets_repo, hashes[item["old_path"]], item["new_path"])
         for item in entries if item["old_path"] in hashes
     ]
     download_entries = [item for item in entries if item["old_path"] not in hashes]
-    print(f"server_side={len(server_copies)} download_fallback={len(download_entries)}")
+    return server_copies, download_entries
+
+
+def _copy_server_batches(api, bucket, server_copies, token):
     for start in range(0, len(server_copies), 100):
-        api.batch_bucket_files(args.bucket, copy=server_copies[start:start + 100], token=token)
+        api.batch_bucket_files(bucket, copy=server_copies[start:start + 100], token=token)
         print(f"copied server batch {min(start + 100, len(server_copies))}/{len(server_copies)}", flush=True)
+
+
+def _upload_download_fallbacks(api, assets_repo, revision, bucket, download_entries, token):
     fallback_adds = []
     with tempfile.TemporaryDirectory(prefix="pdf-derived-migration-") as temporary:
         for index, item in enumerate(download_entries):
-            local = hf_hub_download(repo_id=args.assets_repo, repo_type="dataset",
-                                     filename=item["old_path"], revision=args.assets_revision,
+            local = hf_hub_download(repo_id=assets_repo, repo_type="dataset",
+                                     filename=item["old_path"], revision=revision,
                                      token=token, cache_dir=temporary)
             fallback_adds.append((local, item["new_path"]))
             if len(fallback_adds) >= 50:
-                api.batch_bucket_files(args.bucket, add=fallback_adds, token=token)
+                api.batch_bucket_files(bucket, add=fallback_adds, token=token)
                 print(f"uploaded fallback {min(index + 1, len(download_entries))}/{len(download_entries)}", flush=True)
                 fallback_adds = []
         if fallback_adds:
-            api.batch_bucket_files(args.bucket, add=fallback_adds, token=token)
+            api.batch_bucket_files(bucket, add=fallback_adds, token=token)
             print(f"uploaded fallback {len(download_entries)}/{len(download_entries)}", flush=True)
+
+
+def _record_applied(report, entries, server_copies, download_entries):
     report["copied"] = len(entries)
     report["server_side"] = len(server_copies)
     report["download_fallback"] = len(download_entries)
     report["already_present"] = 0
     report["copied_paths"] = [item["new_path"] for item in entries]
-    args.report.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _manifest_body(item):
+    return (json.dumps({**item, "kind": "pdf-derived-source", "version": 1},
+                       ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+
+
+def _publish_derived_manifests(api, bucket, entries, token):
     manifest_adds = []
     for item in entries:
-        body = (json.dumps({**item, "kind": "pdf-derived-source", "version": 1},
-                           ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
-        manifest_adds.append((body, item["manifest_path"]))
+        manifest_adds.append((_manifest_body(item), item["manifest_path"]))
     for start in range(0, len(manifest_adds), 100):
-        api.batch_bucket_files(args.bucket, add=manifest_adds[start:start + 100], token=token)
-    print(f"published_derived_manifests={len(manifest_adds)}")
+        api.batch_bucket_files(bucket, add=manifest_adds[start:start + 100], token=token)
+    return len(manifest_adds)
+
+
+def main() -> int:
+    args = parse_args()
+    if args.workers < 1 or args.workers > 16:
+        raise ValueError("workers must be between 1 and 16")
+    token = _required_token()
+    api = HfApi(token=token)
+    entries = load_entries(api, args.assets_repo, args.assets_revision, args.generation, args.bucket)
+    report = _initial_report(args, entries)
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    _write_report(args.report, report)
+    print(f"planned={len(entries)} by_extension={_extension_counts(entries)} report={args.report}")
+    if not args.apply:
+        print("dry-run; pass --apply to copy existing derived PDFs")
+        return 0
+    hashes = source_hashes(api, args.assets_repo, args.assets_revision,
+                           [item["old_path"] for item in entries])
+    server_copies, download_entries = _partition_copies(entries, hashes, args.assets_repo)
+    print(f"server_side={len(server_copies)} download_fallback={len(download_entries)}")
+    _copy_server_batches(api, args.bucket, server_copies, token)
+    _upload_download_fallbacks(api, args.assets_repo, args.assets_revision,
+                               args.bucket, download_entries, token)
+    _record_applied(report, entries, server_copies, download_entries)
+    _write_report(args.report, report)
+    manifest_count = _publish_derived_manifests(api, args.bucket, entries, token)
+    print(f"published_derived_manifests={manifest_count}")
     return 0
 
 

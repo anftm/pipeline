@@ -34,27 +34,40 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _validate_selection_shape(item):
+    if not isinstance(item, dict) or set(item) != {"key", "source_sha256", "manifest", "manifest_sha256"}:
+        raise ValueError("repair selection must pin source and manifest SHA")
+
+
+def _validate_source_key(item, seen):
+    key = item["key"]
+    if not isinstance(key, str) or key.count("\0") != 1 or key in seen:
+        raise ValueError("invalid or duplicate repair source key")
+    repo, path = key.split("\0")
+    if (not re.fullmatch(r"VoiceOfML/[A-Za-z0-9_.-]+", repo) or not path
+            or path.startswith("/") or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))):
+        raise ValueError("invalid repair source path")
+    return key, path
+
+
+def _validate_selection_manifest(item, path):
+    match = re.fullmatch(r"chapters/ebook/(epub|mobi|azw3|fb2|chm)/([0-9a-f]{64})/[0-9a-f]{16}/chapter-manifest.json", str(item["manifest"]))
+    if (not match or match[2] != item["source_sha256"]
+            or not re.fullmatch("[0-9a-f]{64}", str(item["manifest_sha256"]))):
+        raise ValueError("invalid pinned chapter manifest")
+    if path.rsplit(".", 1)[-1].lower() != match[1]:
+        raise ValueError("selected source extension differs from chapter index family")
+
+
 def targets(value):
     if not isinstance(value, list) or not 1 <= len(value) <= 32:
         raise ValueError("repair requires 1-32 exact pinned source selections")
     seen = set()
     for item in value:
-        if not isinstance(item, dict) or set(item) != {"key", "source_sha256", "manifest", "manifest_sha256"}:
-            raise ValueError("repair selection must pin source and manifest SHA")
-        key = item["key"]
-        if not isinstance(key, str) or key.count("\0") != 1 or key in seen:
-            raise ValueError("invalid or duplicate repair source key")
-        repo, path = key.split("\0")
-        if (not re.fullmatch(r"VoiceOfML/[A-Za-z0-9_.-]+", repo) or not path
-                or path.startswith("/") or "\\" in path
-                or any(part in {"", ".", ".."} for part in path.split("/"))):
-            raise ValueError("invalid repair source path")
-        match = re.fullmatch(r"chapters/ebook/(epub|mobi|azw3|fb2|chm)/([0-9a-f]{64})/[0-9a-f]{16}/chapter-manifest.json", str(item["manifest"]))
-        if (not match or match[2] != item["source_sha256"]
-                or not re.fullmatch("[0-9a-f]{64}", str(item["manifest_sha256"]))):
-            raise ValueError("invalid pinned chapter manifest")
-        if path.rsplit(".", 1)[-1].lower() != match[1]:
-            raise ValueError("selected source extension differs from chapter index family")
+        _validate_selection_shape(item)
+        key, path = _validate_source_key(item, seen)
+        _validate_selection_manifest(item, path)
         seen.add(key)
     return value
 
@@ -64,6 +77,15 @@ def assert_writer():
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
             or os.environ.get("GITHUB_WORKFLOW_REF") != "anftm/pipeline/.github/workflows/reader-chapter-search-repair.yml@refs/heads/main"):
         raise ValueError("chapter search repair apply requires its serialized central workflow")
+
+
+def _validate_search_identity(data, ref, manifest):
+    if (data.get("version") not in {1, 2} or data.get("kind") != "epub-search-index"
+            or data.get("text_profile") != ref.get("text_profile")
+            or [(c.get("index"), c.get("path")) for c in data.get("chapters", [])]
+            != [(c["index"], c["path"]) for c in manifest["chapters"]]
+            or any(not isinstance(c.get("text"), str) for c in data["chapters"])):
+        raise ValueError("existing complete search identity/profile mismatch")
 
 
 def verify_search(raw, manifest):
@@ -77,13 +99,45 @@ def verify_search(raw, manifest):
     if len(raw) > 64 * 1024 * 1024 or len(expanded) > 256 * 1024 * 1024:
         raise ValueError("search index exceeds Reader bounds")
     data = json.loads(expanded)
-    if (data.get("version") not in {1, 2} or data.get("kind") != "epub-search-index"
-            or data.get("text_profile") != ref.get("text_profile")
-            or [(c.get("index"), c.get("path")) for c in data.get("chapters", [])]
-            != [(c["index"], c["path"]) for c in manifest["chapters"]]
-            or any(not isinstance(c.get("text"), str) for c in data["chapters"])):
-        raise ValueError("existing complete search identity/profile mismatch")
+    _validate_search_identity(data, ref, manifest)
     return data
+
+
+def _validate_fallback_path(entry, path):
+    if not isinstance(path, str):
+        raise ValueError('unexpected native fallback identity')
+    match = re.fullmatch(r'native/ebook/(epub|mobi|azw3|fb2|chm)/([0-9a-f]{64})/document\.epub', path)
+    extension = str(entry.get('source_extension') or entry.get('extension') or '').lower().lstrip('.')
+    if not match or match[1] != extension:
+        raise ValueError('unexpected native fallback identity')
+    return match
+
+
+def _read_fallback_payload(store, path):
+    payload = store.read_bytes(BUCKET, path)
+    if not isinstance(payload, bytes) or not payload or len(payload) > MAX_BYTES:
+        raise ValueError('native fallback is empty or exceeds repair bound')
+    return payload
+
+
+def _explicit_fallback_identity(explicit, actual):
+    if not isinstance(explicit, str) or not re.fullmatch(r'[0-9a-f]{64}', explicit) or actual != explicit:
+        raise ValueError('preserved fallback checksum mismatch')
+    return 'explicit-sha256'
+
+
+def _fallback_identity_kind(entry, match, actual, payload, store, path):
+    explicit = entry.get('fallback_sha256')
+    if explicit is not None:
+        return _explicit_fallback_identity(explicit, actual)
+    if actual == match[2]:
+        return 'content-sha256'
+    if (match[1] == 'chm' and match[2] ==
+          (entry.get('fallback_source_sha256') or entry.get('source_sha256'))):
+        if store.read_bytes(BUCKET, path) != payload:
+            raise ValueError('legacy fallback changed during inspection')
+        return 'legacy-source-address-unverified'
+    raise ValueError('preserved fallback checksum mismatch')
 
 
 def fallback_identity(entry, store):
@@ -96,35 +150,14 @@ def fallback_identity(entry, store):
     path = entry.get('fallback')
     if path is None:
         return None
-    if not isinstance(path, str):
-        raise ValueError('unexpected native fallback identity')
-    match = re.fullmatch(r'native/ebook/(epub|mobi|azw3|fb2|chm)/([0-9a-f]{64})/document\.epub', path)
-    extension = str(entry.get('source_extension') or entry.get('extension') or '').lower().lstrip('.')
-    if not match or match[1] != extension:
-        raise ValueError('unexpected native fallback identity')
-    payload = store.read_bytes(BUCKET, path)
-    if not isinstance(payload, bytes) or not payload or len(payload) > MAX_BYTES:
-        raise ValueError('native fallback is empty or exceeds repair bound')
+    match = _validate_fallback_path(entry, path)
+    payload = _read_fallback_payload(store, path)
     actual = digest(payload)
-    explicit = entry.get('fallback_sha256')
-    if explicit is not None:
-        if not isinstance(explicit, str) or not re.fullmatch(r'[0-9a-f]{64}', explicit) or actual != explicit:
-            raise ValueError('preserved fallback checksum mismatch')
-        identity = 'explicit-sha256'
-    elif actual == match[2]:
-        identity = 'content-sha256'
-    elif (match[1] == 'chm' and match[2] ==
-          (entry.get('fallback_source_sha256') or entry.get('source_sha256'))):
-        if store.read_bytes(BUCKET, path) != payload:
-            raise ValueError('legacy fallback changed during inspection')
-        identity = 'legacy-source-address-unverified'
-    else:
-        raise ValueError('preserved fallback checksum mismatch')
+    identity = _fallback_identity_kind(entry, match, actual, payload, store, path)
     return {'path': path, 'sha256': actual, 'bytes': len(payload), 'identity': identity}
 
 
-def rebuild(entry, selection, store, work):
-    """Read every old object, then replace only search index/manifest locally."""
+def _validate_rebuild_entry(entry, selection):
     if (entry.get("source_sha256") != selection["source_sha256"]
             or entry.get("manifest") != selection["manifest"]
             or entry.get("bucket") != BUCKET or entry.get("mode") != "chapter-stream"):
@@ -132,15 +165,27 @@ def rebuild(entry, selection, store, work):
     root = entry.get("root")
     if root != entry["manifest"].rsplit("/", 1)[0]:
         raise ValueError("chapter root differs from manifest")
+    return root
+
+
+def _load_rebuild_manifest(entry, selection, store):
     manifest_raw = store.read_bytes(BUCKET, selection["manifest"])
     if digest(manifest_raw) != selection["manifest_sha256"]:
         raise ValueError("pinned repair manifest checksum mismatch")
     manifest = validate_chapter_manifest(json.loads(manifest_raw))
     if len(manifest["chapters"]) != entry.get("chapter_count"):
         raise ValueError("canonical chapter count mismatch")
+    return manifest_raw, manifest
+
+
+def _list_rebuild_paths(root, store):
     paths = store.list_files(BUCKET, (root + "/",))
     if not paths or len(paths) > MAX_FILES:
         raise ValueError("chapter inventory missing or exceeds repair bounds")
+    return paths
+
+
+def _copy_rebuild_bundle(root, paths, manifest_raw, store, work):
     bundle = work / "bundle"
     bundle.mkdir(parents=True)
     total, originals = 0, {}
@@ -160,18 +205,29 @@ def rebuild(entry, selection, store, work):
         originals[relative] = digest(payload)
     if (bundle / "chapter-manifest.json").read_bytes() != manifest_raw:
         raise ValueError("chapter manifest changed during exact-root read")
+    return bundle, total, originals
+
+
+def _validate_rebuild_bundle(bundle, manifest, root):
     for chapter in manifest["chapters"]:
         payload = (bundle / chapter["path"]).read_bytes()
         if len(payload) != chapter["bytes"] or digest(payload) != chapter["sha256"]:
             raise ValueError("published chapter bytes/checksum differ from exact manifest")
     if epub_chapters.bundle_version(bundle) != root.rsplit("/", 1)[1]:
         raise ValueError("old chapter bundle content identity mismatch")
+
+
+def _rewrite_rebuild_search(bundle, manifest):
     old_search = verify_search((bundle / "epub-search-index.json.gz").read_bytes(), manifest)
     ref = epub_chapters.write_search_index(bundle, manifest["chapters"])
     new_search = json.loads(gzip.decompress((bundle / ref["path"]).read_bytes()))
     updated_manifest = {**manifest, "search_index": ref}
     validate_chapter_manifest(updated_manifest)
     (bundle / "chapter-manifest.json").write_bytes(canonical_json(updated_manifest, pretty=True))
+    return old_search, new_search
+
+
+def _finish_rebuild_bundle(root, bundle, manifest, originals, old_search, new_search):
     altered = [p for p, old in originals.items() if digest((bundle / p).read_bytes()) != old]
     if any(p not in {"chapter-manifest.json", "epub-search-index.json.gz"} for p in altered):
         raise ValueError("reindex changed chapter/resource bytes")
@@ -180,6 +236,10 @@ def rebuild(entry, selection, store, work):
         raise ValueError("legacy search repair failed to create immutable identity")
     changed_chapters = [new["index"] for old, new in zip(old_search["chapters"], new_search["chapters"])
                         if old["text"] != new["text"]]
+    return new_root, changed_chapters
+
+
+def _build_rebuild_result(entry, selection, store, bundle, originals, total, new_root, changed_chapters):
     updated = {**entry, "root": new_root, "manifest": new_root + "/chapter-manifest.json",
                "search_index": new_root + "/epub-search-index.json.gz", "search_text_profile": PROFILE}
     # Old released processing records belong to old roots; the checkpoint creates
@@ -198,6 +258,62 @@ def rebuild(entry, selection, store, work):
         "files": len(originals), "old_bundle_bytes": total}
 
 
+def rebuild(entry, selection, store, work):
+    """Read every old object, then replace only search index/manifest locally."""
+    root = _validate_rebuild_entry(entry, selection)
+    manifest_raw, manifest = _load_rebuild_manifest(entry, selection, store)
+    paths = _list_rebuild_paths(root, store)
+    bundle, total, originals = _copy_rebuild_bundle(root, paths, manifest_raw, store, work)
+    _validate_rebuild_bundle(bundle, manifest, root)
+    old_search, new_search = _rewrite_rebuild_search(bundle, manifest)
+    new_root, changed_chapters = _finish_rebuild_bundle(
+        root, bundle, manifest, originals, old_search, new_search)
+    return _build_rebuild_result(
+        entry, selection, store, bundle, originals, total, new_root, changed_chapters)
+
+
+def _selection_index(selection, store, indexes):
+    extension = selection["manifest"].split("/")[2]
+    index_path = f"chapters/ebook/{extension}/index.json"
+    if index_path not in indexes:
+        indexes[index_path] = json.loads(store.read_bytes(BUCKET, index_path))
+    return index_path, indexes[index_path]
+
+
+def _selection_entry(previous, selection):
+    entry = next((e for e in previous["files"] if e["key"] == selection["key"]), None)
+    if entry is None:
+        raise ValueError("selected source has no canonical chapter mapping")
+    return entry
+
+
+def _is_repaired_checkpoint(entry, selection):
+    marker = entry.get("search_repair", {})
+    return (entry.get("search_text_profile") == PROFILE and marker.get("from_manifest") == selection["manifest"]
+            and marker.get("from_manifest_sha256") == selection["manifest_sha256"])
+
+
+def _record_repaired_checkpoint(entry, store, report):
+    manifest = validate_chapter_manifest(json.loads(store.read_bytes(BUCKET, entry["manifest"])))
+    verify_search(store.read_bytes(BUCKET, entry["search_index"]), manifest)
+    if manifest["search_index"].get("text_profile") != PROFILE:
+        raise ValueError("repaired checkpoint lacks exact DOM text profile")
+    report["files"].append({"key": entry["key"], "already_repaired": True, "manifest": entry["manifest"]})
+
+
+def _commit_rebuild(index_path, previous, updated, uploads, folder, indexes):
+    # Re-read the current canonical just before committing each selected
+    # entry. Real writer serialization plus exact original selection
+    # prevents rolling back other sources/checkpoints.
+    current = read_index(BUCKET, index_path, os.environ.get("HF_TOKEN"), KIND)
+    if current != previous:
+        raise ValueError("canonical changed before repair checkpoint")
+    checkpoint = folder / "checkpoint"
+    checkpoint.mkdir()
+    indexes[index_path] = publish_checkpoint(BUCKET, index_path, previous, [updated], [], uploads,
+        checkpoint, os.environ.get("HF_TOKEN"), apply=True, kind=KIND)
+
+
 def run(selections, store, work, *, apply=False):
     selections = targets(selections)
     if apply:
@@ -205,35 +321,15 @@ def run(selections, store, work, *, apply=False):
     report = {"kind": "chapter-search-repair", "apply": apply, "text_profile": PROFILE, "files": []}
     indexes = {}
     for i, selection in enumerate(selections):
-        extension = selection["manifest"].split("/")[2]
-        index_path = f"chapters/ebook/{extension}/index.json"
-        if index_path not in indexes:
-            indexes[index_path] = json.loads(store.read_bytes(BUCKET, index_path))
-        previous = indexes[index_path]
-        entry = next((e for e in previous["files"] if e["key"] == selection["key"]), None)
-        if entry is None:
-            raise ValueError("selected source has no canonical chapter mapping")
-        marker = entry.get("search_repair", {})
-        if (entry.get("search_text_profile") == PROFILE and marker.get("from_manifest") == selection["manifest"]
-                and marker.get("from_manifest_sha256") == selection["manifest_sha256"]):
-            manifest = validate_chapter_manifest(json.loads(store.read_bytes(BUCKET, entry["manifest"])))
-            verify_search(store.read_bytes(BUCKET, entry["search_index"]), manifest)
-            if manifest["search_index"].get("text_profile") != PROFILE:
-                raise ValueError("repaired checkpoint lacks exact DOM text profile")
-            report["files"].append({"key": entry["key"], "already_repaired": True, "manifest": entry["manifest"]})
+        index_path, previous = _selection_index(selection, store, indexes)
+        entry = _selection_entry(previous, selection)
+        if _is_repaired_checkpoint(entry, selection):
+            _record_repaired_checkpoint(entry, store, report)
             continue
         folder = work / str(i)
         updated, uploads, receipt = rebuild(entry, selection, store, folder)
         if apply:
-            # Re-read the current canonical just before committing each selected
-            # entry. Real writer serialization plus exact original selection
-            # prevents rolling back other sources/checkpoints.
-            current = read_index(BUCKET, index_path, os.environ.get("HF_TOKEN"), KIND)
-            if current != previous:
-                raise ValueError("canonical changed before repair checkpoint")
-            checkpoint = folder / "checkpoint";checkpoint.mkdir()
-            indexes[index_path] = publish_checkpoint(BUCKET, index_path, previous, [updated], [], uploads,
-                checkpoint, os.environ.get("HF_TOKEN"), apply=True, kind=KIND)
+            _commit_rebuild(index_path, previous, updated, uploads, folder, indexes)
         report["files"].append(receipt)
         print(json.dumps(receipt, ensure_ascii=False), flush=True)
     return report

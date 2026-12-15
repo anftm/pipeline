@@ -114,62 +114,98 @@ def _toc_entries(archive: zipfile.ZipFile, opf_path: str, manifest: dict, names:
             root = ET.fromstring(archive.read(toc_path))
         except ET.ParseError:
             continue
-        entries = []
-        def add(label, href, depth):
-            if not href:
-                return
-            try:
-                target = _zip_path(posixpath.dirname(toc_path), href)
-            except ValueError:
-                # Broken generated books occasionally contain TOC targets that
-                # escape the EPUB root. Do not let one unusable navigation entry
-                # reject the readable spine or expose a path outside the bundle.
-                return
-            entries.append({"title": label, "source_path": target,
-                            "fragment": unquote(urlsplit(href).fragment), "depth": depth})
-        def ncx(parent, depth=0):
-            for node in parent:
-                if _local_name(node) != "navpoint":
-                    continue
-                content = next((child for child in node if _local_name(child) == "content"), None)
-                label = next((child for child in node if _local_name(child) == "navlabel"), None)
-                if content is not None:
-                    add(_node_text(label) if label is not None else "", content.get("src"), depth)
-                ncx(node, depth + 1)
-        def nav_list(parent, depth=0):
-            for li in parent:
-                if _local_name(li) != "li":
-                    continue
-                anchor = next((child for child in li if _local_name(child) in {"a", "span"}), None)
-                nested = [child for child in li if _local_name(child) == "ol"]
-                if anchor is not None:
-                    href = anchor.get("href")
-                    # An unlinked group shares its first child's destination.
-                    if not href:
-                        first = next((child for ol in nested for child in ol.iter()
-                                      if _local_name(child) == "a" and child.get("href")), None)
-                        href = first.get("href") if first is not None else None
-                    add(_node_text(anchor), href, depth)
-                for ol in nested:
-                    nav_list(ol, depth + 1)
-        if media_type == "application/x-dtbncx+xml":
-            for node in root.iter():
-                if _local_name(node) == "navmap":
-                    ncx(node)
-        else:
-            for nav in root.iter():
-                kinds = nav.get("{http://www.idpf.org/2007/ops}type", "").split()
-                if _local_name(nav) == "nav" and ("toc" in kinds or nav.get("role") == "doc-toc"):
-                    for ol in nav:
-                        if _local_name(ol) == "ol":
-                            nav_list(ol)
+        entries = _navigation_entries(root, toc_path, media_type)
         if entries:
             return entries
     return []
 
 
+def _first_element(nodes, name, default=None):
+    return next((node for node in nodes if _local_name(node) == name), default)
+
+
+def _nav_list_href(anchor, nested):
+    href = anchor.get("href")
+    if href:
+        return href
+    # An unlinked group shares its first child's destination.
+    first = next((child for ol in nested for child in ol.iter()
+                  if _local_name(child) == "a" and child.get("href")), None)
+    return first.get("href") if first is not None else None
+
+
+def _navigation_entries(root, toc_path, media_type):
+    entries = []
+
+    def add(label, href, depth):
+        if not href:
+            return
+        try:
+            target = _zip_path(posixpath.dirname(toc_path), href)
+        except ValueError:
+            # Broken generated books occasionally contain TOC targets that
+            # escape the EPUB root. Do not let one unusable navigation entry
+            # reject the readable spine or expose a path outside the bundle.
+            return
+        entries.append({"title": label, "source_path": target,
+                        "fragment": unquote(urlsplit(href).fragment), "depth": depth})
+
+    def ncx(parent, depth=0):
+        for node in parent:
+            if _local_name(node) != "navpoint":
+                continue
+            content = _first_element(node, "content")
+            label = _first_element(node, "navlabel")
+            if content is not None:
+                add(_node_text(label) if label is not None else "", content.get("src"), depth)
+            ncx(node, depth + 1)
+
+    def nav_list(parent, depth=0):
+        for li in parent:
+            if _local_name(li) != "li":
+                continue
+            anchor = next((child for child in li if _local_name(child) in {"a", "span"}), None)
+            nested = [child for child in li if _local_name(child) == "ol"]
+            if anchor is not None:
+                href = _nav_list_href(anchor, nested)
+                add(_node_text(anchor), href, depth)
+            for ol in nested:
+                nav_list(ol, depth + 1)
+
+    if media_type == "application/x-dtbncx+xml":
+        for node in root.iter():
+            if _local_name(node) == "navmap":
+                ncx(node)
+    else:
+        for nav in root.iter():
+            kinds = nav.get("{http://www.idpf.org/2007/ops}type", "").split()
+            if _local_name(nav) == "nav" and ("toc" in kinds or nav.get("role") == "doc-toc"):
+                for ol in nav:
+                    if _local_name(ol) == "ol":
+                        nav_list(ol)
+    return entries
+
+
 def _placeholder_title(title: str) -> bool:
     return not title.strip() or title.strip().lower() in {"unknown text", "untitled", "unknown", "无标题"}
+
+
+def _matches_anchor(node, fragment):
+    return node.get("id") == fragment or node.get("name") == fragment
+
+
+def _usable_node_title(node):
+    text = _node_text(node)
+    return text if text and len(text) <= 500 and not _placeholder_title(text) else ""
+
+
+def _first_content_title(nodes):
+    for node in nodes:
+        if _local_name(node) in {"h1", "h2", "h3", "h4", "h5", "h6", "p"}:
+            text = _usable_node_title(node)
+            if text:
+                return text
+    return ""
 
 
 def _target_title(document: str, fragment: str = "", *, root=None) -> str:
@@ -178,27 +214,19 @@ def _target_title(document: str, fragment: str = "", *, root=None) -> str:
             root = ET.fromstring(document)
         except ET.ParseError:
             return _document_title(document)
-    body = next((node for node in root.iter() if _local_name(node) == "body"), root)
+    body = _first_element(root.iter(), "body", root)
     nodes = list(body.iter())
-    start = 0
     if fragment:
-        start = next((i for i, node in enumerate(nodes)
-                      if node.get("id") == fragment or node.get("name") == fragment), -1)
+        start = next((i for i, node in enumerate(nodes) if _matches_anchor(node, fragment)), -1)
         if start < 0:
             return ""
-        text = _node_text(nodes[start])
-        if text and len(text) <= 500 and not _placeholder_title(text):
-            return text
-    for node in nodes[start:]:
-        if _local_name(node) in {"h1", "h2", "h3", "h4", "h5", "h6", "p"}:
-            text = _node_text(node)
-            if text and len(text) <= 500 and not _placeholder_title(text):
-                return text
-    if not fragment:
-        title = next((_node_text(node) for node in root.iter() if _local_name(node) == "title"), "")
-        if not _placeholder_title(title):
-            return title
-    return ""
+        return _usable_node_title(nodes[start]) or _first_content_title(nodes[start:])
+    text = _first_content_title(nodes)
+    if text:
+        return text
+    title_node = _first_element(root.iter(), "title")
+    title = _node_text(title_node) if title_node is not None else ""
+    return "" if _placeholder_title(title) else title
 
 
 COVER_TITLES = {"start", "cover", "titlepage", "title page", "封面", "扉页", "目录", "总目录"}
@@ -243,6 +271,39 @@ def _merged_chm_inline_targets(root):
             if len(values) == 1 and ids[next(iter(values))] == 1}
 
 
+def _bundle_toc_title(entry, record, root):
+    title = entry["title"]
+    if _placeholder_title(title):
+        title = _target_title(record["clean"], entry["fragment"], root=root)
+    if _placeholder_title(title):
+        document_title = _document_title(record["clean"])
+        title = (document_title if document_title and not _placeholder_title(document_title)
+                 else f"章节 {record['index']}")
+    return title
+
+
+def _merged_inline_fragment(source, root, fragment, title, inline_targets):
+    if fragment or root is None or posixpath.basename(source) != 'chm-fallback.html':
+        return fragment
+    if source not in inline_targets:
+        inline_targets[source] = _merged_chm_inline_targets(root)
+    targets = inline_targets[source].get(_normalized_label(title), set())
+    return next(iter(targets)) if len(targets) == 1 else fragment
+
+
+def _bundle_toc_fragment(entry, root, title, inline_targets, preserve_targets):
+    fragment = entry["fragment"]
+    if fragment and root is not None and not _has_anchor(root, fragment):
+        # Keep a usable chapter destination when the source TOC points at
+        # an anchor omitted by the source document or its sanitizer.
+        fragment = ""
+    if preserve_targets:
+        return fragment
+    if root is not None:
+        fragment = usable_toc_fragment(root, fragment, title)
+    return _merged_inline_fragment(entry['source_path'], root, fragment, title, inline_targets)
+
+
 def bundle_toc(entries: list[dict], records: list[dict], *, preserve_targets: bool = False) -> list[dict]:
     by_source = {record["source_path"]: record for record in reversed(records)}
     toc = []
@@ -259,30 +320,9 @@ def bundle_toc(entries: list[dict], records: list[dict], *, preserve_targets: bo
                 documents[entry["source_path"]] = ET.fromstring(record["clean"])
             except ET.ParseError:
                 documents[entry["source_path"]] = None
-        title = entry["title"]
-        if _placeholder_title(title):
-            title = _target_title(record["clean"], entry["fragment"], root=documents[entry["source_path"]])
-        if _placeholder_title(title):
-            document_title = _document_title(record["clean"])
-            title = (document_title if document_title and not _placeholder_title(document_title)
-                     else f"章节 {record['index']}")
-        fragment = entry["fragment"]
-        root = documents.get(entry["source_path"])
-        if fragment and root is not None and not any(
-                node.get("id") == fragment or node.get("name") == fragment
-                for node in root.iter()):
-            # Keep a usable chapter destination when the source TOC points at
-            # an anchor omitted by the source document or its sanitizer.
-            fragment = ""
-        if root is not None and not preserve_targets:
-            fragment = usable_toc_fragment(root, fragment, title)
-        if (not preserve_targets and not fragment and root is not None
-                and posixpath.basename(entry['source_path']) == 'chm-fallback.html'):
-            if entry['source_path'] not in inline_targets:
-                inline_targets[entry['source_path']] = _merged_chm_inline_targets(root)
-            targets = inline_targets[entry['source_path']].get(_normalized_label(title), set())
-            if len(targets) == 1:
-                fragment = next(iter(targets))
+        root = documents[entry["source_path"]]
+        title = _bundle_toc_title(entry, record, root)
+        fragment = _bundle_toc_fragment(entry, root, title, inline_targets, preserve_targets)
         toc.append({"title": title, "chapter": record["index"],
                     "fragment": fragment, "depth": entry["depth"]})
     if all(_cover_like(next((r for r in records if r["index"] == item["chapter"]), {}))
@@ -370,26 +410,29 @@ def relocate_toc_entries(toc_entries: list[dict], records: list[dict]) -> list[d
     headings = {}
     for record in records:
         headings[record["index"]] = _chapter_headings(record.get("clean") or "")
-    located = []
-    for entry in toc_entries:
-        label = _normalized_label(entry["title"])
-        record = next((item for item in records if item["source_path"] == entry["source_path"]), None)
-        if record is not None and _label_matches(label, headings.get(record["index"], [])):
-            located.append(dict(entry))
-            continue
-        match = next((item for item in records
-                      if _label_matches(label, headings.get(item["index"], []))), None)
-        if match is None:
-            located.append(dict(entry))
-            continue
-        relocated = dict(entry)
-        relocated["source_path"] = match["source_path"]
-        # Relocating within the very same merged chapter must not discard its
-        # original page anchor. No other document can safely inherit it.
-        if record is None or match["source_path"] != record["source_path"]:
-            relocated["fragment"] = ""
-        located.append(relocated)
-    return located
+    return [_relocate_entry(entry, records, headings) for entry in toc_entries]
+
+
+def _relocate_entry(entry, records, headings):
+    label = _normalized_label(entry["title"])
+    record = next((item for item in records if item["source_path"] == entry["source_path"]), None)
+    if record is not None and _label_matches(label, headings.get(record["index"], [])):
+        return dict(entry)
+    match = next((item for item in records
+                  if _label_matches(label, headings.get(item["index"], []))), None)
+    if match is None:
+        return dict(entry)
+    relocated = dict(entry)
+    relocated["source_path"] = match["source_path"]
+    # Relocating within the very same merged chapter must not discard its
+    # original page anchor. No other document can safely inherit it.
+    if record is None or match["source_path"] != record["source_path"]:
+        relocated["fragment"] = ""
+    return relocated
+
+
+def _has_anchor(root, fragment):
+    return any(_matches_anchor(node, fragment) for node in root.iter())
 
 
 def usable_toc_fragment(root, fragment: str, title: str) -> str:
@@ -404,31 +447,29 @@ def usable_toc_fragment(root, fragment: str, title: str) -> str:
     if node is None:
         if not fragment:
             return ""
-        return fragment if any(node.get("id") == fragment or node.get("name") == fragment
-                               for node in root.iter()) else ""
+        return fragment if _has_anchor(root, fragment) else ""
     for key in ("id", "name"):
         value = str(node.get(key) or "").strip()
         if value:
             return value
     # A heading without an id cannot improve the source target. Do not let a
     # generic surrounding text match erase a valid merged-CHM page anchor.
-    return fragment if any(node.get("id") == fragment or node.get("name") == fragment
-                           for node in root.iter()) else ""
+    return fragment if _has_anchor(root, fragment) else ""
+
+
+def _inline_title_targets(entries, chapter_paths):
+    return {
+        re.sub(r"\s+", " ", str(item.get("title") or "")).strip(): chapter_paths[item["source_path"]]
+        for item in entries
+        if item.get("source_path") in chapter_paths and item.get("title")
+    }
 
 
 def link_inline_toc(clean: str, record: dict, chapter_paths: dict[str, str],
                     records: list[dict], toc_entries: list[dict]) -> str:
     """Link plain paragraph TOCs found in EPUBs that omitted hrefs entirely."""
-    targets = {
-        re.sub(r"\s+", " ", str(item.get("title") or "")).strip(): chapter_paths[item["source_path"]]
-        for item in records
-        if item.get("source_path") in chapter_paths and item.get("title")
-    }
-    targets.update({
-        re.sub(r"\s+", " ", str(item.get("title") or "")).strip(): chapter_paths[item["source_path"]]
-        for item in toc_entries
-        if item.get("source_path") in chapter_paths and item.get("title")
-    })
+    targets = _inline_title_targets(records, chapter_paths)
+    targets.update(_inline_title_targets(toc_entries, chapter_paths))
     if (len(targets) < 2 or re.search(r"<a\b", clean, re.I)
             or not ("目录" in record.get("title", "")
                     or sum(clean.count(html.escape(title)) for title in targets) >= 2)):
@@ -523,6 +564,183 @@ def write_search_index(output: Path, chapters: list[dict]) -> dict:
             "sha256": hashlib.sha256(search_bytes).hexdigest(), "text_profile": SEARCH_TEXT_PROFILE}
 
 
+def _read_package(archive):
+    container = _parse_package_xml(archive.read("META-INF/container.xml"))
+    rootfile = _first_element(container.iter(), "rootfile")
+    if rootfile is None:
+        raise ValueError("EPUB package is missing")
+    opf_path = rootfile.attrib.get("full-path", "")
+    opf = _parse_package_xml(archive.read(opf_path))
+    manifest = {node.attrib.get("id", ""): node.attrib for node in opf.iter() if _local_name(node) == "item"}
+    return opf_path, opf, manifest
+
+
+def _chapter_document_paths(base, opf, manifest, include_all_documents):
+    documents = _manifest_documents(base, manifest)
+    spine = _spine_document_paths(base, opf, manifest, documents)
+    if include_all_documents:
+        return spine + [path for path in sorted(documents) if path not in spine]
+    return spine
+
+
+def _manifest_documents(base, manifest):
+    documents = set()
+    for item in manifest.values():
+        if ("nav" in item.get("properties", "").split()
+                or item.get("media-type", "").lower() not in {"application/xhtml+xml", "text/html"}):
+            continue
+        try:
+            path = _zip_path(base, item.get("href", ""))
+        except ValueError:
+            # An out-of-root manifest item cannot be a valid EPUB chapter.
+            continue
+        documents.add(path)
+    return documents
+
+
+def _spine_document_paths(base, opf, manifest, documents):
+    paths = []
+    for ref in opf.iter():
+        if _local_name(ref) != "itemref":
+            continue
+        item = manifest.get(ref.attrib.get("idref"))
+        if not item or "nav" in item.get("properties", "").split():
+            continue
+        try:
+            candidate = _zip_path(base, item.get("href", ""))
+        except ValueError:
+            continue
+        if candidate in documents:
+            paths.append(candidate)
+    return paths
+
+
+def _toc_titles(toc_entries):
+    titles = {}
+    for entry in toc_entries:
+        if not _placeholder_title(entry["title"]):
+            titles.setdefault(entry["source_path"], entry["title"])
+    return titles
+
+
+def _sanitize_chapter(archive, source_path):
+    document = archive.read(source_path).decode("utf-8", "replace")
+    try:
+        return sanitize_xml_document(document)
+    except RuntimeError as exc:
+        if str(exc) != "EPUB XML content is malformed":
+            raise
+        # Some EPUBs label HTML as XHTML but contain recoverable HTML.
+        return sanitize_html(document, allow_relative=True)
+
+
+def _mark_chapter_resources(clean, source_path, names):
+    resources = set()
+
+    def rewrite(match):
+        value = match.group(2)
+        try:
+            resource = _zip_path(posixpath.dirname(source_path), value)
+        except ValueError as error:
+            if str(error) == "unsafe EPUB resource path":
+                return ""
+            return match.group(0)
+        if resource not in names or resource.lower().endswith((".xhtml", ".html", ".htm")):
+            return match.group(0)
+        resources.add(resource)
+        safe_resource = _safe_resource_path(resource)
+        return f'{match.group(1)}="../resources/__CHAPTER_RESOURCE__/{safe_resource}"'
+
+    clean = re.sub(r'((?:src|href))=["\']([^"\'#]+)["\']', rewrite, clean, flags=re.I)
+    return clean, resources
+
+
+def _collect_chapter_records(archive, names, document_paths, titles):
+    records = []
+    resource_usage = Counter()
+    for number, source_path in enumerate(document_paths, 1):
+        if source_path not in names:
+            # Keep readable chapters when a broken package has one stale spine entry.
+            continue
+        clean = _sanitize_chapter(archive, source_path)
+        chapter_index = len(records) + 1
+        clean, resources = _mark_chapter_resources(clean, source_path, names)
+        title = titles.get(source_path) or _target_title(clean) or _document_title(clean) or f"章节 {number}"
+        records.append({"index": chapter_index, "source_path": source_path,
+                        "title": title, "clean": clean, "resources": resources})
+        resource_usage.update(resources)
+    if not records:
+        raise ValueError("EPUB spine has no readable chapters")
+    return records, resource_usage
+
+
+def _rewrite_chapter_links(clean, source_path, chapter_paths):
+    def rewrite(match):
+        value = html.unescape(match.group(2))
+        if value.startswith("#"):
+            return match.group(0)
+        try:
+            original = _zip_path(posixpath.dirname(source_path), value)
+            fragment = urlsplit(value).fragment
+        except ValueError as error:
+            if str(error) == "unsafe EPUB resource path":
+                return ""
+            return match.group(0)
+        target = chapter_paths.get(original)
+        if target is None:
+            return match.group(0)
+        if fragment:
+            target += "#" + fragment
+        return f'{match.group(1)}="{html.escape(target, quote=True)}"'
+
+    return re.sub(r'(?<![\w:-])(href)\s*=\s*["\']([^"\']*)["\']', rewrite, clean, flags=re.I)
+
+
+def _write_chapter_resources(archive, output, record, clean, resource_usage):
+    resources = record["resources"]
+    resource_bytes = sum(archive.getinfo(resource).file_size for resource in resources)
+    if len(resources) > MAX_CHAPTER_RESOURCES or resource_bytes > MAX_CHAPTER_RESOURCE_BYTES:
+        raise ValueError("EPUB chapter resource budget exceeded")
+    for resource in sorted(resources):
+        prefix = ("shared" if resource_usage[resource] > 1 and _can_share_resource(resource)
+                  else f'chapter-{record["index"]:04d}')
+        safe_resource = _safe_resource_path(resource)
+        target = output / "resources" / prefix / safe_resource
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = archive.read(resource)
+        if resource.lower().endswith(".css"):
+            data = sanitize_css(data.decode("utf-8", "replace")).encode("utf-8")
+        if not target.exists():
+            target.write_bytes(data)
+        clean = clean.replace(f"../resources/__CHAPTER_RESOURCE__/{safe_resource}",
+                              f"../resources/{prefix}/{safe_resource}")
+    return clean
+
+
+def _write_chapters(archive, output, records, toc_entries, resource_usage, include_resources):
+    # Resolve links only after every readable spine item has its final name.
+    # Original filenames cannot be used after chapters move into the bundle.
+    chapter_paths = {}
+    for record in records:
+        chapter_paths.setdefault(record["source_path"], f'chapter-{record["index"]:04d}.xhtml')
+    chapters = []
+    for record in records:
+        index = record["index"]
+        source_path = record["source_path"]
+        clean = _rewrite_chapter_links(record["clean"], source_path, chapter_paths)
+        clean = link_inline_toc(clean, record, chapter_paths, records, toc_entries)
+        if include_resources:
+            clean = _write_chapter_resources(archive, output, record, clean, resource_usage)
+        target = output / "chapters" / f"chapter-{index:04d}.xhtml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(clean, encoding="utf-8")
+        data = target.read_bytes()
+        chapters.append({"index": index, "title": record["title"], "source_path": source_path,
+                         "path": target.relative_to(output).as_posix(), "bytes": len(data),
+                         "sha256": hashlib.sha256(data).hexdigest()})
+    return chapters
+
+
 def build_bundle(epub: Path, output: Path, *, fallback: str | None = None,
                  include_resources: bool = True, include_all_documents: bool = False,
                  preserve_toc_targets: bool = False) -> dict:
@@ -533,141 +751,15 @@ def build_bundle(epub: Path, output: Path, *, fallback: str | None = None,
     output.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(epub) as archive:
         names = set(archive.namelist())
-        container = _parse_package_xml(archive.read("META-INF/container.xml"))
-        rootfile = next((node for node in container.iter() if _local_name(node) == "rootfile"), None)
-        if rootfile is None:
-            raise ValueError("EPUB package is missing")
-        opf_path = rootfile.attrib.get("full-path", "")
-        opf = _parse_package_xml(archive.read(opf_path))
-        base = posixpath.dirname(opf_path)
-        manifest = {}
-        for node in opf.iter():
-            if _local_name(node) == "item":
-                manifest[node.attrib.get("id", "")] = node.attrib
-        chapters = []
-        chapter_records = []
-        resource_usage = Counter()
+        opf_path, opf, manifest = _read_package(archive)
         toc_entries = _toc_entries(archive, opf_path, manifest, names)
-        toc_titles = {}
-        for entry in toc_entries:
-            if not _placeholder_title(entry["title"]):
-                toc_titles.setdefault(entry["source_path"], entry["title"])
-        document_items = {}
-        for item in manifest.values():
-            if ("nav" in item.get("properties", "").split()
-                    or item.get("media-type", "").lower() not in {"application/xhtml+xml", "text/html"}):
-                continue
-            try:
-                item_path = _zip_path(base, item.get("href", ""))
-            except ValueError:
-                # An out-of-root manifest item cannot be a valid EPUB chapter.
-                continue
-            document_items[item_path] = item
-        spine_paths = []
-        for ref in opf.iter():
-            if _local_name(ref) != "itemref":
-                continue
-            item = manifest.get(ref.attrib.get("idref"))
-            if not item or "nav" in item.get("properties", "").split():
-                continue
-            try:
-                candidate = _zip_path(base, item.get("href", ""))
-            except ValueError:
-                continue
-            if candidate in document_items:
-                spine_paths.append(candidate)
-        document_paths = spine_paths + ([path for path in sorted(document_items) if path not in spine_paths]
-                                         if include_all_documents else [])
-        for number, source_path in enumerate(document_paths, 1):
-            item = document_items[source_path]
-            if source_path not in names:
-                # Keep readable chapters when a broken package has one stale spine entry.
-                continue
-            document = archive.read(source_path).decode("utf-8", "replace")
-            try:
-                clean = sanitize_xml_document(document)
-            except RuntimeError as exc:
-                if str(exc) != "EPUB XML content is malformed":
-                    raise
-                # Some EPUBs label HTML as XHTML but contain recoverable HTML.
-                clean = sanitize_html(document, allow_relative=True)
-            chapter_index = len(chapter_records) + 1
-            resources = set()
-            def rewrite(match):
-                value = match.group(2)
-                try:
-                    resource = _zip_path(posixpath.dirname(source_path), value)
-                except ValueError as error:
-                    if str(error) == "unsafe EPUB resource path":
-                        return ""
-                    return match.group(0)
-                if resource not in names or resource.lower().endswith((".xhtml", ".html", ".htm")):
-                    return match.group(0)
-                resources.add(resource)
-                safe_resource = _safe_resource_path(resource)
-                return f'{match.group(1)}="../resources/__CHAPTER_RESOURCE__/{safe_resource}"'
-            clean = re.sub(r'((?:src|href))=["\']([^"\'#]+)["\']', rewrite, clean, flags=re.I)
-            title = toc_titles.get(source_path) or _target_title(clean) or _document_title(clean) or f"章节 {number}"
-            chapter_records.append({"index": chapter_index, "source_path": source_path,
-                                    "title": title, "clean": clean, "resources": resources})
-            resource_usage.update(resources)
-        if not chapter_records:
-            raise ValueError("EPUB spine has no readable chapters")
+        titles = _toc_titles(toc_entries)
+        document_paths = _chapter_document_paths(posixpath.dirname(opf_path), opf, manifest, include_all_documents)
+        records, resource_usage = _collect_chapter_records(archive, names, document_paths, titles)
         if not preserve_toc_targets:
-            toc_entries = relocate_toc_entries(toc_entries, chapter_records)
-        toc = bundle_toc(toc_entries, chapter_records, preserve_targets=preserve_toc_targets)
-        # Resolve links only after every readable spine item has its final name.
-        # Original filenames cannot be used after chapters move into the bundle.
-        chapter_paths = {}
-        for record in chapter_records:
-            chapter_paths.setdefault(record["source_path"], f'chapter-{record["index"]:04d}.xhtml')
-        for record in chapter_records:
-            chapter_index = record["index"]
-            clean = record["clean"]
-            def rewrite_chapter_link(match):
-                value = html.unescape(match.group(2))
-                if value.startswith("#"):
-                    return match.group(0)
-                try:
-                    original = _zip_path(posixpath.dirname(record["source_path"]), value)
-                    fragment = urlsplit(value).fragment
-                except ValueError as error:
-                    if str(error) == "unsafe EPUB resource path":
-                        return ""
-                    return match.group(0)
-                target = chapter_paths.get(original)
-                if target is None:
-                    return match.group(0)
-                if fragment:
-                    target += "#" + fragment
-                return f'{match.group(1)}="{html.escape(target, quote=True)}"'
-            clean = re.sub(r'(?<![\w:-])(href)\s*=\s*["\']([^"\']*)["\']',
-                           rewrite_chapter_link, clean, flags=re.I)
-            clean = link_inline_toc(clean, record, chapter_paths, chapter_records, toc_entries)
-            resources = record["resources"]
-            if include_resources:
-                resource_bytes = sum(archive.getinfo(resource).file_size for resource in resources)
-                if (len(resources) > MAX_CHAPTER_RESOURCES
-                        or resource_bytes > MAX_CHAPTER_RESOURCE_BYTES):
-                    raise ValueError("EPUB chapter resource budget exceeded")
-                for resource in sorted(resources):
-                    prefix = "shared" if resource_usage[resource] > 1 and _can_share_resource(resource) else f"chapter-{chapter_index:04d}"
-                    target = output / "resources" / prefix / _safe_resource_path(resource)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    data = archive.read(resource)
-                    if resource.lower().endswith(".css"):
-                        data = sanitize_css(data.decode("utf-8", "replace")).encode("utf-8")
-                    if not target.exists():
-                        target.write_bytes(data)
-                    clean = clean.replace(
-                        f"../resources/__CHAPTER_RESOURCE__/{_safe_resource_path(resource)}",
-                        f"../resources/{prefix}/{_safe_resource_path(resource)}",
-                    )
-            target = output / "chapters" / f"chapter-{chapter_index:04d}.xhtml"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(clean, encoding="utf-8")
-            data = target.read_bytes()
-            chapters.append({"index": chapter_index, "title": record["title"], "source_path": record["source_path"], "path": target.relative_to(output).as_posix(), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            toc_entries = relocate_toc_entries(toc_entries, records)
+        toc = bundle_toc(toc_entries, records, preserve_targets=preserve_toc_targets)
+        chapters = _write_chapters(archive, output, records, toc_entries, resource_usage, include_resources)
     result = {"version": 1, "kind": "epub-chapters", "chapters": chapters,
               "search_index": write_search_index(output, chapters)}
     result["toc"] = toc

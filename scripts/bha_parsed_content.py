@@ -19,6 +19,24 @@ MAX_FILES = 2_000_000
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 
 
+def _valid_tree_path(path):
+    parts = path.split('/')
+    if path.startswith('/') or '\\' in path or any(part in {'', '.', '..'} for part in parts):
+        return False
+    return not any(ord(c) < 32 for c in path)
+
+
+def _parse_tree_entry(entry):
+    header, name = entry.split(b'\t', 1)
+    mode, kind, digest = header.decode('ascii').split()
+    path = name.decode('utf-8', errors='strict')
+    if mode not in {'100644', '100755'} or kind != 'blob' or not SHA.fullmatch(digest):
+        raise ValueError('unsupported parsed tree entry')
+    if not _valid_tree_path(path):
+        raise ValueError('unsupported parsed tree entry')
+    return path, digest
+
+
 def tree_files(repo, revision, env):
     if not SHA.fullmatch(revision):
         raise ValueError('parsed inventory requires exact Git object identity')
@@ -29,18 +47,14 @@ def tree_files(repo, revision, env):
     files = {}
     for entry in entries:
         if not entry: continue
-        header, name = entry.split(b'\t',1)
-        mode, kind, digest = header.decode('ascii').split()
-        path = name.decode('utf-8',errors='strict')
-        if (mode not in {'100644','100755'} or kind != 'blob' or not SHA.fullmatch(digest)
-                or path.startswith('/') or '\\' in path or any(p in {'','.','..'} for p in path.split('/'))
-                or any(ord(c)<32 for c in path) or path in files):
+        path, digest = _parse_tree_entry(entry)
+        if path in files:
             raise ValueError('unsupported parsed tree entry')
         files[path] = digest
     return files
 
 
-def article_ids(files, archive):
+def _publication_metadata(files):
     metadata = {}
     for path in files:
         parts = PurePosixPath(path).parts
@@ -49,6 +63,10 @@ def article_ids(files, archive):
             if directory in metadata:
                 raise ValueError('multiple publication metadata files in one directory')
             metadata[directory] = PurePosixPath(path).stem
+    return metadata
+
+
+def _indexed_documents(files, archive, metadata):
     ids = {}
     for path in files:
         parts = PurePosixPath(path).parts
@@ -61,11 +79,48 @@ def article_ids(files, archive):
         if identity in ids:
             raise ValueError('duplicate parsed document identity')
         ids[identity] = path
+    return ids
+
+
+def _validate_tag_sidecars(files, ids):
     indexed_paths = set(ids.values())
     for path in files:
         if path.endswith('.tags') and str(PurePosixPath(path).with_suffix('.json')) not in indexed_paths:
             raise ValueError('tag sidecar has no indexed article')
+
+
+def article_ids(files, archive):
+    metadata = _publication_metadata(files)
+    ids = _indexed_documents(files, archive, metadata)
+    _validate_tag_sidecars(files, ids)
     return ids
+
+
+def _blob_size(process, digest):
+    process.stdin.write((digest+'\n').encode());process.stdin.flush()
+    fields = process.stdout.readline().decode('ascii').strip().split()
+    if len(fields)!=3 or fields[0]!=digest or fields[1]!='blob':
+        raise ValueError('parsed blob read identity differs')
+    size=int(fields[2])
+    if not 0 <= size <= MAX_BLOB: raise ValueError('parsed JSON blob exceeds bound')
+    return size
+
+
+def _read_blob(process, digest, size):
+    raw=process.stdout.read(size)
+    if len(raw)!=size or process.stdout.read(1)!=b'\n':raise ValueError('short parsed blob read')
+    if hashlib.sha1(f'blob {size}\0'.encode()+raw).hexdigest()!=digest:
+        raise ValueError('parsed blob hash mismatch')
+    return raw
+
+
+def _validate_json_blob(path, raw):
+    value=json.loads(raw)
+    if path.endswith('.tags'):
+        if not isinstance(value,list) or any(not isinstance(tag,dict) for tag in value):
+            raise ValueError('tag sidecar must contain objects')
+    elif not isinstance(value,dict):
+        raise ValueError('parsed metadata/article must be an object')
 
 
 def validate_json_blobs(repo, files, ids, env):
@@ -75,22 +130,9 @@ def validate_json_blobs(repo, files, ids, env):
                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
         for path,digest in selected:
-            process.stdin.write((digest+'\n').encode());process.stdin.flush()
-            fields = process.stdout.readline().decode('ascii').strip().split()
-            if len(fields)!=3 or fields[0]!=digest or fields[1]!='blob':
-                raise ValueError('parsed blob read identity differs')
-            size=int(fields[2])
-            if not 0 <= size <= MAX_BLOB: raise ValueError('parsed JSON blob exceeds bound')
-            raw=process.stdout.read(size)
-            if len(raw)!=size or process.stdout.read(1)!=b'\n':raise ValueError('short parsed blob read')
-            if hashlib.sha1(f'blob {size}\0'.encode()+raw).hexdigest()!=digest:
-                raise ValueError('parsed blob hash mismatch')
-            value=json.loads(raw)
-            if path.endswith('.tags'):
-                if not isinstance(value,list) or any(not isinstance(tag,dict) for tag in value):
-                    raise ValueError('tag sidecar must contain objects')
-            elif not isinstance(value,dict):
-                raise ValueError('parsed metadata/article must be an object')
+            size = _blob_size(process, digest)
+            raw = _read_blob(process, digest, size)
+            _validate_json_blob(path, raw)
         process.stdin.close()
         if process.wait(timeout=10)!=0:raise ValueError('parsed blob reader failed')
     finally:

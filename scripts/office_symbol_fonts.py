@@ -44,6 +44,65 @@ def installed_font():
     return path
 
 
+def _replace_bullets(root, etree, found):
+    for node in root.iter('{' + NS + '}buChar'):
+        font = node.getparent().find('{' + NS + '}buFont')
+        if font is None:
+            continue
+        key = (font.get('typeface'), node.get('char'))
+        if key not in BULLETS:
+            continue
+        found.append({'font': dict(font.attrib), 'char': node.get('char'), 'unicode': BULLETS[key]})
+        node.set('char', BULLETS[key])
+        font.set('typeface', FONT_NAME)
+        font.attrib.pop('charset', None)
+
+
+def _set_symbol_font(properties, etree):
+    for tag in ['latin', 'ea', 'cs']:
+        selected = properties.find('{' + NS + '}' + tag)
+        if selected is None:
+            selected = etree.SubElement(properties, '{' + NS + '}' + tag)
+        selected.set('typeface', FONT_NAME)
+        selected.attrib.pop('charset', None)
+
+
+def _replace_symbol_runs(root, etree, found):
+    for run in root.iter('{' + NS + '}r'):
+        properties = run.find('{' + NS + '}rPr')
+        node = run.find('{' + NS + '}t')
+        if properties is None or node is None or not node.text:
+            continue
+        font = properties.find('{' + NS + '}sym')
+        if font is None:
+            continue
+        family = font.get('typeface')
+        if not all(char.isspace() or (family, char) in RUN_SYMBOLS for char in node.text):
+            continue
+        original = node.text
+        node.text = ''.join(RUN_SYMBOLS.get((family, char), char) for char in original)
+        if node.text == original:
+            continue
+        found.append({'kind': 'symbol-run', 'font': dict(font.attrib), 'char': original, 'unicode': node.text,
+                      'mapping_reference': 'https://www.alanwood.net/demos/wingdings.html'})
+        font.set('typeface', FONT_NAME)
+        font.attrib.pop('charset', None)
+        _set_symbol_font(properties, etree)
+
+
+def _rewrite_part(filename, raw, etree, parser):
+    root = etree.fromstring(raw, parser)
+    found = []
+    _replace_bullets(root, etree, found)
+    _replace_symbol_runs(root, etree, found)
+    if not found:
+        return None, None
+    replacement = etree.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
+    change = {'part': filename, 'original_sha256': hashlib.sha256(raw).hexdigest(),
+              'original_xml': raw.decode('utf-8'), 'bullets': found}
+    return replacement, change
+
+
 def prepare(source, work):
     """Rewrite a conversion copy, retaining original XML/font/glyph evidence."""
     from lxml import etree
@@ -58,48 +117,10 @@ def prepare(source, work):
             raw = archive.read(info)
             if b'Wingdings' not in raw:
                 continue
-            root = etree.fromstring(raw, parser)
-            found = []
-            for node in root.iter('{' + NS + '}buChar'):
-                font = node.getparent().find('{' + NS + '}buFont')
-                if font is None:
-                    continue
-                key = (font.get('typeface'), node.get('char'))
-                if key not in BULLETS:
-                    continue
-                found.append({'font': dict(font.attrib), 'char': node.get('char'), 'unicode': BULLETS[key]})
-                node.set('char', BULLETS[key])
-                font.set('typeface', FONT_NAME)
-                font.attrib.pop('charset', None)
-            for run in root.iter('{' + NS + '}r'):
-                properties = run.find('{' + NS + '}rPr')
-                node = run.find('{' + NS + '}t')
-                if properties is None or node is None or not node.text:
-                    continue
-                font = properties.find('{' + NS + '}sym')
-                if font is None:
-                    continue
-                family = font.get('typeface')
-                if not all(char.isspace() or (family, char) in RUN_SYMBOLS for char in node.text):
-                    continue
-                original = node.text
-                node.text = ''.join(RUN_SYMBOLS.get((family, char), char) for char in original)
-                if node.text == original:
-                    continue
-                found.append({'kind': 'symbol-run', 'font': dict(font.attrib), 'char': original, 'unicode': node.text,
-                              'mapping_reference': 'https://www.alanwood.net/demos/wingdings.html'})
-                font.set('typeface', FONT_NAME)
-                font.attrib.pop('charset', None)
-                for tag in ['latin', 'ea', 'cs']:
-                    selected = properties.find('{' + NS + '}' + tag)
-                    if selected is None:
-                        selected = etree.SubElement(properties, '{' + NS + '}' + tag)
-                    selected.set('typeface', FONT_NAME)
-                    selected.attrib.pop('charset', None)
-            if found:
-                replacements[info.filename] = etree.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
-                changes.append({'part': info.filename, 'original_sha256': hashlib.sha256(raw).hexdigest(),
-                                'original_xml': raw.decode('utf-8'), 'bullets': found})
+            replacement, change = _rewrite_part(info.filename, raw, etree, parser)
+            if replacement is not None:
+                replacements[info.filename] = replacement
+                changes.append(change)
         if not changes:
             return source, None
         target = work/'unicode-symbols.pptx'

@@ -18,6 +18,23 @@ def source(archive, commit, tree, github_token, *, fetch=proof.read_json):
     return {'archive': archive, 'commit': commit, **inventory}
 
 
+def _source_target_matches(row, archive, key, commits, trees, archives):
+    return (type(archive) is int and key in commits and archive not in archives
+            and row.get('commit') == commits[key] and row.get('tree') == trees[key])
+
+
+def _source_counts_match(row):
+    return (type(row.get('article_json_files')) is int and row['article_json_files'] == 0
+            and type(row.get('tag_files')) is int and row['tag_files'] == 0
+            and type(row.get('entries')) is int and row['entries'] >= 0
+            and type(row.get('metadata_files')) is int and 0 <= row['metadata_files'] <= row['entries'])
+
+
+def _source_inventory_matches(row):
+    return (isinstance(row.get('inventory_sha256'), str)
+            and proof.SHA256.fullmatch(row['inventory_sha256']))
+
+
 def validate_sources(rows, commits, trees):
     if not isinstance(rows, list) or len(rows) > 32:
         raise ValueError('invalid empty source proofs')
@@ -25,31 +42,33 @@ def validate_sources(rows, commits, trees):
     for row in rows:
         if not isinstance(row, dict):raise ValueError('invalid empty source proof')
         archive = row.get('archive');key = str(archive)
-        if (type(archive) is not int or key not in commits or archive in archives
-                or row.get('commit') != commits[key] or row.get('tree') != trees[key]
-                or type(row.get('article_json_files')) is not int or row['article_json_files'] != 0
-                or type(row.get('tag_files')) is not int or row['tag_files'] != 0
-                or type(row.get('entries')) is not int or row['entries'] < 0
-                or type(row.get('metadata_files')) is not int or not 0 <= row['metadata_files'] <= row['entries']
-                or not isinstance(row.get('inventory_sha256'), str)
-                or not proof.SHA256.fullmatch(row['inventory_sha256'])):
+        if (not _source_target_matches(row, archive, key, commits, trees, archives)
+                or not _source_counts_match(row) or not _source_inventory_matches(row)):
             raise ValueError('empty source proof does not bind exact target')
         archives.add(archive)
     return archives
+
+
+def _serving_target_matches(row, serving, trees, fingerprint):
+    return (isinstance(serving, dict) and serving.get('kind') == 'bha-archive-cardinality'
+            and type(serving.get('archive')) is int and serving['archive'] == row['archive']
+            and serving.get('archive_revisions') == trees and serving.get('build_fingerprint') == fingerprint
+            and serving.get('all_counts_equal') is True
+            and type(serving.get('remote_writes')) is int and serving['remote_writes'] == 0)
+
+
+def _serving_counts_match(serving):
+    counts = serving.get('counts')
+    return (isinstance(counts, dict)
+            and set(counts) == {'elasticsearch','docs','facets'}
+            and not any(type(v) is not int or v != 0 for v in counts.values()))
 
 
 def validate_serving(rows, commits, trees, fingerprint):
     archives = validate_sources(rows, commits, trees)
     for row in rows:
         serving = row.get('serving')
-        if (not isinstance(serving, dict) or serving.get('kind') != 'bha-archive-cardinality'
-                or type(serving.get('archive')) is not int or serving['archive'] != row['archive']
-                or serving.get('archive_revisions') != trees or serving.get('build_fingerprint') != fingerprint
-                or serving.get('all_counts_equal') is not True
-                or type(serving.get('remote_writes')) is not int or serving['remote_writes'] != 0
-                or not isinstance(serving.get('counts'), dict)
-                or set(serving['counts']) != {'elasticsearch','docs','facets'}
-                or any(type(v) is not int or v != 0 for v in serving['counts'].values())):
+        if not _serving_target_matches(row, serving, trees, fingerprint) or not _serving_counts_match(serving):
             raise ValueError('empty serving proof differs from exact ready target')
     return archives
 

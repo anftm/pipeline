@@ -48,6 +48,22 @@ PAGE = re.compile(r"page-[0-9]{6}\.png")
 KEEP_DAYS = 30
 
 
+def _read_ccrd_pin(store, path, expected):
+    raw = store.read_bytes(CCRD, path)
+    if expected and (len(raw) != expected['bytes'] or hashlib.sha256(raw).hexdigest() != expected['sha256']):
+        raise ValueError('CCRD input pin checksum mismatch')
+    return raw
+
+
+def _follow_ccrd_pins(raw, path, pinned, pending, seen):
+    value = json.loads(raw)
+    for ref in ccrd_lifecycle.references(value, path):
+        if ref['bucket'] == INPUT:
+            pinned.add(ref['path'].rsplit('/', 1)[0])
+        elif ref['bucket'] == CCRD and ccrd_lifecycle.is_document(ref['path']) and ref['path'] not in seen:
+            pending[ref['path']] = ref
+
+
 def ccrd_pinned_roots(store):
     """Keep inputs pinned by current, rollback, uploading and correction roots."""
     roots = store.list_files(CCRD, ('control/',))
@@ -57,17 +73,10 @@ def ccrd_pinned_roots(store):
         path, expected = pending.popitem()
         if path in seen:
             continue
-        raw = store.read_bytes(CCRD, path)
-        if expected and (len(raw) != expected['bytes'] or hashlib.sha256(raw).hexdigest() != expected['sha256']):
-            raise ValueError('CCRD input pin checksum mismatch')
+        raw = _read_ccrd_pin(store, path, expected)
         if path in roots:
             controls[path] = raw
-        value = json.loads(raw)
-        for ref in ccrd_lifecycle.references(value, path):
-            if ref['bucket'] == INPUT:
-                pinned.add(ref['path'].rsplit('/', 1)[0])
-            elif ref['bucket'] == CCRD and ccrd_lifecycle.is_document(ref['path']) and ref['path'] not in seen:
-                pending[ref['path']] = ref
+        _follow_ccrd_pins(raw, path, pinned, pending, seen)
         seen.add(path)
     if store.list_files(CCRD, ('control/',)) != roots or any(
             store.read_bytes(CCRD, path) != raw for path, raw in controls.items()):
@@ -89,6 +98,57 @@ def eligible_identity(store, root, expected):
         raise RuntimeError('CCRD retained input before deletion')
 
 
+def _input_root_skip_reason(root, item, pinned, ready, cutoff):
+    match = ROOT.fullmatch(root)
+    if (not match or item.get("root") != root or item.get("bucket") != INPUT
+            or item.get("source_sha256") != match[1]):
+        return "invalid-journal-root"
+    if root in pinned:
+        return "ccrd-retained"
+    if (item["source_sha256"], item.get("ocr_manifest_sha256")) not in ready:
+        return "ocr-registry-changed"
+    released_at = item.get("released_at")
+    if released_at:
+        try:
+            released = datetime.fromisoformat(str(released_at).replace("Z", "+00:00"))
+        except ValueError:
+            return 'invalid-release-time'
+        if released.tzinfo is None:
+            return 'invalid-release-time'
+        if released > cutoff:
+            return "recently-released"
+    return None
+
+
+def _list_retired_input_pages(store, root, item):
+    files = store.list_files(INPUT, (root + "/",))
+    pages = sorted(path for path in files if path.rsplit("/", 1)[0] == root and PAGE.fullmatch(path.rsplit("/", 1)[1]))
+    if not pages:
+        return None
+    sizes = getattr(store, "object_sizes", {})
+    return {"root": root, "pages": pages, 'retirement': item,
+            'retained': sorted(files - set(pages)),
+            "bytes": sum(sizes.get((INPUT, path), 0) for path in pages)}
+
+
+def _plan_input_roots(store, roots, ready, pinned, report, cutoff, limit):
+    skipped = report['skipped']
+    selected = report['roots']
+    for root in sorted(roots):
+        item = roots[root]
+        reason = _input_root_skip_reason(root, item, pinned, ready, cutoff)
+        if reason:
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        entry = _list_retired_input_pages(store, root, item)
+        if entry is None:
+            skipped['already-empty'] = skipped.get('already-empty', 0) + 1
+            continue
+        selected.append(entry)
+        if limit and len(selected) >= limit:
+            break
+
+
 def plan(store, *, limit=0):
     try:
         journal = json.loads(store.read_bytes(ASSETS, JOURNAL))
@@ -105,49 +165,32 @@ def plan(store, *, limit=0):
     report = {"journal_roots": len(roots), "ccrd_pinned_roots": len(pinned), "skipped": {}, "roots": []}
     cutoff = datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)
 
-    def skip(reason):
-        report["skipped"][reason] = report["skipped"].get(reason, 0) + 1
-
-    for root in sorted(roots):
-        item = roots[root]
-        match = ROOT.fullmatch(root)
-        if (not match or item.get("root") != root or item.get("bucket") != INPUT
-                or item.get("source_sha256") != match[1]):
-            skip("invalid-journal-root")
-            continue
-        if root in pinned:
-            skip("ccrd-retained")
-            continue
-        if (item["source_sha256"], item.get("ocr_manifest_sha256")) not in ready:
-            skip("ocr-registry-changed")
-            continue
-        released_at = item.get("released_at")
-        if released_at:
-            try:
-                released = datetime.fromisoformat(str(released_at).replace("Z", "+00:00"))
-            except ValueError:
-                skip('invalid-release-time')
-                continue
-            if released.tzinfo is None:
-                skip('invalid-release-time')
-                continue
-            if released > cutoff:
-                skip("recently-released")
-                continue
-        files = store.list_files(INPUT, (root + "/",))
-        pages = sorted(path for path in files if path.rsplit("/", 1)[0] == root and PAGE.fullmatch(path.rsplit("/", 1)[1]))
-        if not pages:
-            skip("already-empty")
-            continue
-        sizes = getattr(store, "object_sizes", {})
-        report["roots"].append({"root": root, "pages": pages, 'retirement': item,
-                                'retained': sorted(files - set(pages)),
-                                "bytes": sum(sizes.get((INPUT, path), 0) for path in pages)})
-        if limit and len(report["roots"]) >= limit:
-            break
+    _plan_input_roots(store, roots, ready, pinned, report, cutoff, limit)
     report["planned_objects"] = sum(len(item["pages"]) for item in report["roots"])
     report["planned_bytes"] = sum(item["bytes"] for item in report["roots"])
     return report
+
+
+def _delete_input_batch(store, report, item, pages, start, checkpoint, fence, chm_guard):
+    reader_gc_chm_window.require_clear(store)
+    if chm_guard:
+        chm_guard(store)
+    if fence:
+        fence.check()
+    eligible_identity(store, item['root'], item['retirement'])
+    batch = pages[start:start + 1000]
+    item['status'] = 'submitted'
+    receipt = {'paths': batch, 'status': 'submitted'}
+    item['batches'].append(receipt)
+    if checkpoint:
+        checkpoint(report)
+    reader_gc_chm_window.require_clear(store)
+    if chm_guard:
+        chm_guard(store)
+    store.delete(INPUT, batch)
+    receipt['status'] = 'accepted'
+    if checkpoint:
+        checkpoint(report)
 
 
 def collect(store, report, *, checkpoint=None, fence=None, chm_guard=None):
@@ -158,25 +201,7 @@ def collect(store, report, *, checkpoint=None, fence=None, chm_guard=None):
         pages = item["pages"]
         item['batches'] = []
         for start in range(0, len(pages), 1000):
-            reader_gc_chm_window.require_clear(store)
-            if chm_guard:
-                chm_guard(store)
-            if fence:
-                fence.check()
-            eligible_identity(store, item['root'], item['retirement'])
-            batch = pages[start:start + 1000]
-            item['status'] = 'submitted'
-            receipt = {'paths': batch, 'status': 'submitted'}
-            item['batches'].append(receipt)
-            if checkpoint:
-                checkpoint(report)
-            reader_gc_chm_window.require_clear(store)
-            if chm_guard:
-                chm_guard(store)
-            store.delete(INPUT, batch)
-            receipt['status'] = 'accepted'
-            if checkpoint:
-                checkpoint(report)
+            _delete_input_batch(store, report, item, pages, start, checkpoint, fence, chm_guard)
         if fence:
             fence.check()
         eligible_identity(store, item['root'], item['retirement'])

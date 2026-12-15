@@ -16,6 +16,14 @@ except ImportError:
     import chm_subset_reconcile as reconcile
 
 
+def _pending_present_paths(observation, pending):
+    pending_set = set(pending['paths'])
+    pending_rows = [item for item in observation['results'] if item['path'] in pending_set]
+    if len(pending_rows) != len(pending_set):
+        raise ValueError('pending target observations are incomplete')
+    return [item['path'] for item in pending_rows if item['status'] == 'pending-present']
+
+
 def run(store, cursor, rows, old, plan, barrier, *, nonce, batch_size=100):
     if not callable(barrier) or not callable(nonce):
         raise ValueError('subset deletion barriers are required')
@@ -55,11 +63,7 @@ def run(store, cursor, rows, old, plan, barrier, *, nonce, batch_size=100):
                               'already_verified': verified}), flush=True)
             barrier()
             observation = observe(head['state'])
-        pending_set = set(pending['paths'])
-        pending_rows = [item for item in observation['results'] if item['path'] in pending_set]
-        if len(pending_rows) != len(pending_set):
-            raise ValueError('pending target observations are incomplete')
-        present = [item['path'] for item in pending_rows if item['status'] == 'pending-present']
+        present = _pending_present_paths(observation, pending)
         if present:
             # For recovery, send only the freshly verified still-present keys.
             # A transport exception leaves the intent pending and ends this run.

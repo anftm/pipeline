@@ -47,19 +47,19 @@ def refs_of(entry):
     return {(ref['bucket'], ref['path']) for ref in refs}
 
 
-def check_transition(before, after, mapping, keep_snapshots=False):
-    """Prove the compacted catalog only retires history; mapping=None skips the pin check.
-
-    keep_snapshots refuses plans whose tombstones would lose a snapshot identity. It is used
-    only when planning, so journals persisted before this guard stay valid."""
-    if (not isinstance(before, dict) or not isinstance(after, dict)
-            or any(doc.get('version') != 1 or doc.get('kind') != 'reader-catalog'
-                   or 'redirect_sidecar_pending' in doc for doc in (before, after))):
+def _validate_catalog_documents(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        raise ValueError('invalid or pending legacy catalog')
+    if any(doc.get('version') != 1 or doc.get('kind') != 'reader-catalog'
+           or 'redirect_sidecar_pending' in doc for doc in (before, after)):
         raise ValueError('invalid or pending legacy catalog')
     history = {'generations', 'retired_generations'}
     if ({k: v for k, v in before.items() if k not in history}
             != {k: v for k, v in after.items() if k not in history}):
         raise ValueError('compaction changed top-level catalog fields')
+
+
+def _validate_catalog_generations(before, after):
     current = (before.get('current') or {}).get('generation')
     old, new = before.get('generations'), after.get('generations')
     if (not isinstance(current, str) or not isinstance(old, dict) or not isinstance(new, dict)
@@ -67,22 +67,36 @@ def check_transition(before, after, mapping, keep_snapshots=False):
         raise ValueError('compaction lost the current generation or invented one')
     if any(entry != old[name] for name, entry in new.items()):
         raise ValueError('compaction rewrote a kept generation')
-    dropped = sorted(set(old) - set(new))
+    return current, old, new, sorted(set(old) - set(new))
+
+
+def _validate_tombstone(name, tombstone, current):
+    if (not isinstance(tombstone, dict) or tombstone.get('replacement_generation') != current
+            or tombstone.get('replacement_acks') != {'hf': True, 'pages': True}):
+        raise ValueError('invalid compaction tombstone')
+
+
+def _validate_retired_generations(before, after, dropped, current):
     old_retired = before.get('retired_generations') or {}
     new_retired = after.get('retired_generations') or {}
     if not set(old_retired) <= set(new_retired) or set(new_retired) != set(old_retired) | set(dropped):
         raise ValueError('compaction lost or invented retirement records')
     for name in dropped:
-        tombstone = new_retired[name]
-        if (not isinstance(tombstone, dict) or tombstone.get('replacement_generation') != current
-                or tombstone.get('replacement_acks') != {'hf': True, 'pages': True}):
-            raise ValueError('invalid compaction tombstone')
-    if keep_snapshots:
-        lost = [name for name in dropped if isinstance(old[name].get('snapshot'), dict)
-                and new_retired[name].get('snapshot') != old[name]['snapshot']]
-        if lost:
-            raise ValueError('compaction would drop the snapshot identity of %d generation(s) whose snapshot is outside the legacy snapshot path, e.g. %s'
-                             % (len(lost), lost[:3]))
+        _validate_tombstone(name, new_retired[name], current)
+    return new_retired
+
+
+def _validate_snapshot_retention(old, new_retired, dropped, keep_snapshots):
+    if not keep_snapshots:
+        return
+    lost = [name for name in dropped if isinstance(old[name].get('snapshot'), dict)
+            and new_retired[name].get('snapshot') != old[name]['snapshot']]
+    if lost:
+        raise ValueError('compaction would drop the snapshot identity of %d generation(s) whose snapshot is outside the legacy snapshot path, e.g. %s'
+                         % (len(lost), lost[:3]))
+
+
+def _released_references(old, new, dropped, mapping):
     kept_refs = set()
     for entry in new.values():
         kept_refs |= refs_of(entry)
@@ -97,6 +111,19 @@ def check_transition(before, after, mapping, keep_snapshots=False):
     if mapping is not None and unpinned:
         raise ValueError('compaction would release %d references that nothing else pins, e.g. %s'
                          % (len(unpinned), sorted(unpinned)[:3]))
+    return released, redirect_pins
+
+
+def check_transition(before, after, mapping, keep_snapshots=False):
+    """Prove the compacted catalog only retires history; mapping=None skips the pin check.
+
+    keep_snapshots refuses plans whose tombstones would lose a snapshot identity. It is used
+    only when planning, so journals persisted before this guard stay valid."""
+    _validate_catalog_documents(before, after)
+    current, old, new, dropped = _validate_catalog_generations(before, after)
+    new_retired = _validate_retired_generations(before, after, dropped, current)
+    _validate_snapshot_retention(old, new_retired, dropped, keep_snapshots)
+    released, redirect_pins = _released_references(old, new, dropped, mapping)
     return {'kept': sorted(new), 'dropped': dropped, 'released': len(released),
             'redirect_only': len(released & redirect_pins)}
 
@@ -109,29 +136,51 @@ def decoded(value):
         raise ValueError('invalid legacy compaction bytes') from None
 
 
-def validate(value):
-    if (not isinstance(value, dict) or value.get('version') != 1 or value.get('kind') != KIND
+def _validate_journal_envelope(value):
+    if not isinstance(value, dict):
+        raise ValueError('invalid legacy compaction journal')
+    if (value.get('version') != 1 or value.get('kind') != KIND
             or value.get('objects_deleted') is not False or value.get('deletion_authorized') is not False
             or not isinstance(value.get('pointer'), dict)
             or not audit.SHA.fullmatch(str(value['pointer'].get('generation', '')))):
         raise ValueError('invalid legacy compaction journal')
+
+
+def _validate_journal_digests(value):
     for field in ('index_sha256', 'sidecar_sha256', 'catalog_before_sha256', 'catalog_after_sha256'):
         if not audit.SHA.fullmatch(str(value.get(field, ''))):
             raise ValueError('invalid legacy compaction digest')
+
+
+def _journal_catalogs(value):
     before_raw, after_raw = decoded(value)
     if sha(before_raw) != value['catalog_before_sha256'] or sha(after_raw) != value['catalog_after_sha256']:
         raise ValueError('legacy compaction bytes differ')
     try:
-        before, after = json.loads(before_raw), json.loads(after_raw)
+        return json.loads(before_raw), json.loads(after_raw)
     except ValueError:
         raise ValueError('invalid legacy compaction catalog') from None
+
+
+def _validate_journal_plan(value, before, after):
     plan = check_transition(before, after, None)
     if (value.get('generations_kept') != plan['kept'] or value.get('generations_dropped') != plan['dropped']
             or not plan['dropped'] or value.get('receipt_generation') != before['current']['generation']):
         raise ValueError('legacy compaction journal differs from its catalogs')
+
+
+def _validate_journal_counts(value):
     for field in ('released_references', 'redirect_only_references'):
         if type(value.get(field)) is not int or value[field] < 0:
             raise ValueError('invalid legacy compaction counts')
+
+
+def validate(value):
+    _validate_journal_envelope(value)
+    _validate_journal_digests(value)
+    before, after = _journal_catalogs(value)
+    _validate_journal_plan(value, before, after)
+    _validate_journal_counts(value)
     return value
 
 
@@ -139,14 +188,20 @@ def identity(value):
     return sha(audit.encode(validate(value)))
 
 
-def prepare(store, *, expected_generation, expected_catalog):
+def _validate_expected_identities(expected_generation, expected_catalog):
     for value in (expected_generation, expected_catalog):
         if not isinstance(value, str) or not audit.SHA.fullmatch(value):
             raise ValueError('exact v3 generation and legacy catalog SHA-256 identities are required')
+
+
+def _current_compaction_roots(store, expected_generation):
     pointer, v3 = publication.current(store)
     if not pointer or pointer['generation'] != expected_generation:
         raise ValueError('v3 generation changed before legacy compaction')
-    mapping = redirects.validated(v3)
+    return pointer, redirects.validated(v3)
+
+
+def _acknowledged_catalog(store, expected_catalog):
     receipt = publication.record_legacy_acknowledgments(store, apply=False)
     if receipt.get('kind') != 'reader-gc-acknowledgments':
         raise ValueError('legacy catalog is not acknowledged for compaction: ' + str(receipt.get('reason')))
@@ -156,6 +211,10 @@ def prepare(store, *, expected_generation, expected_catalog):
     raw = store.read_bytes(audit.ASSETS, migration.CATALOG)
     if len(raw) != size or sha(raw) != expected_catalog or receipt['current']['catalog_sha256'] != expected_catalog:
         raise ValueError('legacy catalog changed after review')
+    return raw
+
+
+def _compacted_catalog(raw, mapping):
     before = json.loads(raw)
     current = (before.get('current') or {}).get('generation')
     encoded, _digest, _stats = compact_catalog_stream([raw], False, current=current, acknowledged=True,
@@ -163,10 +222,18 @@ def prepare(store, *, expected_generation, expected_catalog):
     plan = check_transition(before, json.loads(encoded), mapping, keep_snapshots=True)
     if not plan['dropped']:
         raise ValueError('legacy catalog has no superseded generation to compact')
+    return current, encoded, plan
+
+
+def _stable_compaction_roots(store, pointer, raw):
     index_raw = store.read_bytes(audit.BUCKET, audit.INDEX)
     sidecar_raw = store.read_bytes(audit.ASSETS, audit.SIDECAR)
     if publication.current(store)[0] != pointer or store.read_bytes(audit.ASSETS, migration.CATALOG) != raw:
         raise ValueError('Reader roots changed during legacy compaction planning')
+    return index_raw, sidecar_raw
+
+
+def _compaction_journal(pointer, raw, encoded, expected_catalog, current, plan, index_raw, sidecar_raw):
     value = {'version': 1, 'kind': KIND, 'pointer': pointer, 'index_sha256': sha(index_raw),
              'sidecar_sha256': sha(sidecar_raw), 'catalog_before_sha256': expected_catalog,
              'catalog_after_sha256': sha(encoded),
@@ -178,6 +245,15 @@ def prepare(store, *, expected_generation, expected_catalog):
              'objects_deleted': False, 'deletion_authorized': False}
     validate(value)
     return value
+
+
+def prepare(store, *, expected_generation, expected_catalog):
+    _validate_expected_identities(expected_generation, expected_catalog)
+    pointer, mapping = _current_compaction_roots(store, expected_generation)
+    raw = _acknowledged_catalog(store, expected_catalog)
+    current, encoded, plan = _compacted_catalog(raw, mapping)
+    index_raw, sidecar_raw = _stable_compaction_roots(store, pointer, raw)
+    return _compaction_journal(pointer, raw, encoded, expected_catalog, current, plan, index_raw, sidecar_raw)
 
 
 def preview(value):

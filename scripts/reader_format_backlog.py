@@ -91,18 +91,18 @@ def _inflate(raw: bytes, limit: int) -> bytes:
     return result
 
 
-def capture_search(store, *, observe=search_daily.observe_consumers, get=search_daily.bounded_get):
-    pointer_raw = store.read_bytes(SEARCH_BUCKET, CURRENT)
-    pointer = search_publication_pointer.decode_pointer(pointer_raw)
-    generation = pointer['desired']
-    manifest_raw = store.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json')
-    manifest = _json(manifest_raw, search_daily.MAX_JSON)
+def _search_manifest(raw, generation):
+    manifest = _json(raw, search_daily.MAX_JSON)
     excluded = {'generation', 'remote_writes', 'publication_ready', 'object_layout', 'objects', 'additional_checks'}
     if (manifest.get('version') != 1 or manifest.get('kind') != 'search-snapshot-local'
             or manifest.get('generation') != generation
             or manifest.get('object_layout') != 'objects/sha256/<first-two>/<sha256>'
             or hashlib.sha256(search_snapshot.canonical({k: v for k, v in manifest.items() if k not in excluded})).hexdigest() != generation):
         raise ValueError('published search manifest identity differs')
+    return manifest
+
+
+def _search_corpus(store, manifest):
     member = manifest.get('objects', {}).get('pages', {}).get('search_data.json.gz')
     if not isinstance(member, dict) or set(member) != {'sha256', 'bytes', 'object'}:
         raise ValueError('search corpus object metadata missing')
@@ -119,6 +119,16 @@ def capture_search(store, *, observe=search_daily.observe_consumers, get=search_
     rows = search_generation._validate_corpus(corpus, revisions)
     if len(rows) != manifest.get('record_count'):
         raise ValueError('search record count differs')
+    return corpus, revisions
+
+
+def capture_search(store, *, observe=search_daily.observe_consumers, get=search_daily.bounded_get):
+    pointer_raw = store.read_bytes(SEARCH_BUCKET, CURRENT)
+    pointer = search_publication_pointer.decode_pointer(pointer_raw)
+    generation = pointer['desired']
+    manifest_raw = store.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json')
+    manifest = _search_manifest(manifest_raw, generation)
+    corpus, revisions = _search_corpus(store, manifest)
     observed = observe(generation, manifest, get=get)
     if store.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
         raise ValueError('search pointer changed during capture')
@@ -199,17 +209,19 @@ def _matches_route(entry, route):
     return False
 
 
-def classify_indexed(records, routes, canonical, shards, api, *, extensions, kind, route_modes, shard_count=8,
-                     merge=reader_stream_index.merge_shards, include_profile_upgrades=True):
-    """Compare exact source bytes without treating repository commits as content."""
-    source = [value for value in records.values() if value['extension'] in extensions]
+def _validate_index_keys(index, label):
+    reader_stream_index.validate_index(index, label)
+    for field in ('files', 'failures'):
+        keys = [entry['key'] for entry in index.get(field, [])]
+        if len(keys) != len(set(keys)):
+            duplicate_label = 'canonical Reader' if label == 'canonical Reader index' else label
+            raise ValueError('duplicate ' + duplicate_label + ' ' + field)
+
+
+def _validate_checkpoints(canonical, shards, kind, shard_count):
     if not isinstance(canonical, dict) or canonical.get('version') != 1 or canonical.get('kind') != kind:
         raise ValueError('canonical Reader index is invalid')
-    reader_stream_index.validate_index(canonical, 'canonical Reader index')
-    for field in ('files', 'failures'):
-        keys = [entry['key'] for entry in canonical.get(field, [])]
-        if len(keys) != len(set(keys)):
-            raise ValueError('duplicate canonical Reader ' + field)
+    _validate_index_keys(canonical, 'canonical Reader index')
     seen_shards = set()
     for number, shard in shards:
         if type(number) is not int or not 0 <= number < shard_count or number in seen_shards:
@@ -217,19 +229,12 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
         seen_shards.add(number)
         if shard.get('version') != 1 or shard.get('kind') != kind:
             raise ValueError('invalid Reader shard schema')
-        reader_stream_index.validate_index(shard, 'Reader shard')
-        for field in ('files', 'failures'):
-            keys = [entry['key'] for entry in shard.get(field, [])]
-            if len(keys) != len(set(keys)):
-                raise ValueError('duplicate Reader shard ' + field)
-    # Do not mistake an index checkpoint not yet merged into the published
-    # sidecar for a completed update; report it separately.
-    merged = merge(canonical, shards, kind, set(extensions), shard_count)
-    entries = {entry['key']: entry for entry in canonical['files']}
-    merged_entries = {entry['key']: entry for entry in merged.get('files', [])}
-    # Keep each failure observation separately. Merging an old success with a
-    # newer failure can intentionally suppress one in legacy checkpoints; a
-    # diagnostic must not turn that suppression into proof of success.
+        _validate_index_keys(shard, 'Reader shard')
+
+
+def _checkpoint_failures(canonical, shards, shard_count):
+    # Keep each failure observation separately. A merge can intentionally
+    # suppress a newer failure alongside an old success in legacy checkpoints.
     failure_rows = defaultdict(list)
     for entry in canonical.get('failures', []):
         failure_rows[entry['key']].append(entry)
@@ -237,111 +242,168 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
         for entry in shard.get('failures', []):
             if reader_stream_index.shard_for(entry['key'], shard_count) == number:
                 failure_rows[entry['key']].append(entry)
+    return failure_rows
+
+
+def _classify_route(item, route, entry, failure_rows, route_modes):
+    key = item['key']
+    failure_current = any(failure.get('source_revision') == item['revision']
+                          for failure in failure_rows.get(key, []))
+    row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current}
+    if route is None:
+        row['state'] = 'not_mapped'
+    elif (not isinstance(route, dict) or route.get('s') != 2
+          or route.get('m') not in route_modes or not _matches_route(entry, route)):
+        row['state'] = 'route_or_index_mismatch'
+    elif not isinstance(entry.get('source_revision'), str) or not REV.fullmatch(entry['source_revision']):
+        row['state'] = 'source_identity_unknown'
+    elif entry['source_revision'] == item['revision']:
+        row['state'] = 'same_revision'
+        row['proof'] = 'same-pinned-revision-and-path'
+    else:
+        row['state'] = 'compare_source'
+        row['previous_revision'] = entry['source_revision']
+        row['previous_source_sha256'] = entry.get('source_sha256')
+    return row
+
+
+def _initial_rows(source, routes, entries, merged_entries, failure_rows, route_modes):
     rows, current_requests = {}, set()
     for item in source:
         key, route = item['key'], routes.get(item['key'])
         entry = entries.get(key)
         staged = merged_entries.get(key)
-        failure_current = any(failure.get('source_revision') == item['revision']
-                              for failure in failure_rows.get(key, []))
-        row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current}
-        if route is None:
-            row['state'] = 'not_mapped'
-        elif (not isinstance(route, dict) or route.get('s') != 2
-              or route.get('m') not in route_modes or not _matches_route(entry, route)):
-            row['state'] = 'route_or_index_mismatch'
-        elif not isinstance(entry.get('source_revision'), str) or not REV.fullmatch(entry['source_revision']):
-            row['state'] = 'source_identity_unknown'
-        elif entry['source_revision'] == item['revision']:
-            row['state'] = 'same_revision'
-            row['proof'] = 'same-pinned-revision-and-path'
-        else:
-            row['state'] = 'compare_source'
-            row['previous_revision'] = entry['source_revision']
-            row['previous_source_sha256'] = entry.get('source_sha256')
+        row = _classify_route(item, route, entry, failure_rows, route_modes)
+        if row['state'] == 'compare_source':
             current_requests.add((item['repo'], item['revision'], item['path']))
         if staged and staged != entry:
             row['pending_shard_checkpoint'] = True
         rows[key] = row
+    return rows, current_requests
+
+
+def _compare_current_source(item, row, current, old_requests):
+    value = current.get((item['repo'], item['revision'], item['path']))
+    if value is None:
+        row['state'] = 'source_identity_unknown'
+        return
+    lfs = _lfs_identity(value)
+    old_sha = row.get('previous_source_sha256')
+    if lfs and isinstance(old_sha, str) and SHA.fullmatch(old_sha):
+        row['state'] = 'content_unchanged' if lfs == old_sha else 'content_changed'
+        row['proof'] = 'current-lfs-sha256'
+        if row['state'] == 'content_changed':
+            row['current_source_sha256'] = lfs
+    elif not lfs and _blob_identity(value):
+        old_requests.add((item['repo'], row['previous_revision'], item['path']))
+    else:
+        row['state'] = 'source_identity_unknown'
+
+
+def _compare_source_blobs(row, before, after):
+    before_blob, after_blob = _blob_identity(before), _blob_identity(after)
+    old_lfs = _lfs_identity(before)
+    old_sha = row.get('previous_source_sha256')
+    if old_lfs and isinstance(old_sha, str) and SHA.fullmatch(old_sha) and old_lfs != old_sha:
+        row['state'] = 'source_identity_unknown'
+    elif before_blob and after_blob:
+        # Equal Git blobs prove equal stored bytes, including LFS pointers.
+        # Different blobs prove content drift for two ordinary files only.
+        if before_blob == after_blob:
+            row['state'] = 'content_unchanged'
+        elif not old_lfs and not _lfs_identity(after):
+            row['state'] = 'content_changed'
+        else:
+            row['state'] = 'source_identity_unknown'
+        if row['state'] != 'source_identity_unknown':
+            row['proof'] = 'exact-revision-git-blobs'
+            if row['state'] == 'content_changed':
+                row.update(previous_git_blob=before_blob, current_git_blob=after_blob)
+    else:
+        row['state'] = 'source_identity_unknown'
+
+
+def _compare_source_revisions(api, source, rows, current_requests):
     current = _metadata(api, current_requests)
     old_requests = set()
     for item in source:
         row = rows[item['key']]
-        if row['state'] != 'compare_source':
-            continue
-        value = current.get((item['repo'], item['revision'], item['path']))
-        if value is None:
-            row['state'] = 'source_identity_unknown'
-            continue
-        lfs = _lfs_identity(value)
-        old_sha = row.get('previous_source_sha256')
-        if lfs and isinstance(old_sha, str) and SHA.fullmatch(old_sha):
-            row['state'] = 'content_unchanged' if lfs == old_sha else 'content_changed'
-            row['proof'] = 'current-lfs-sha256'
-            if row['state'] == 'content_changed':
-                row['current_source_sha256'] = lfs
-        elif not lfs and _blob_identity(value):
-            old_requests.add((item['repo'], row['previous_revision'], item['path']))
-        else:
-            row['state'] = 'source_identity_unknown'
+        if row['state'] == 'compare_source':
+            _compare_current_source(item, row, current, old_requests)
     old = _metadata(api, old_requests)
     for item in source:
         row = rows[item['key']]
-        if row['state'] != 'compare_source':
-            continue
-        before = old.get((item['repo'], row['previous_revision'], item['path']))
-        after = current.get((item['repo'], item['revision'], item['path']))
-        before_blob, after_blob = _blob_identity(before), _blob_identity(after)
-        # An LFS pointer is a Git blob, not file bytes. Only compare ordinary
-        # files by Git blob identity; switching LFS/ordinary stays unknown.
-        old_lfs = _lfs_identity(before)
-        old_sha = row.get('previous_source_sha256')
-        if old_lfs and isinstance(old_sha, str) and SHA.fullmatch(old_sha) and old_lfs != old_sha:
-            row['state'] = 'source_identity_unknown'
-        elif before_blob and after_blob:
-            # Equal Git blob IDs prove equal stored bytes, including an LFS
-            # pointer. A differing old/new blob proves content drift only
-            # when both are ordinary files; format switches remain unknown.
-            if before_blob == after_blob:
-                row['state'] = 'content_unchanged'
-            elif not old_lfs and not _lfs_identity(after):
-                row['state'] = 'content_changed'
-            else:
-                row['state'] = 'source_identity_unknown'
-            if row['state'] != 'source_identity_unknown':
-                row['proof'] = 'exact-revision-git-blobs'
-                if row['state'] == 'content_changed':
-                    row.update(previous_git_blob=before_blob, current_git_blob=after_blob)
-        else:
-            row['state'] = 'source_identity_unknown'
+        if row['state'] == 'compare_source':
+            before = old.get((item['repo'], row['previous_revision'], item['path']))
+            after = current.get((item['repo'], item['revision'], item['path']))
+            _compare_source_blobs(row, before, after)
+
+
+def _classify_chm_profile(row, entry, route, failure_rows, include_profile_upgrades):
+    manifest = entry.get('manifest')
+    chapter = (route.get('cb', route.get('b')), route.get('c', route.get('p')))
+    if not manifest or chapter != (READER_BUCKET, manifest):
+        row['state'] = 'route_or_index_mismatch'
+    elif (not include_profile_upgrades or entry.get('fallback') or entry.get('object') or route.get('f')
+          or not isinstance(entry.get('source_sha256'), str)
+          or not SHA.fullmatch(entry['source_sha256'])):
+        row['profile_upgrade_deferred'] = True
+    else:
+        row['state'] = 'profile_outdated'
+        row['previous_source_sha256'] = entry['source_sha256']
+        row['previous_manifest'] = manifest
+        row['previous_profile'] = entry['profile']
+        # A revision bump does not retry a failed conversion on the same bytes.
+        row['recorded_failure'] |= any(f.get('profile') == CHM_PROFILE for f in failure_rows.get(row['key'], []))
+
+
+def classify_indexed(records, routes, canonical, shards, api, *, extensions, kind, route_modes, shard_count=8,
+                     merge=reader_stream_index.merge_shards, include_profile_upgrades=True):
+    """Compare exact source bytes without treating repository commits as content."""
+    source = [value for value in records.values() if value['extension'] in extensions]
+    _validate_checkpoints(canonical, shards, kind, shard_count)
+    # Report an unmerged index checkpoint separately from the published sidecar.
+    merged = merge(canonical, shards, kind, set(extensions), shard_count)
+    entries = {entry['key']: entry for entry in canonical['files']}
+    merged_entries = {entry['key']: entry for entry in merged.get('files', [])}
+    failure_rows = _checkpoint_failures(canonical, shards, shard_count)
+    rows, current_requests = _initial_rows(source, routes, entries, merged_entries, failure_rows, route_modes)
+    _compare_source_revisions(api, source, rows, current_requests)
     for item in source:
         row = rows[item['key']]
         if (item['extension'] != 'chm' or row['state'] not in {'same_revision', 'content_unchanged'}
                 or not chm_profile_upgrade(entries[item['key']].get('profile'))):
             continue
         entry, route = entries[item['key']], routes[item['key']]
-        manifest = entry.get('manifest')
-        chapter = (route.get('cb', route.get('b')), route.get('c', route.get('p')))
-        if not manifest or chapter != (READER_BUCKET, manifest):
-            row['state'] = 'route_or_index_mismatch'
-        elif (not include_profile_upgrades or entry.get('fallback') or entry.get('object') or route.get('f')
-              or not isinstance(entry.get('source_sha256'), str)
-              or not SHA.fullmatch(entry['source_sha256'])):
-            row['profile_upgrade_deferred'] = True
-        else:
-            row['state'] = 'profile_outdated'
-            row['previous_source_sha256'] = entry['source_sha256']
-            row['previous_manifest'] = manifest
-            row['previous_profile'] = entry['profile']
-            # An unrelated dataset revision bump cannot retry the failed rule
-            # on the same bytes. A genuinely changed source is a new input.
-            row['recorded_failure'] |= any(f.get('profile') == CHM_PROFILE for f in failure_rows.get(item['key'], []))
+        _classify_chm_profile(row, entry, route, failure_rows, include_profile_upgrades)
     return rows
 
 
 def classify_epub(records, routes, canonical, shards, api):
     return classify_indexed(records, routes, canonical, shards, api, extensions={'epub'},
                             kind='ebook-chapter-stream-index', route_modes={'e'})
+
+
+def _count_source_states(items, routes, checked_rows, extension, checked_extensions):
+    counts = Counter()
+    for item in items:
+        route = routes.get(item['key'])
+        if extension in checked_extensions:
+            row = checked_rows[item['key']]
+            counts[row['state']] += 1
+            if row.get('recorded_failure'):
+                counts['recorded_failure_current'] += 1
+            if row.get('pending_shard_checkpoint'):
+                counts['pending_shard_checkpoint'] += 1
+            if row.get('profile_upgrade_deferred'):
+                counts['profile_upgrade_deferred'] += 1
+        elif route is None:
+            counts['not_mapped'] += 1
+        elif not isinstance(route, dict) or route.get('s') != 2:
+            counts['route_unverified'] += 1
+        else:
+            counts['mapped_content_not_checked'] += 1
+    return counts
 
 
 def summarize(records: dict, routes: dict, checked_rows: dict, *, threshold: int = 10,
@@ -355,25 +417,7 @@ def summarize(records: dict, routes: dict, checked_rows: dict, *, threshold: int
     output = []
     for extension in sorted(EXTENSIONS):
         family, workflow, _mode = EXTENSIONS[extension]
-        counts = Counter()
-        for item in grouped[extension]:
-            route = routes.get(item['key'])
-            if extension in checked_extensions:
-                row = checked_rows[item['key']]
-                state = row['state']
-                counts[state] += 1
-                if row.get('recorded_failure'):
-                    counts['recorded_failure_current'] += 1
-                if row.get('pending_shard_checkpoint'):
-                    counts['pending_shard_checkpoint'] += 1
-                if row.get('profile_upgrade_deferred'):
-                    counts['profile_upgrade_deferred'] += 1
-            elif route is None:
-                counts['not_mapped'] += 1
-            elif not isinstance(route, dict) or route.get('s') != 2:
-                counts['route_unverified'] += 1
-            else:
-                counts['mapped_content_not_checked'] += 1
+        counts = _count_source_states(grouped[extension], routes, checked_rows, extension, checked_extensions)
         actionable = counts['not_mapped'] + counts['content_changed'] + counts['profile_outdated']
         unverified = counts['source_identity_unknown'] + counts['route_or_index_mismatch'] + counts['route_unverified']
         verified = (extension in checked_extensions and unverified == 0
@@ -397,6 +441,204 @@ def summarize(records: dict, routes: dict, checked_rows: dict, *, threshold: int
     return output
 
 
+def _read_shards(fs, root, template='index-{number:02d}.json'):
+    shards = []
+    for number in range(8):
+        value = matrix.read_json(fs, READER_BUCKET, root + '/' + template.format(number=number))
+        if value:
+            shards.append((number, value))
+    return shards
+
+
+def _inspect_ebooks(fs, api, records, routes, checked, checked_extensions, include_profile_upgrades):
+    indexes, shards = {}, {}
+    for extension in ('mobi', 'azw3', 'fb2', 'chm'):
+        root = f'chapters/ebook/{extension}'
+        index = matrix.read_json(fs, READER_BUCKET, root + '/index.json')
+        if not index:
+            continue
+        parts = _read_shards(fs, root)
+        checked.update(classify_indexed(records, routes, index, parts, api, extensions={extension},
+                                        kind='ebook-chapter-stream-index', route_modes={'e'},
+                                        include_profile_upgrades=include_profile_upgrades))
+        checked_extensions.add(extension)
+        indexes[extension] = index
+        shards[extension] = dict(parts)
+    return indexes, shards
+
+
+def _inspect_images(fs, api, records, routes, checked, checked_extensions):
+    root = 'pages/image'
+    canonical = matrix.read_json(fs, READER_BUCKET, root + '/index-v2.json')
+    shards = _read_shards(fs, root, 'index-v2-{number:02d}.json')
+    if not canonical or not canonical.get('files'):
+        raise ValueError('canonical Reader image index is missing or empty')
+    extensions = set(FAMILIES['image'][0])
+
+    def merge_images(before, parts, _kind, _extensions, count):
+        return finalize_image_index.merge(before, parts, count)
+
+    checked.update(classify_indexed(records, routes, canonical, shards, api, extensions=extensions,
+                                    kind='image-stream-index', route_modes={'i', 'f'}, merge=merge_images))
+    checked_extensions.update(extensions)
+    return canonical, shards
+
+
+def _inspect_media(fs, api, records, routes, checked, checked_extensions):
+    indexes, shards = {}, {}
+    for media_kind in ('audio', 'video', 'swf'):
+        root = f'media/{media_kind}'
+        index = matrix.read_json(fs, READER_BUCKET, root + '/index.json')
+        # A missing required index leaves these formats unverified.
+        if not index:
+            continue
+        extensions = {ext for ext in FAMILIES['media'][0]
+                      if (reader_assets.bucket_conversion_contract('', '', ext) or (None, None))[1] == media_kind}
+        parts = _read_shards(fs, root)
+        checked.update(classify_indexed(records, routes, index, parts, api, extensions=extensions,
+                                        kind='media-stream-index', route_modes={'a', 'v', 'f'}))
+        checked_extensions.update(extensions)
+        indexes[media_kind] = index
+        shards[media_kind] = dict(parts)
+    return indexes, shards
+
+
+def _inspect_documents(fs, api, records, routes, checked, checked_extensions):
+    indexes = {}
+    for family, prefix, kind, mode in (
+            ('spreadsheet', 'documents/spreadsheet', 'spreadsheet-html-stream-index', 'h'),
+            ('static-pdf', 'documents/pdf', 'static-pdf-stream-index', 'p')):
+        for extension in FAMILIES[family][0]:
+            path = f'{prefix}/{extension}/index.json'
+            index = matrix.read_json(fs, READER_BUCKET, path)
+            if index:
+                checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
+                                                kind=kind, route_modes={mode}))
+                checked_extensions.add(extension)
+                indexes[path] = index
+    return indexes
+
+
+def _inspect_web(fs, api, records, routes, checked, checked_extensions):
+    indexes = {}
+    for extension in FAMILIES['web'][0]:
+        path = f'documents/web/{extension}/index.json'
+        index = matrix.read_json(fs, READER_BUCKET, path)
+        if index:
+            checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
+                                            kind='web-document-stream-index', route_modes={'h'}))
+            checked_extensions.add(extension)
+            indexes[path] = index
+    return indexes
+
+
+def _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_extensions,
+                         include_profile_upgrades):
+    ebooks, ebook_shards = _inspect_ebooks(fs, api, records, routes, checked, checked_extensions,
+                                          include_profile_upgrades)
+    office_extensions = set(FAMILIES['office-chapters'][0])
+    checked.update(classify_indexed(records, routes, canonical, [], api, extensions=office_extensions,
+                                    kind='ebook-chapter-stream-index', route_modes={'e'}))
+    checked_extensions.update(office_extensions)
+    image, image_shards = _inspect_images(fs, api, records, routes, checked, checked_extensions)
+    media, media_shards = _inspect_media(fs, api, records, routes, checked, checked_extensions)
+    documents = _inspect_documents(fs, api, records, routes, checked, checked_extensions)
+    text = matrix.read_json(fs, READER_BUCKET, 'documents/text/index.json')
+    if text:
+        extensions = set(FAMILIES['text'][0])
+        checked.update(classify_indexed(records, routes, text, [], api, extensions=extensions,
+                                        kind='text-stream-index', route_modes={'t', 'k'}))
+        checked_extensions.update(extensions)
+    web = _inspect_web(fs, api, records, routes, checked, checked_extensions)
+    return {'ebooks': ebooks, 'ebook_shards': ebook_shards, 'image': image, 'image_shards': image_shards,
+            'media': media, 'media_shards': media_shards, 'documents': documents, 'text': text, 'web': web}
+
+
+def _check_shards(fs, root, shards, message, template='index-{number:02d}.json'):
+    for number in range(8):
+        latest = matrix.read_json(fs, READER_BUCKET, root + '/' + template.format(number=number))
+        if latest != shards.get(number, {}):
+            raise ValueError(message)
+
+
+def _check_all_indexes(fs, captured):
+    for extension, expected in captured['ebooks'].items():
+        root = f'chapters/ebook/{extension}'
+        if matrix.read_json(fs, READER_BUCKET, root + '/index.json') != expected:
+            raise ValueError('Reader ebook index changed during backlog inspection')
+        _check_shards(fs, root, captured['ebook_shards'][extension],
+                      'Reader ebook shard changed during backlog inspection')
+    for path, expected in captured['documents'].items():
+        if matrix.read_json(fs, READER_BUCKET, path) != expected:
+            raise ValueError('Reader document index changed during backlog inspection')
+    if matrix.read_json(fs, READER_BUCKET, 'documents/text/index.json') != captured['text']:
+        raise ValueError('Reader text index changed during backlog inspection')
+    if matrix.read_json(fs, READER_BUCKET, 'pages/image/index-v2.json') != captured['image']:
+        raise ValueError('Reader image canonical index changed during backlog inspection')
+    _check_shards(fs, 'pages/image', dict(captured['image_shards']),
+                  'Reader image shard changed during backlog inspection', 'index-v2-{number:02d}.json')
+    for kind, expected in captured['media'].items():
+        root = f'media/{kind}'
+        if matrix.read_json(fs, READER_BUCKET, root + '/index.json') != expected:
+            raise ValueError('Reader media canonical index changed during backlog inspection')
+        _check_shards(fs, root, captured['media_shards'][kind],
+                      'Reader media shard changed during backlog inspection')
+    for path, expected in captured['web'].items():
+        if matrix.read_json(fs, READER_BUCKET, path) != expected:
+            raise ValueError('Web source index changed during backlog inspection')
+
+
+def _check_source_heads(api, revisions, message):
+    for repo, expected in sorted(revisions.items()):
+        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', timeout=30))
+        if getattr(info, 'sha', None) != expected:
+            raise ValueError(message + repo)
+
+
+def _observe_reader_consumer(hub, client, surface, reader_pointer, message):
+    receipt = publication.observe_consumer(hub, surface, client)
+    if receipt.get('generation') != reader_pointer['generation'] or receipt.get('projection_verified') is not True:
+        raise ValueError(message)
+    return receipt
+
+
+def _reader_consumer_receipts(hub, client, reader_pointer):
+    receipts = {}
+    for surface in ('pages', 'hf'):
+        receipt = _observe_reader_consumer(hub, client, surface, reader_pointer,
+                                           'Reader consumer differs from the pinned projection')
+        receipts[surface] = {'generation': receipt['generation'], 'projection_verified': True}
+    return receipts
+
+
+def _check_reader_consumers(hub, client, reader_pointer, message):
+    for surface in ('pages', 'hf'):
+        _observe_reader_consumer(hub, client, surface, reader_pointer, message)
+
+
+def _check_inspection_roots(hub, pointer_raw, manifest_raw, reader_pointer, fs, canonical, shards):
+    if hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
+        raise ValueError('search pointer changed during backlog inspection')
+    generation = search_publication_pointer.decode_pointer(pointer_raw)['desired']
+    if hub.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw:
+        raise ValueError('search manifest changed during backlog inspection')
+    if publication.current(hub)[0] != reader_pointer:
+        raise ValueError('Reader pointer changed during backlog inspection')
+    root = 'chapters/ebook/epub'
+    if matrix.read_json(fs, READER_BUCKET, root + '/index.json') != canonical:
+        raise ValueError('EPUB canonical index changed during backlog inspection')
+    _check_shards(fs, root, dict(shards), 'EPUB shard index changed during backlog inspection')
+
+
+def _epub_backlog_details(epub, search_generation, reader_generation):
+    return {'version': 1, 'kind': 'reader-epub-content-backlog',
+            'search_generation': search_generation, 'reader_generation': reader_generation,
+            'rows': [row for row in sorted(epub.values(), key=lambda row: row['key'])
+                     if row['state'] in {'content_changed', 'not_mapped', 'source_identity_unknown', 'route_or_index_mismatch'}
+                     or row.get('pending_shard_checkpoint') or row.get('recorded_failure')],
+            'remote_writes': 0, 'publication_ready': False}
+
+
 def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.observe_consumers,
             get=search_daily.bounded_get, scope='all', details_out=None, include_profile_upgrades=True):
     """Return the legacy pair; optionally expose the accepted full capture.
@@ -409,10 +651,7 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
         raise ValueError('invalid Reader backlog inspection scope')
     pointer_raw, manifest_raw, corpus, revisions, _observed = capture_search(hub, observe=observe_search, get=get)
     records = source_records(corpus, revisions)
-    for repo, expected in sorted(revisions.items()):
-        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', timeout=30))
-        if getattr(info, 'sha', None) != expected:
-            raise ValueError('published source revision is not the current dataset head: ' + repo)
+    _check_source_heads(api, revisions, 'published source revision is not the current dataset head: ')
     reader_pointer, catalog = publication.current(hub)
     if reader_pointer is None or not catalog.get('base_sidecar'):
         raise ValueError('Reader has no pinned v3 sidecar')
@@ -424,168 +663,25 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
     base = publication.pinned_base(hub, catalog, {})
     projection = publication.project_sidecar(base, catalog)
     routes = projection['f']
-    receipts = {}
-    for surface in ('pages', 'hf'):
-        receipt = publication.observe_consumer(hub, surface, client)
-        if receipt.get('generation') != reader_pointer['generation'] or receipt.get('projection_verified') is not True:
-            raise ValueError('Reader consumer differs from the pinned projection')
-        receipts[surface] = {'generation': receipt['generation'], 'projection_verified': True}
+    receipts = _reader_consumer_receipts(hub, client, reader_pointer)
     root = 'chapters/ebook/epub'
     canonical = matrix.read_json(fs, READER_BUCKET, root + '/index.json')
-    shards = []
-    for number in range(8):
-        value = matrix.read_json(fs, READER_BUCKET, f'{root}/index-{number:02d}.json')
-        if value:
-            shards.append((number, value))
+    shards = _read_shards(fs, root)
     epub = classify_epub(records, routes, canonical, shards, api)
     checked = dict(epub)
     checked_extensions = {'epub'}
-    image_root = None
-    image_canonical, image_shards = None, []
-    media_indexes, media_shards, document_indexes, web_indexes = {}, {}, {}, {}
-    extra_ebook_indexes, extra_ebook_shards = {}, {}
-    text_path, text_index = None, None
+    captured = None
     if scope == 'all':
-        extra_ebook_indexes, extra_ebook_shards = {}, {}
-        for extension in ('mobi', 'azw3', 'fb2', 'chm'):
-            ebook_root = f'chapters/ebook/{extension}'
-            index = matrix.read_json(fs, READER_BUCKET, ebook_root + '/index.json')
-            if not index:
-                continue
-            parts = []
-            for number in range(8):
-                value = matrix.read_json(fs, READER_BUCKET, f'{ebook_root}/index-{number:02d}.json')
-                if value:
-                    parts.append((number, value))
-            checked.update(classify_indexed(records, routes, index, parts, api, extensions={extension},
-                                            kind='ebook-chapter-stream-index', route_modes={'e'},
-                                            include_profile_upgrades=include_profile_upgrades))
-            checked_extensions.add(extension)
-            extra_ebook_indexes[extension] = index
-            extra_ebook_shards[extension] = dict(parts)
-        office_extensions = set(FAMILIES['office-chapters'][0])
-        checked.update(classify_indexed(records, routes, canonical, [], api, extensions=office_extensions,
-                                        kind='ebook-chapter-stream-index', route_modes={'e'}))
-        checked_extensions.update(office_extensions)
-        image_root = 'pages/image'
-        image_canonical = matrix.read_json(fs, READER_BUCKET, image_root + '/index-v2.json')
-        image_shards = []
-        for number in range(8):
-            value = matrix.read_json(fs, READER_BUCKET, f'{image_root}/index-v2-{number:02d}.json')
-            if value:
-                image_shards.append((number, value))
-        if not image_canonical or not image_canonical.get('files'):
-            raise ValueError('canonical Reader image index is missing or empty')
-        image_extensions = set(FAMILIES['image'][0])
-        def merge_images(before, parts, _kind, _extensions, count):
-            return finalize_image_index.merge(before, parts, count)
-        checked.update(classify_indexed(records, routes, image_canonical, image_shards, api,
-                                        extensions=image_extensions, kind='image-stream-index',
-                                        route_modes={'i', 'f'}, merge=merge_images))
-        checked_extensions.update(image_extensions)
-        media_indexes = {}
-        media_shards = {}
-        for media_kind in ('audio', 'video', 'swf'):
-            media_root = f'media/{media_kind}'
-            index = matrix.read_json(fs, READER_BUCKET, media_root + '/index.json')
-            # A missing required index cannot be mistaken for a completed empty
-            # inventory. Keep those formats unverified rather than auto-triggering.
-            if not index:
-                continue
-            extensions = {ext for ext in FAMILIES['media'][0]
-                          if (reader_assets.bucket_conversion_contract('', '', ext) or (None, None))[1] == media_kind}
-            parts = []
-            for number in range(8):
-                value = matrix.read_json(fs, READER_BUCKET, f'{media_root}/index-{number:02d}.json')
-                if value:
-                    parts.append((number, value))
-            checked.update(classify_indexed(records, routes, index, parts, api, extensions=extensions,
-                                            kind='media-stream-index', route_modes={'a', 'v', 'f'}))
-            checked_extensions.update(extensions)
-            media_indexes[media_kind] = index
-            media_shards[media_kind] = dict(parts)
-        document_indexes = {}
-        for family, prefix, index_kind, route_mode in (
-                ('spreadsheet', 'documents/spreadsheet', 'spreadsheet-html-stream-index', 'h'),
-                ('static-pdf', 'documents/pdf', 'static-pdf-stream-index', 'p')):
-            for extension in FAMILIES[family][0]:
-                path = f'{prefix}/{extension}/index.json'
-                index = matrix.read_json(fs, READER_BUCKET, path)
-                if index:
-                    checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
-                                                    kind=index_kind, route_modes={route_mode}))
-                    checked_extensions.add(extension)
-                    document_indexes[path] = index
-        text_path = 'documents/text/index.json'
-        text_index = matrix.read_json(fs, READER_BUCKET, text_path)
-        if text_index:
-            text_extensions = set(FAMILIES['text'][0])
-            checked.update(classify_indexed(records, routes, text_index, [], api, extensions=text_extensions,
-                                            kind='text-stream-index', route_modes={'t', 'k'}))
-            checked_extensions.update(text_extensions)
-        web_indexes = {}
-        for extension in FAMILIES['web'][0]:
-            path = f'documents/web/{extension}/index.json'
-            index = matrix.read_json(fs, READER_BUCKET, path)
-            if index:
-                checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
-                                                kind='web-document-stream-index', route_modes={'h'}))
-                checked_extensions.add(extension)
-                web_indexes[path] = index
+        captured = _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_extensions,
+                                        include_profile_upgrades)
     summaries = summarize(records, routes, checked, threshold=threshold, checked_extensions=checked_extensions)
     # Fail closed if the exact shared inputs changed. This is a point-in-time
     # observation only: it cannot fence independent writers or ABA changes.
-    if hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
-        raise ValueError('search pointer changed during backlog inspection')
-    if hub.read_bytes(SEARCH_BUCKET, f"generations/{search_publication_pointer.decode_pointer(pointer_raw)['desired']}/manifest.json") != manifest_raw:
-        raise ValueError('search manifest changed during backlog inspection')
-    if publication.current(hub)[0] != reader_pointer:
-        raise ValueError('Reader pointer changed during backlog inspection')
-    if matrix.read_json(fs, READER_BUCKET, root + '/index.json') != canonical:
-        raise ValueError('EPUB canonical index changed during backlog inspection')
-    for number in range(8):
-        latest = matrix.read_json(fs, READER_BUCKET, f'{root}/index-{number:02d}.json')
-        if latest != dict(shards).get(number, {}):
-            raise ValueError('EPUB shard index changed during backlog inspection')
-    for extension, expected in extra_ebook_indexes.items():
-        ebook_root = f'chapters/ebook/{extension}'
-        if matrix.read_json(fs, READER_BUCKET, ebook_root + '/index.json') != expected:
-            raise ValueError('Reader ebook index changed during backlog inspection')
-        for number in range(8):
-            latest = matrix.read_json(fs, READER_BUCKET, f'{ebook_root}/index-{number:02d}.json')
-            if latest != extra_ebook_shards[extension].get(number, {}):
-                raise ValueError('Reader ebook shard changed during backlog inspection')
-    for path, expected in document_indexes.items():
-        if matrix.read_json(fs, READER_BUCKET, path) != expected:
-            raise ValueError('Reader document index changed during backlog inspection')
+    _check_inspection_roots(hub, pointer_raw, manifest_raw, reader_pointer, fs, canonical, shards)
     if scope == 'all':
-        if matrix.read_json(fs, READER_BUCKET, text_path) != text_index:
-            raise ValueError('Reader text index changed during backlog inspection')
-        if matrix.read_json(fs, READER_BUCKET, image_root + '/index-v2.json') != image_canonical:
-            raise ValueError('Reader image canonical index changed during backlog inspection')
-        for number in range(8):
-            latest = matrix.read_json(fs, READER_BUCKET, f'{image_root}/index-v2-{number:02d}.json')
-            if latest != dict(image_shards).get(number, {}):
-                raise ValueError('Reader image shard changed during backlog inspection')
-    for media_kind, expected in media_indexes.items():
-        media_root = f'media/{media_kind}'
-        if matrix.read_json(fs, READER_BUCKET, media_root + '/index.json') != expected:
-            raise ValueError('Reader media canonical index changed during backlog inspection')
-        for number in range(8):
-            latest = matrix.read_json(fs, READER_BUCKET, f'{media_root}/index-{number:02d}.json')
-            if latest != media_shards[media_kind].get(number, {}):
-                raise ValueError('Reader media shard changed during backlog inspection')
-    for path, expected in web_indexes.items():
-        if matrix.read_json(fs, READER_BUCKET, path) != expected:
-            raise ValueError('Web source index changed during backlog inspection')
-    for repo, expected in sorted(revisions.items()):
-        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', timeout=30))
-        if getattr(info, 'sha', None) != expected:
-            raise ValueError('dataset head changed during backlog inspection: ' + repo)
-    for surface in ('pages', 'hf'):
-        receipt = publication.observe_consumer(hub, surface, client)
-        if receipt.get('generation') != reader_pointer['generation'] or receipt.get('projection_verified') is not True:
-            raise ValueError('Reader consumer changed during backlog inspection')
+        _check_all_indexes(fs, captured)
+    _check_source_heads(api, revisions, 'dataset head changed during backlog inspection: ')
+    _check_reader_consumers(hub, client, reader_pointer, 'Reader consumer changed during backlog inspection')
     if publication.current(hub)[0] != reader_pointer or hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
         raise ValueError('Reader or search pointer changed at final acceptance')
     summary = {'version': 1, 'kind': 'reader-format-backlog',
@@ -598,12 +694,7 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
                          if scope == 'epub' else
                          'published search and pinned Reader projection; exact source content checked for indexed ebooks, office, images, media, text, web, spreadsheets and static PDFs; '
                          'HTML/Markdown dependencies may change independently and are not checked')}
-    details = {'version': 1, 'kind': 'reader-epub-content-backlog',
-               'search_generation': summary['search_generation'], 'reader_generation': summary['reader_generation'],
-               'rows': [row for row in sorted(epub.values(), key=lambda x: x['key'])
-                        if row['state'] in {'content_changed', 'not_mapped', 'source_identity_unknown', 'route_or_index_mismatch'}
-                        or row.get('pending_shard_checkpoint') or row.get('recorded_failure')],
-               'remote_writes': 0, 'publication_ready': False}
+    details = _epub_backlog_details(epub, summary['search_generation'], summary['reader_generation'])
     if details_out is not None:
         details_out.update(corpus=corpus, source_revisions=revisions, records=all_records, rows=checked)
     return summary, details

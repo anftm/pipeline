@@ -82,17 +82,52 @@ class ReadOnlyStore:
         return True
 
 
+def _github_token(repo):
+    try:
+        from .reader_gc_credentials import token_for
+    except ImportError:
+        from reader_gc_credentials import token_for
+    return token_for(repo)
+
+
+def _github_headers(token):
+    return {'Authorization': 'Bearer ' + token,
+            'Accept': 'application/vnd.github+json', 'User-Agent': 'chm-subset-readonly-preflight'}
+
+
+def _github_fallback_allowed(status, fallback, token, fallback_used, attempt):
+    return status == 401 and fallback and token != fallback and not fallback_used and attempt < 2
+
+
+def _github_fetch_page(url, repo, token, fallback, fallback_used):
+    for attempt in range(3):
+        try:
+            response = httpx.get(url, headers=_github_headers(token), timeout=60, follow_redirects=False)
+            status = response.status_code
+            if status == 200:
+                return response, token, fallback_used
+            if _github_fallback_allowed(status, fallback, token, fallback_used, attempt):
+                # A stored per-repository credential may have expired. Only
+                # retry this read with the separately configured read token;
+                # success still requires the full original fence checks.
+                token = fallback
+                fallback_used = True
+                continue
+            if status not in {408, 429, 500, 502, 503, 504} or attempt == 2:
+                raise RuntimeError('producer GitHub GET failed for ' + repo + ': HTTP ' + str(status))
+        except httpx.TransportError as error:
+            if attempt == 2:
+                raise RuntimeError('producer GitHub GET transport failed for ' + repo) from error
+        time.sleep(2 ** attempt)
+
+
 def github_get(endpoint):
     """GET-only producer observation; log repository and status, never secrets."""
     parts = endpoint.split('/')
     if len(parts) < 4 or parts[0] != 'repos':
         raise ValueError('invalid producer-fence GitHub endpoint')
     repo = '/'.join(parts[1:3])
-    try:
-        from .reader_gc_credentials import token_for
-    except ImportError:
-        from reader_gc_credentials import token_for
-    token = token_for(repo)
+    token = _github_token(repo)
     fallback = os.environ.get('GH_TOKEN', '')
     fallback_used = False
     url = 'https://api.github.com/' + endpoint
@@ -100,27 +135,7 @@ def github_get(endpoint):
     while url:
         if not url.startswith('https://api.github.com/'):
             raise RuntimeError('unexpected GitHub pagination endpoint')
-        for attempt in range(3):
-            try:
-                response = httpx.get(url, headers={'Authorization': 'Bearer ' + token,
-                    'Accept': 'application/vnd.github+json', 'User-Agent': 'chm-subset-readonly-preflight'},
-                    timeout=60, follow_redirects=False)
-                status = response.status_code
-                if status == 200:
-                    break
-                if status == 401 and fallback and token != fallback and not fallback_used and attempt < 2:
-                    # A stored per-repository credential may have expired. Only
-                    # retry this read with the separately configured read token;
-                    # success still requires the full original fence checks.
-                    token = fallback
-                    fallback_used = True
-                    continue
-                if status not in {408, 429, 500, 502, 503, 504} or attempt == 2:
-                    raise RuntimeError('producer GitHub GET failed for ' + repo + ': HTTP ' + str(status))
-            except httpx.TransportError as error:
-                if attempt == 2:
-                    raise RuntimeError('producer GitHub GET transport failed for ' + repo) from error
-            time.sleep(2 ** attempt)
+        response, token, fallback_used = _github_fetch_page(url, repo, token, fallback, fallback_used)
         pages.append(response.json())
         url = response.links.get('next', {}).get('url')
     return pages
@@ -184,35 +199,43 @@ def verify_selected_manifests(store, rows, selected, plan, progress, updates):
     return subset.verify_manifest_bytes(checklist, dict(values))
 
 
-def check(store, fence, client, rows, classification_raw):
+def _load_classification(classification_raw):
     if digest(classification_raw) != CLASSIFICATION_SHA:
         raise ValueError('saved subset classification SHA differs')
     classification = json.loads(classification_raw)
     if (classification.get('old_plan_sha256') != PLAN_SHA or classification.get('maintenance_id') != OWNER
             or classification.get('deletion_authorized') is not False):
         raise ValueError('saved subset classification identity differs')
+    return classification
+
+
+def _select_targets(classification, rows):
     indexed = {row['path']: row for row in rows}
     selected = sorted((indexed[item['path']] for item in classification['targets']
                        if item['category'] == 'mapped-with-saved-evidence'), key=lambda item: item['path'])
     withheld = sorted((indexed[item['path']] for item in classification['targets']
                        if item['category'] in {'needs-independent-review', 'withheld-oversize'}),
                       key=lambda item: item['path'])
-    progress_raw, maintenance_raw, retention_raw, progress = _identity(store)
-    partition = subset.verify_exact_partition(rows, progress['batches'], selected, withheld)
-    if (partition['old_receipts'], partition['selected'], partition['withheld']) != (600, 352, 20):
-        raise ValueError('saved subset partition is not exact')
+    return selected, withheld
+
+
+def _load_plan_state(store, rows, progress, retention_raw):
     plan, _, updates, plan_sha = journal.load_plan(store, rows)
     if plan_sha != PLAN_SHA or plan['overrides'][RETENTION] != retention_raw:
         raise ValueError('original plan or retention root differs')
     if len(plan.get('rollback_aliases', {})) != 5:
         raise ValueError('original plan must contain all five rollback aliases')
     journal.verify_initial_chapter_evidence(plan, updates, progress)
-    before = fence.check()
+    return plan, updates
+
+
+def _verify_live_controls(store, plan, updates):
     safety.verify_live_chm_controls(store, plan)
     safety.verify_live_processing_controls(store, updates)
     safety.verify_retired_rollback_aliases(store, plan)
-    sites = safety.observe_planned_projection(store, client, plan)
-    manifest_validation = verify_selected_manifests(store, rows, selected, plan, progress, updates)
+
+
+def _observe_targets(store, rows, progress, selected, withheld):
     # A fresh GET of every exact target binds the old 600 receipts and checks
     # the complete bytes of the 352 candidates plus 20 retained objects. Bucket
     # availability is independently checked for each missing object by the
@@ -229,6 +252,10 @@ def check(store, fence, client, rows, classification_raw):
     expected_counts = {'old-verified-absent': 600, 'unsubmitted-present': 352, 'withheld-present': 20}
     if {key: value['objects'] for key, value in target_observations['counts'].items()} != expected_counts:
         raise ValueError('exact 600/352/20 target observations differ')
+    return target_observations
+
+
+def _verify_withheld(store, withheld):
     retained = []
     for row in withheld:
         raw = store.read_bytes(row['bucket'], row['path'])
@@ -239,14 +266,33 @@ def check(store, fence, client, rows, classification_raw):
         if siblings != {row['path']}:
             raise ValueError('withheld EPUB parent has changed siblings: ' + root)
         retained.append({'path': row['path'], 'bytes': len(raw), 'sha256': digest(raw)})
-    after_sites = safety.observe_planned_projection(store, client, plan)
+    return retained
+
+
+def _verify_projection_stable(sites, after_sites):
     for site in ('hf', 'pages'):
         for field in ('surface', 'generation', 'catalog_sha256'):
             if sites[site].get(field) != after_sites[site].get(field):
                 raise ValueError('Reader projection changed during preflight: ' + site)
-    safety.verify_live_chm_controls(store, plan)
-    safety.verify_live_processing_controls(store, updates)
-    safety.verify_retired_rollback_aliases(store, plan)
+
+
+def check(store, fence, client, rows, classification_raw):
+    classification = _load_classification(classification_raw)
+    selected, withheld = _select_targets(classification, rows)
+    progress_raw, maintenance_raw, retention_raw, progress = _identity(store)
+    partition = subset.verify_exact_partition(rows, progress['batches'], selected, withheld)
+    if (partition['old_receipts'], partition['selected'], partition['withheld']) != (600, 352, 20):
+        raise ValueError('saved subset partition is not exact')
+    plan, updates = _load_plan_state(store, rows, progress, retention_raw)
+    before = fence.check()
+    _verify_live_controls(store, plan, updates)
+    sites = safety.observe_planned_projection(store, client, plan)
+    manifest_validation = verify_selected_manifests(store, rows, selected, plan, progress, updates)
+    target_observations = _observe_targets(store, rows, progress, selected, withheld)
+    retained = _verify_withheld(store, withheld)
+    after_sites = safety.observe_planned_projection(store, client, plan)
+    _verify_projection_stable(sites, after_sites)
+    _verify_live_controls(store, plan, updates)
     after = fence.check()
     store.assert_buckets_available()
     end = _identity(store)

@@ -50,21 +50,24 @@ def check_deleted_names(observe):
     return {'repositories': results, 'absence_is_isolation_proof': False}
 
 
-def check_central(api):
-    """Check central identity and all selected workflows/runs, GET only."""
-    fence = GitHubProducerFence(api)
-    identity = fence.single('repos/' + CENTRAL)
-    if identity.get('id') != CENTRAL_ID or identity.get('full_name') != CENTRAL:
-        raise RuntimeError('central producer repository identity differs')
-    workflow_pages = api('repos/' + CENTRAL + '/actions/workflows?per_page=100')
-    if not isinstance(workflow_pages, list) or not workflow_pages:
+def _workflow_inventory(api):
+    pages = api('repos/' + CENTRAL + '/actions/workflows?per_page=100')
+    if not isinstance(pages, list) or not pages:
         raise RuntimeError('central workflow inventory unavailable')
-    workflows = [w for page in workflow_pages for w in page['workflows'] if producer_path(w['path'])]
+    workflows = [w for page in pages for w in page['workflows'] if producer_path(w['path'])]
     if not any(w['path'].endswith('/pdf-account-worker.yml') for w in workflows):
         raise RuntimeError('central producer workflow inventory is incomplete')
+    return workflows
+
+
+def _paused_workflows(workflows):
     enabled = [w['path'] for w in workflows if w['state'] == 'active']
     if enabled:
         raise RuntimeError('central producers are not paused: ' + ', '.join(enabled))
+    return enabled
+
+
+def _residual_runs(api, fence):
     residual = []
     for status in ('in_progress', 'queued', 'pending', 'waiting', 'requested'):
         pages = api(f'repos/{CENTRAL}/actions/runs?status={status}&per_page=100')
@@ -74,6 +77,18 @@ def check_central(api):
             if run['status'] not in {'queued', 'pending'}:
                 raise RuntimeError('central producers have not drained')
             residual.append(fence.isolated_residual(CENTRAL, run, central=True))
+    return residual
+
+
+def check_central(api):
+    """Check central identity and all selected workflows/runs, GET only."""
+    fence = GitHubProducerFence(api)
+    identity = fence.single('repos/' + CENTRAL)
+    if identity.get('id') != CENTRAL_ID or identity.get('full_name') != CENTRAL:
+        raise RuntimeError('central producer repository identity differs')
+    workflows = _workflow_inventory(api)
+    enabled = _paused_workflows(workflows)
+    residual = _residual_runs(api, fence)
     return {'repository': CENTRAL, 'repository_id': CENTRAL_ID,
             'workflow_count': len(workflows), 'enabled_workflows': enabled,
             'isolated_residual_runs': residual}

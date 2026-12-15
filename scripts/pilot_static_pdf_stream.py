@@ -103,19 +103,26 @@ def handled(index: dict, key: str, revision: str, extension: str, *, retry_failu
                for entry in entries if isinstance(entry, dict))
 
 
+def reusable_entry(item, failure_keys, extension):
+    return (isinstance(item, dict) and item.get('key') not in failure_keys
+            and item.get('bucket') == BUCKET and item.get('mode') == 'pdf'
+            and item.get('object') and item.get('manifest') and item.get('sha256')
+            and (extension != 'pptx' or item.get('conversion_profile') == office_symbol_fonts.PROFILE))
+
+
+def reusable_index(index: dict, extension: str) -> dict:
+    failure_keys = {item.get('key') for item in index.get('failures', []) if isinstance(item, dict)}
+    # A failure or profile upgrade must not be hidden by an older good result.
+    files = [item for item in index.get('files', []) if reusable_entry(item, failure_keys, extension)]
+    return {**index, 'files': files}
+
+
 def pending_sources(records: list[dict], index: dict, extension: str, token: str | None,
                     *, retry_failures: bool = False) -> tuple[list[dict], set[str]]:
     """Reuse only matching-profile successful conversions with identical pinned LFS bytes."""
     pending = [item for item in records if not handled(
         index, item['key'], item['revision'], extension, retry_failures=retry_failures)]
-    failure_keys = {item.get('key') for item in index.get('failures', []) if isinstance(item, dict)}
-    # A failure or profile upgrade must not be hidden by an older good result.
-    reuse = {**index, 'files': [item for item in index.get('files', [])
-        if (isinstance(item, dict) and item.get('key') not in failure_keys
-            and item.get('bucket') == BUCKET and item.get('mode') == 'pdf'
-            and item.get('object') and item.get('manifest') and item.get('sha256')
-            and (extension != 'pptx' or item.get('conversion_profile') == office_symbol_fonts.PROFILE))]}
-    unchanged = unchanged_sources(pending, reuse, token)
+    unchanged = unchanged_sources(pending, reusable_index(index, extension), token)
     return [item for item in pending if item['key'] not in unchanged], unchanged
 
 
@@ -202,6 +209,104 @@ def build(item: dict, work: Path, token: str | None) -> tuple[dict, dict[str, st
     return entry, {object_path: str(output), manifest_path: str(manifest), **extra_uploads}
 
 
+def planned_indexes(selected, bucket, token):
+    planned = {}
+    for item in selected:
+        category = f"documents/pdf/{item['extension']}"
+        if category not in planned:
+            planned[category] = existing_index(bucket, token, category)
+    return planned
+
+
+def candidates_for_extension(selected, extension):
+    return [{**item, 'key': f"{item['repo']}\0{item['path']}"}
+            for item in selected if item['extension'] == extension]
+
+
+def pending_categories(selected, planned, bucket, token, retry_failures):
+    pending_keys, reused = set(), set()
+    for extension in sorted({item['extension'] for item in selected}):
+        candidates = candidates_for_extension(selected, extension)
+        pending, unchanged = pending_sources(candidates, planned[f'documents/pdf/{extension}'], extension, token,
+                                             retry_failures=retry_failures)
+        pending_keys.update(item['key'] for item in pending)
+        reused.update(unchanged)
+    return pending_keys, reused
+
+
+def record_failure(failures, item, key, attempted_at, error):
+    failures[key] = {"key": key, "repo": item["repo"], "path": item["path"],
+                     "extension": item["extension"], "source_revision": item["revision"],
+                     **({'conversion_profile': office_symbol_fonts.PROFILE} if item['extension'] == 'pptx' else {}),
+                     "checkpointed_at": attempted_at,
+                     "error": f"{type(error).__name__}: {error}"[:1000]}
+    print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
+
+
+def remember_uploads(owned, files):
+    for remote, local in files.items():
+        if remote in owned and stream_file_hash(Path(owned[remote])) != stream_file_hash(Path(local)):
+            raise ValueError(f"conflicting static PDF outputs at one immutable path: {remote}")
+        owned[remote] = local
+
+
+def build_pending(selected, pending_keys, args, root, token, entries, failures, by_category, category_uploads):
+    attempted = 0
+    for number, item in enumerate(selected):
+        category = f"documents/pdf/{item['extension']}"
+        key = f"{item['repo']}\0{item['path']}"
+        if key not in pending_keys:
+            continue
+        # Count attempts, not just successes: repeated failures must not
+        # turn a bounded workflow dispatch into an unlimited batch.
+        if args.limit and attempted >= args.limit:
+            break
+        attempted += 1
+        attempted_at = datetime.now(timezone.utc).isoformat()
+        try:
+            entry, files = build(item, root / str(number), token)
+        except Exception as error:
+            record_failure(failures, item, key, attempted_at, error)
+            continue
+        entry['checkpointed_at'] = attempted_at
+        entries.append(entry); by_category.setdefault(category, []).append(entry)
+        owned = category_uploads.setdefault(category, {})
+        remember_uploads(owned, files)
+    return attempted
+
+
+def publish_entry(args, token, root, category, old, entries, uploads, number):
+    for field in ('files', 'failures'):
+        current = [item for item in old.get(field, []) if item.get('key') == entries['key']]
+        if any(item.get('checkpointed_at', '') > entries['checkpointed_at'] for item in current):
+            print(f"skipped stale static PDF result: {entries['key']}")
+            return old
+    object_path, manifest_path = entries.get('object'), entries.get('manifest')
+    owner = checkpoint_owner(category, entries)
+    owned_uploads = {remote: local for remote, local in uploads.items()
+                     if str(Path(remote).parent) == owner}
+    if object_path not in owned_uploads or manifest_path not in owned_uploads:
+        raise ValueError('static PDF source checkpoint is incomplete')
+    work = root / category.replace("/", "_") / str(number)
+    work.mkdir(parents=True, exist_ok=True)
+    return publish_checkpoint(args.bucket, f"{category}/index.json", old, [entries], [],
+                              owned_uploads, work, token, apply=args.apply,
+                              kind="static-pdf-stream-index")
+
+
+def publish_category(args, token, root, category, added, failures, uploads):
+    old = existing_index(args.bucket, token, category)
+    category_failures = [value for value in failures.values()
+                         if f"documents/pdf/{value['extension']}" == category]
+    for number, entry in enumerate(added):
+        old = publish_entry(args, token, root, category, old, entry, uploads, number)
+    if category_failures:
+        work = root / category.replace("/", "_") / 'failures'
+        work.mkdir(parents=True, exist_ok=True)
+        publish_checkpoint(args.bucket, f"{category}/index.json", old, [], category_failures,
+                           {}, work, token, apply=args.apply, kind="static-pdf-stream-index")
+
+
 def main() -> int:
     args = parse_args()
     if args.limit < 0:
@@ -215,84 +320,20 @@ def main() -> int:
     entries, failures = [], {}
     with tempfile.TemporaryDirectory(prefix="reader-static-pdf-") as directory:
         root = Path(directory)
-        by_category, category_uploads, planned = {}, {}, {}
-        # Read each format checkpoint and compare source identities before
-        # converting. A repository-only commit must not regenerate different
-        # PDF bytes under an existing source-addressed immutable object path.
-        for item in selected:
-            category = f"documents/pdf/{item['extension']}"
-            if category not in planned:
-                planned[category] = existing_index(args.bucket, token, category)
-        pending_keys, reused = set(), set()
-        for ext in sorted({item['extension'] for item in selected}):
-            candidates = [{**item, 'key': f"{item['repo']}\0{item['path']}"}
-                          for item in selected if item['extension'] == ext]
-            pending, unchanged = pending_sources(candidates, planned[f'documents/pdf/{ext}'], ext, token,
-                                                 retry_failures=args.retry_failures)
-            pending_keys.update(item['key'] for item in pending)
-            reused.update(unchanged)
+        by_category, category_uploads = {}, {}
+        planned = planned_indexes(selected, args.bucket, token)
+        pending_keys, reused = pending_categories(selected, planned, args.bucket, token, args.retry_failures)
         print(f"unchanged_by_source_sha={len(reused)} pending={len(pending_keys)}", flush=True)
-        attempted = 0
-        for number, item in enumerate(selected):
-            category = f"documents/pdf/{item['extension']}"
-            key = f"{item['repo']}\0{item['path']}"
-            if key not in pending_keys:
-                continue
-            # Count attempts, not just successes: repeated failures must not
-            # turn a bounded workflow dispatch into an unlimited batch.
-            if args.limit and attempted >= args.limit:
-                break
-            attempted += 1
-            attempted_at = datetime.now(timezone.utc).isoformat()
-            try:
-                entry, files = build(item, root / str(number), token)
-            except Exception as error:
-                failures[key] = {"key": key, "repo": item["repo"], "path": item["path"],
-                                  "extension": item["extension"], "source_revision": item["revision"],
-                                  **({'conversion_profile': office_symbol_fonts.PROFILE} if item['extension'] == 'pptx' else {}),
-                                  "checkpointed_at": attempted_at,
-                                  "error": f"{type(error).__name__}: {error}"[:1000]}
-                print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
-                continue
-            entry['checkpointed_at'] = attempted_at
-            entries.append(entry); by_category.setdefault(category, []).append(entry)
-            owned = category_uploads.setdefault(category, {})
-            for remote, local in files.items():
-                if remote in owned and stream_file_hash(Path(owned[remote])) != stream_file_hash(Path(local)):
-                    raise ValueError(f"conflicting static PDF outputs at one immutable path: {remote}")
-                owned[remote] = local
+        attempted = build_pending(selected, pending_keys, args, root, token, entries, failures,
+                                  by_category, category_uploads)
         for failure in failures.values():
             by_category.setdefault(f"documents/pdf/{failure['extension']}", [])
         if not entries and not failures:
             print("no pending static PDF sources")
             return 0
         for category, added in by_category.items():
-            old = existing_index(args.bucket, token, category)
-            category_failures = [v for v in failures.values() if f"documents/pdf/{v['extension']}" == category]
-            # Each source has its own immutable processing record and exact
-            # checkpoint. Reuse verified uploads for a shared source root.
-            for number, entry in enumerate(added):
-                current = [item for field in ('files', 'failures') for item in old.get(field, [])
-                           if item.get('key') == entry['key']]
-                if any(item.get('checkpointed_at', '') > entry['checkpointed_at'] for item in current):
-                    print(f"skipped stale static PDF result: {entry['key']}")
-                    continue
-                object_path, manifest_path = entry.get('object'), entry.get('manifest')
-                owner = checkpoint_owner(category, entry)
-                uploads = {remote: local for remote, local in category_uploads.get(category, {}).items()
-                           if str(Path(remote).parent) == owner}
-                if object_path not in uploads or manifest_path not in uploads:
-                    raise ValueError('static PDF source checkpoint is incomplete')
-                work = root / category.replace("/", "_") / str(number)
-                work.mkdir(parents=True, exist_ok=True)
-                old = publish_checkpoint(args.bucket, f"{category}/index.json", old, [entry], [],
-                                         uploads, work, token, apply=args.apply,
-                                         kind="static-pdf-stream-index")
-            if category_failures:
-                work = root / category.replace("/", "_") / 'failures'
-                work.mkdir(parents=True, exist_ok=True)
-                publish_checkpoint(args.bucket, f"{category}/index.json", old, [], category_failures,
-                                   {}, work, token, apply=args.apply, kind="static-pdf-stream-index")
+            publish_category(args, token, root, category, added, failures,
+                             category_uploads.get(category, {}))
         print(f"attempted={attempted} processed={len(entries)} failures={len(failures)} "
               f"objects={sum(len(files) for files in category_uploads.values())} apply={args.apply}")
         if args.strict and failures:

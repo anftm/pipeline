@@ -77,8 +77,7 @@ def _space_loaded(current: tx.Current, *, api, hub, get) -> dict:
     return {'runtime_revision': state.raw['sha'], 'receipt': json.loads(receipt)}
 
 
-def prepare(store, *, session, api, hub, get, expected_revision: str, operation_id: str, created_at: str,
-            rollback: bool = False) -> tx.Current:
+def _load_ready_transaction(store, *, rollback: bool) -> tx.Current:
     current = tx.load(store)
     allowed = {'applying', 'verified', 'rolling-back'} if rollback else {'applying'}
     if current is None or current.record['state'] not in allowed or current.record['pending'] is not None:
@@ -86,6 +85,10 @@ def prepare(store, *, session, api, hub, get, expected_revision: str, operation_
     tx.audit_history(store, current)
     if not rollback and current.record['observed']['space']['generation'] != current.record['candidate']:
         raise ValueError('Space has not been durably observed on the candidate')
+    return current
+
+
+def _observe_prepare_parent(current, *, rollback, session, api, hub, get, expected_revision):
     if _main(session) != expected_revision:
         raise ValueError('Pages main differs from requested revision')
     deploy.assert_idle(session)
@@ -98,12 +101,25 @@ def prepare(store, *, session, api, hub, get, expected_revision: str, operation_
     receipts.observe('pages', observed, manifest, get=get)
     if rollback:
         adoption.validate_generation(hub, parent)
+    return parent
+
+
+def _verify_prepare_parent(current, parent, *, rollback, session, api, hub, get, expected_revision):
     if _main(session) != expected_revision:
         raise ValueError('Pages main changed during intent preparation')
     defaults.observe_pages(parent, session=session)
     deploy.assert_idle(session)
     if not rollback:
         _space_loaded(current, api=api, hub=hub, get=get)
+
+
+def prepare(store, *, session, api, hub, get, expected_revision: str, operation_id: str, created_at: str,
+            rollback: bool = False) -> tx.Current:
+    current = _load_ready_transaction(store, rollback=rollback)
+    parent = _observe_prepare_parent(current, rollback=rollback, session=session, api=api, hub=hub, get=get,
+                                     expected_revision=expected_revision)
+    _verify_prepare_parent(current, parent, rollback=rollback, session=session, api=api, hub=hub, get=get,
+                           expected_revision=expected_revision)
     return tx.start_site(store, current, site='pages', operation_id=operation_id,
                          expected_revision=expected_revision, created_at=created_at, rollback=rollback)
 
@@ -197,64 +213,88 @@ def abandon_unclaimed_apply(store, *, session, api, hub, get, operation_id: str)
             'sequence': result.record['sequence'], 'external_writers_verified': False}
 
 
-def recover_superseded_apply(store, *, session, api, hub, get, operation_id: str,
-                             successor_revision: str, successor_run_id: int, inspect_only: bool = False) -> dict:
-    """Recover a claimed, successful Pages apply superseded by a parent deployment.
+_SUPERSESSION_RUN_IDENTITY = ('id', 'head_sha', 'head_branch', 'path', 'display_title', 'event',
+                              'status', 'conclusion', 'run_attempt', 'created_at')
 
-    Both exact runs must be terminal and immutable; actual deployed bytes and
-    defaults must independently agree with the parent before the journal CAS.
-    Queue checks are not a global fence: all external writers must be coordinated.
-    """
-    current, pending = _pending(store, operation_id)
+
+def _validate_supersession_request(pending: dict, successor_revision: str, successor_run_id: int) -> None:
     if (pending['operation'] != 'apply' or not pending.get('write_claim')
             or not REV.fullmatch(successor_revision) or type(successor_run_id) is not int
             or successor_run_id <= 0 or successor_revision == pending['expected_revision']):
         raise ValueError('exact claimed apply and distinct successor required')
-    def inspect():
-        original = deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
-                                       expected_sha=pending['expected_revision'])
-        if not original or original.get('status') != 'completed' or original.get('conclusion') != 'success':
-            raise ValueError('original exact Pages apply is not terminal success')
-        response = session.get(f'{deploy.BASE}/actions/runs/{successor_run_id}', timeout=20)
-        response.raise_for_status(); successor = response.json()
-        if (not isinstance(successor, dict) or successor.get('id') != successor_run_id
-                or successor.get('head_sha') != successor_revision or successor.get('head_branch') != 'main'
-                or successor.get('event') != 'push' or successor.get('run_attempt') != 1
-                or successor.get('path', '').split('@', 1)[0] != '.github/workflows/static.yml'
-                or successor.get('status') != 'completed' or successor.get('conclusion') != 'success'
-                or deploy._timestamp(successor.get('created_at')) <= deploy._timestamp(original.get('created_at'))):
-            raise ValueError('successor is not an exact later successful Pages push deployment')
-        if _main(session) != successor_revision:
-            raise ValueError('Pages main differs from reviewed successor')
-        deploy.assert_idle(session)
-        return original, successor
-    def deployment(run):
-        response = session.get(f"{deploy.BASE}/contents/.github/workflows/static.yml",
-                               params={'ref': run['head_sha']}, timeout=20)
-        response.raise_for_status(); metadata = response.json()
-        if not isinstance(metadata, dict) or metadata.get('sha') not in SUPERSESSION_WORKFLOW_BLOBS:
-            raise ValueError('Pages workflow topology has not been reviewed')
-        response = session.get(f"{deploy.BASE}/actions/runs/{run['id']}/attempts/1/jobs",
-                               params={'per_page': 100}, timeout=20)
-        response.raise_for_status(); body = response.json()
-        if (not isinstance(body, dict) or not isinstance(body.get('jobs'), list)
-                or body.get('total_count') != len(body['jobs']) or getattr(response, 'links', {}).get('next')):
-            raise ValueError('Pages deployment jobs are incomplete')
-        jobs = [j for j in body['jobs'] if j.get('name') == 'deploy']
-        if len(jobs) != 1 or jobs[0].get('status') != 'completed' or jobs[0].get('conclusion') != 'success':
-            raise ValueError('Pages deployment job did not succeed')
-        steps = [s for s in jobs[0].get('steps', []) if s.get('name') == 'Deploy to GitHub Pages']
-        if len(steps) != 1 or steps[0].get('conclusion') != 'success':
-            raise ValueError('Pages deploy step did not succeed')
-        start, end = steps[0].get('started_at'), steps[0].get('completed_at')
-        if deploy._timestamp(start) > deploy._timestamp(end):
-            raise ValueError('Pages deploy times are invalid')
-        return {'job_id': jobs[0]['id'], 'started_at': start, 'completed_at': end,
-                'workflow_blob': metadata['sha']}
-    original, successor = inspect()
-    original_deploy, successor_deploy = deployment(original), deployment(successor)
-    if deploy._timestamp(original_deploy['completed_at']) >= deploy._timestamp(successor_deploy['started_at']):
-        raise ValueError('Pages deployment order is not established')
+
+
+def _valid_succession(successor, original: dict, successor_run_id: int, successor_revision: str) -> bool:
+    return (isinstance(successor, dict) and successor.get('id') == successor_run_id
+            and successor.get('head_sha') == successor_revision and successor.get('head_branch') == 'main'
+            and successor.get('event') == 'push' and successor.get('run_attempt') == 1
+            and successor.get('path', '').split('@', 1)[0] == '.github/workflows/static.yml'
+            and successor.get('status') == 'completed' and successor.get('conclusion') == 'success'
+            and deploy._timestamp(successor.get('created_at')) > deploy._timestamp(original.get('created_at')))
+
+
+def _inspect_supersession(*, session, operation_id: str, pending: dict,
+                          successor_revision: str, successor_run_id: int) -> tuple[dict, dict]:
+    original = deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                                   expected_sha=pending['expected_revision'])
+    if not original or original.get('status') != 'completed' or original.get('conclusion') != 'success':
+        raise ValueError('original exact Pages apply is not terminal success')
+    response = session.get(f'{deploy.BASE}/actions/runs/{successor_run_id}', timeout=20)
+    response.raise_for_status(); successor = response.json()
+    if not _valid_succession(successor, original, successor_run_id, successor_revision):
+        raise ValueError('successor is not an exact later successful Pages push deployment')
+    if _main(session) != successor_revision:
+        raise ValueError('Pages main differs from reviewed successor')
+    deploy.assert_idle(session)
+    return original, successor
+
+
+def _deployment_metadata(session, run: dict) -> dict:
+    response = session.get(f"{deploy.BASE}/contents/.github/workflows/static.yml",
+                           params={'ref': run['head_sha']}, timeout=20)
+    response.raise_for_status(); metadata = response.json()
+    if not isinstance(metadata, dict) or metadata.get('sha') not in SUPERSESSION_WORKFLOW_BLOBS:
+        raise ValueError('Pages workflow topology has not been reviewed')
+    return metadata
+
+
+def _deployment_jobs(session, run: dict) -> list:
+    response = session.get(f"{deploy.BASE}/actions/runs/{run['id']}/attempts/1/jobs",
+                           params={'per_page': 100}, timeout=20)
+    response.raise_for_status(); body = response.json()
+    if (not isinstance(body, dict) or not isinstance(body.get('jobs'), list)
+            or body.get('total_count') != len(body['jobs']) or getattr(response, 'links', {}).get('next')):
+        raise ValueError('Pages deployment jobs are incomplete')
+    return body['jobs']
+
+
+def _deployment_job(jobs: list) -> dict:
+    jobs = [j for j in jobs if j.get('name') == 'deploy']
+    if len(jobs) != 1 or jobs[0].get('status') != 'completed' or jobs[0].get('conclusion') != 'success':
+        raise ValueError('Pages deployment job did not succeed')
+    return jobs[0]
+
+
+def _deployment_step(job: dict) -> dict:
+    steps = [s for s in job.get('steps', []) if s.get('name') == 'Deploy to GitHub Pages']
+    if len(steps) != 1 or steps[0].get('conclusion') != 'success':
+        raise ValueError('Pages deploy step did not succeed')
+    return steps[0]
+
+
+def _deployment_evidence(session, run: dict) -> dict:
+    metadata = _deployment_metadata(session, run)
+    jobs = _deployment_jobs(session, run)
+    job = _deployment_job(jobs)
+    step = _deployment_step(job)
+    start, end = step.get('started_at'), step.get('completed_at')
+    if deploy._timestamp(start) > deploy._timestamp(end):
+        raise ValueError('Pages deploy times are invalid')
+    return {'job_id': job['id'], 'started_at': start, 'completed_at': end,
+            'workflow_blob': metadata['sha']}
+
+
+def _observe_supersession_parent(current, *, store, hub, get, session, api):
     parent = current.record['parent_pointer']['desired']
     default_before = defaults.observe_pages(parent, session=session)
     manifest = adoption.validate_generation(hub, parent)
@@ -265,19 +305,23 @@ def recover_superseded_apply(store, *, session, api, hub, get, operation_id: str
     default_after = defaults.observe_pages(parent, session=session)
     tx._check_default(default_before, site='pages', generation=parent)
     tx._check_default(default_after, site='pages', generation=parent)
-    later_original, later_successor = inspect()
-    if deployment(later_original) != original_deploy or deployment(later_successor) != successor_deploy:
-        raise ValueError('Pages deployment evidence changed during recovery')
+    return parent, actual, space_observation, default_before, default_after
+
+
+def _canonical_supersession_evidence(current, pending: dict, operation_id: str,
+                                     original: dict, original_deploy: dict, successor: dict, successor_deploy: dict,
+                                     space_observation: dict, default_before: bytes, default_after: bytes,
+                                     actual: bytes) -> tuple[bytes, dict]:
     # The exact parent receipt is immutable and linked from the journal; embed
     # the run/job evidence in its existing extensible details field.
     evidence = json.loads(actual)
-    identity = ('id', 'head_sha', 'head_branch', 'path', 'display_title', 'event',
-                'status', 'conclusion', 'run_attempt', 'created_at')
     evidence['details']['supersession_recovery'] = {
         'operation': operation_id, 'write_claim': pending['write_claim'],
         'transaction': current.record['transition'], 'observed_head': current.head['record'],
-        'original_run': {k: original.get(k) for k in identity}, 'original_deploy': original_deploy,
-        'successor_run': {k: successor.get(k) for k in identity}, 'successor_deploy': successor_deploy,
+        'original_run': {k: original.get(k) for k in _SUPERSESSION_RUN_IDENTITY},
+        'original_deploy': original_deploy,
+        'successor_run': {k: successor.get(k) for k in _SUPERSESSION_RUN_IDENTITY},
+        'successor_deploy': successor_deploy,
         'space_observation': space_observation,
         'pages_default_before': json.loads(default_before), 'pages_default_after': json.loads(default_after),
         'external_writers_verified': False}
@@ -285,16 +329,51 @@ def recover_superseded_apply(store, *, session, api, hub, get, operation_id: str
         from . import search_snapshot
     except ImportError:
         import search_snapshot
-    actual = search_snapshot.canonical(evidence)
-    if (any(original.get(k) != later_original.get(k) for k in identity)
-            or any(successor.get(k) != later_successor.get(k) for k in identity)):
+    canonical = search_snapshot.canonical(evidence)
+    return canonical, evidence['details']['supersession_recovery']
+
+
+def _run_identity_changed(original: dict, later: dict) -> bool:
+    return any(original.get(k) != later.get(k) for k in _SUPERSESSION_RUN_IDENTITY)
+
+
+def recover_superseded_apply(store, *, session, api, hub, get, operation_id: str,
+                             successor_revision: str, successor_run_id: int, inspect_only: bool = False) -> dict:
+    """Recover a claimed, successful Pages apply superseded by a parent deployment.
+
+    Both exact runs must be terminal and immutable; actual deployed bytes and
+    defaults must independently agree with the parent before the journal CAS.
+    Queue checks are not a global fence: all external writers must be coordinated.
+    """
+    current, pending = _pending(store, operation_id)
+    _validate_supersession_request(pending, successor_revision, successor_run_id)
+    original, successor = _inspect_supersession(session=session, operation_id=operation_id, pending=pending,
+                                                successor_revision=successor_revision,
+                                                successor_run_id=successor_run_id)
+    original_deploy = _deployment_evidence(session, original)
+    successor_deploy = _deployment_evidence(session, successor)
+    if deploy._timestamp(original_deploy['completed_at']) >= deploy._timestamp(successor_deploy['started_at']):
+        raise ValueError('Pages deployment order is not established')
+    parent, actual, space_observation, default_before, default_after = _observe_supersession_parent(
+        current, store=store, hub=hub, get=get, session=session, api=api)
+    later_original, later_successor = _inspect_supersession(
+        session=session, operation_id=operation_id, pending=pending,
+        successor_revision=successor_revision, successor_run_id=successor_run_id)
+    if (_deployment_evidence(session, later_original) != original_deploy
+            or _deployment_evidence(session, later_successor) != successor_deploy):
+        raise ValueError('Pages deployment evidence changed during recovery')
+    actual, recovery_evidence = _canonical_supersession_evidence(
+        current, pending, operation_id, original, original_deploy, successor, successor_deploy,
+        space_observation, default_before, default_after, actual)
+    if (_run_identity_changed(original, later_original)
+            or _run_identity_changed(successor, later_successor)):
         raise ValueError('Pages run identity changed during recovery')
     active = tx.load(store)
     if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
         raise ValueError('journal changed during supersession recovery')
     if inspect_only:
         return {'kind': 'search-pages-supersession-preview', 'journal_advanced': False,
-                'generation': parent, 'evidence': evidence['details']['supersession_recovery']}
+                'generation': parent, 'evidence': recovery_evidence}
     result = tx.observe_failed_apply(store, current, site='pages', receipt=actual)
     return {'kind': 'search-pages-superseded-apply-observation', 'operation': operation_id,
             'original_run': original['id'], 'successor_run': successor_run_id,

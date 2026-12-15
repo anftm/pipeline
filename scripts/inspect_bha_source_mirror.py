@@ -28,6 +28,36 @@ MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_METADATA_FILES = 10000
 
 
+def _read_metadata_value(archive: tarfile.TarFile, member: tarfile.TarInfo):
+    source = archive.extractfile(member)
+    if source is None:
+        raise ValueError('unreadable metadata entry')
+    try:
+        return json.loads(source.read(MAX_METADATA_BYTES + 1))
+    finally:
+        source.close()
+
+
+def _metadata_files(value):
+    files = value.get('files') if isinstance(value, dict) else None
+    if files is None and isinstance(value, dict):
+        files = []
+    if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
+        raise ValueError('invalid metadata source list')
+    return files
+
+
+def _metadata_urls(value) -> set[str]:
+    urls = set()
+    for item in _metadata_files(value):
+        item = item.strip()
+        # Match the historical mirror's selection without contacting
+        # source URLs; local paths or non-HTTP metadata are ignored.
+        if item.startswith(('http://', 'https://')):
+            urls.add(item)
+    return urls
+
+
 def urls_in_snapshot(path: Path) -> set[str]:
     if path.stat().st_size > MAX_SNAPSHOT_BYTES:
         raise ValueError('parsed snapshot exceeds inspection limit')
@@ -42,60 +72,67 @@ def urls_in_snapshot(path: Path) -> set[str]:
             names.add(relative.as_posix()); count += 1
             if count > MAX_METADATA_FILES or member.size > MAX_METADATA_BYTES:
                 raise ValueError('parsed metadata exceeds inspection limits')
-            source = archive.extractfile(member)
-            if source is None:
-                raise ValueError('unreadable metadata entry')
-            try:
-                value = json.loads(source.read(MAX_METADATA_BYTES + 1))
-            finally:
-                source.close()
-            files = value.get('files') if isinstance(value, dict) else None
-            if files is None and isinstance(value, dict):
-                files = []
-            if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
-                raise ValueError('invalid metadata source list')
-            for item in files:
-                item = item.strip()
-                # Match the historical mirror's selection without contacting
-                # source URLs; local paths or non-HTTP metadata are ignored.
-                if item.startswith(('http://', 'https://')):
-                    urls.add(item)
+            urls.update(_metadata_urls(_read_metadata_value(archive, member)))
     if not count:
         raise ValueError('parsed snapshot has no source metadata')
     return urls
 
 
-def compare(archive_id: int, source_revision: str, dataset_revision: str, raw_manifest: bytes,
-            source_urls: set[str]) -> dict:
-    if not 0 <= archive_id <= 31:
-        raise ValueError('archive number must be between 0 and 31')
+def _validate_pinned_revisions(source_revision: str, dataset_revision: str) -> None:
     if any(not re.fullmatch(r'[0-9a-f]{40}', str(value or '')) for value in (source_revision, dataset_revision)):
         raise ValueError('source and mirror must both be pinned revisions')
+
+
+def _load_manifest(raw_manifest: bytes) -> dict:
     if not raw_manifest or len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise ValueError('source mirror manifest has invalid size')
     manifest = json.loads(raw_manifest)
     if (not isinstance(manifest, dict) or manifest.get('version') != 1
             or not isinstance(manifest.get('files'), dict)):
         raise ValueError('invalid BHA source mirror manifest')
+    return manifest
+
+
+def _validate_manifest_entry(entry) -> None:
+    if (not isinstance(entry, dict) or type(entry.get('archive_id')) is not int
+            or not 0 <= entry['archive_id'] <= 31 or type(entry.get('bytes')) is not int or entry['bytes'] <= 0
+            or not re.fullmatch(r'[0-9a-f]{64}', str(entry.get('sha256', '')))):
+        raise ValueError('invalid source mirror entry')
+
+
+def _validate_manifest_path(entry: dict) -> None:
+    path = entry.get('path')
+    if (not isinstance(path, str) or not path.startswith(f"archives{entry['archive_id']}/")
+            or any(part in {'', '.', '..'} for part in path.split('/')) or '\\' in path
+            or any(ord(char) < 32 for char in path)):
+        raise ValueError('invalid source mirror path')
+
+
+def _source_extensions(source_urls: set[str]) -> dict:
+    suffixes = (
+        PurePosixPath(urlparse(url).path).suffix.lower() or '(none)'
+        for url in source_urls
+    )
+    return dict(sorted(Counter(suffixes).items()))
+
+
+def compare(archive_id: int, source_revision: str, dataset_revision: str, raw_manifest: bytes,
+            source_urls: set[str]) -> dict:
+    if not 0 <= archive_id <= 31:
+        raise ValueError('archive number must be between 0 and 31')
+    _validate_pinned_revisions(source_revision, dataset_revision)
+    manifest = _load_manifest(raw_manifest)
     rows = manifest['files']
     for url in source_urls & rows.keys():
         entry = rows[url]
-        if (not isinstance(entry, dict) or type(entry.get('archive_id')) is not int
-                or not 0 <= entry['archive_id'] <= 31 or type(entry.get('bytes')) is not int or entry['bytes'] <= 0
-                or not re.fullmatch(r'[0-9a-f]{64}', str(entry.get('sha256', '')))):
-            raise ValueError('invalid source mirror entry')
-        path = entry.get('path')
-        if (not isinstance(path, str) or not path.startswith(f"archives{entry['archive_id']}/")
-                or any(part in {'', '.', '..'} for part in path.split('/')) or '\\' in path
-                or any(ord(char) < 32 for char in path)):
-            raise ValueError('invalid source mirror path')
+        _validate_manifest_entry(entry)
+        _validate_manifest_path(entry)
     missing = source_urls - rows.keys()
     return {'version': 1, 'kind': 'bha-source-mirror-readonly-report', 'archive': archive_id,
             'upstream_parsed_revision': source_revision, 'mirror_dataset_revision': dataset_revision,
             'mirror_manifest_sha256': hashlib.sha256(raw_manifest).hexdigest(), 'source_urls': len(source_urls),
             'matched_manifest_urls': len(source_urls) - len(missing), 'missing_manifest_urls': len(missing),
-            'source_extensions': dict(sorted(Counter(PurePosixPath(urlparse(url).path).suffix.lower() or '(none)'
-                                                     for url in source_urls).items())),
+            'source_extensions': _source_extensions(source_urls),
             'remote_writes': 0, 'mirror_requested': False,
             'scope': 'pinned parsed metadata and mirror manifest keys only; object bytes and later source changes not checked'}
 

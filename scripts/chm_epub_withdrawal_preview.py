@@ -46,6 +46,13 @@ def load_inventory(path: Path):
     if (data.get('kind') != 'chm-historical-epub-inventory' or not isinstance(rows, list)
             or len(rows) != 972 or data.get('object_count') != 972):
         raise ValueError('invalid reviewed CHM inventory')
+    _validate_inventory_targets(rows)
+    if sum(r['bytes'] for r in rows) != DATA_BYTES or data.get('logical_bytes') != DATA_BYTES:
+        raise ValueError('reviewed historical EPUB byte total changed')
+    return data
+
+
+def _validate_inventory_targets(rows):
     keys = set()
     for row in rows:
         if (not isinstance(row, dict) or row.get('bucket') != ASSETS
@@ -56,16 +63,55 @@ def load_inventory(path: Path):
                 or row['path'] in keys):
             raise ValueError('invalid or duplicate historical EPUB target')
         keys.add(row['path'])
-    if sum(r['bytes'] for r in rows) != DATA_BYTES or data.get('logical_bytes') != DATA_BYTES:
-        raise ValueError('reviewed historical EPUB byte total changed')
-    return data
+
+
+def _reviewed_targets(rows):
+    targets = {row['path'] for row in rows}
+    if len(targets) != len(rows) or any(not FALLBACK.fullmatch(path) for path in targets):
+        raise ValueError('invalid exact historical EPUB target set')
+    return targets
+
+
+def _consistent_chapter_mapping(entry):
+    manifest = entry.get('manifest')
+    match = MANIFEST.fullmatch(manifest) if isinstance(manifest, str) else None
+    return not (not match or entry.get('source_sha256') != match[1]
+                or entry.get('bucket') != ASSETS or entry.get('mode') != 'chapter-stream'
+                or entry.get('root') != manifest.rsplit('/', 1)[0]
+                or entry.get('search_index') != entry['root'] + '/epub-search-index.json.gz')
+
+
+def _reviewed_fallback(entry, targets, *, outside_error, object_error):
+    fallback = entry.get('fallback')
+    if fallback is not None:
+        if fallback not in targets or entry.get('object') not in (None, fallback):
+            raise ValueError(outside_error)
+    elif entry.get('object') is not None:
+        raise ValueError(object_error)
+    return fallback
+
+
+def _remove_fallback(entry):
+    for field in ('fallback', 'object', 'fallback_sha256', 'fallback_bytes', 'fallback_source_sha256'):
+        entry.pop(field, None)
+
+
+def _shard_fallback(entry, keys, canonical_keys, targets):
+    if not isinstance(entry, dict) or not isinstance(entry.get('key'), str):
+        raise ValueError('invalid shard entry')
+    key = entry['key']
+    if key in keys or key not in canonical_keys or not key.lower().endswith('.chm'):
+        raise ValueError('unexpected or duplicate CHM shard source')
+    keys.add(key)
+    if not _consistent_chapter_mapping(entry):
+        raise ValueError('invalid old shard chapter mapping')
+    return _reviewed_fallback(entry, targets, outside_error='shard fallback outside the reviewed inventory',
+                              object_error='shard object has no reviewed fallback')
 
 
 def preview_shards(indexes, canonical, rows):
     """Retire only reviewed EPUB fields in old shards, never their chapter data."""
-    targets = {row['path'] for row in rows}
-    if len(targets) != len(rows) or any(not FALLBACK.fullmatch(path) for path in targets):
-        raise ValueError('invalid exact historical EPUB target set')
+    targets = _reviewed_targets(rows)
     canonical_keys = {entry.get('key') for entry in canonical['files']}
     output, removed, changed_entries = {}, set(), 0
     for path, source in indexes.items():
@@ -76,69 +122,39 @@ def preview_shards(indexes, canonical, rows):
             raise ValueError('invalid CHM shard index')
         value, keys = copy.deepcopy(source), set()
         for entry in value['files']:
-            if not isinstance(entry, dict) or not isinstance(entry.get('key'), str):
-                raise ValueError('invalid shard entry')
-            key = entry['key']
-            if key in keys or key not in canonical_keys or not key.lower().endswith('.chm'):
-                raise ValueError('unexpected or duplicate CHM shard source')
-            keys.add(key)
-            manifest = entry.get('manifest')
-            match = MANIFEST.fullmatch(manifest) if isinstance(manifest, str) else None
-            if (not match or entry.get('source_sha256') != match[1]
-                    or entry.get('bucket') != ASSETS or entry.get('mode') != 'chapter-stream'
-                    or entry.get('root') != manifest.rsplit('/', 1)[0]
-                    or entry.get('search_index') != entry['root'] + '/epub-search-index.json.gz'):
-                raise ValueError('invalid old shard chapter mapping')
-            fallback = entry.get('fallback')
+            fallback = _shard_fallback(entry, keys, canonical_keys, targets)
             if fallback is not None:
-                if fallback not in targets or entry.get('object') not in (None, fallback):
-                    raise ValueError('shard fallback outside the reviewed inventory')
                 removed.add(fallback)
                 changed_entries += 1
-                for field in ('fallback', 'object', 'fallback_sha256', 'fallback_bytes', 'fallback_source_sha256'):
-                    entry.pop(field, None)
-            elif entry.get('object') is not None:
-                raise ValueError('shard object has no reviewed fallback')
+                _remove_fallback(entry)
         output[path] = value
     return {'indexes': output, 'entries_changed': changed_entries,
             'unique_fallbacks_removed': len(removed), 'remote_mutations': 0}
 
 
-def preview(index, sidecar, catalog, rows):
-    targets = {r['path'] for r in rows}
-    if len(targets) != len(rows) or any(not FALLBACK.fullmatch(p) for p in targets):
-        raise ValueError('invalid exact historical EPUB target set')
-    if (index.get('version') != 1 or index.get('kind') != 'ebook-chapter-stream-index'
-            or not isinstance(index.get('files'), list)
-            or sidecar.get('v') != 1 or not isinstance(sidecar.get('f'), dict)):
-        raise ValueError('unexpected CHM index or Reader sidecar schema')
-    updated_index, updated_sidecar = copy.deepcopy(index), copy.deepcopy(sidecar)
+def _withdraw_index_fallbacks(entries, targets):
     selected = {}
-    for entry in updated_index['files']:
+    for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get('key'), str):
             raise ValueError('invalid CHM index entry')
         key = entry['key']
         if key in selected or not key.lower().endswith('.chm'):
             raise ValueError('duplicated or non-CHM source')
-        manifest = entry.get('manifest')
-        match = MANIFEST.fullmatch(manifest) if isinstance(manifest, str) else None
-        if (not match or entry.get('source_sha256') != match[1]
-                or entry.get('bucket') != ASSETS or entry.get('mode') != 'chapter-stream'
-                or entry.get('root') != manifest.rsplit('/', 1)[0]
-                or entry.get('search_index') != entry['root'] + '/epub-search-index.json.gz'
+        if (not _consistent_chapter_mapping(entry)
                 or type(entry.get('chapter_count')) is not int or entry['chapter_count'] < 1):
             raise ValueError('CHM chapter mapping is incomplete or inconsistent')
-        fallback = entry.get('fallback')
+        fallback = _reviewed_fallback(entry, targets,
+                                      outside_error='CHM fallback is outside the exact reviewed inventory',
+                                      object_error='CHM object exists without a reviewed fallback')
         if fallback is not None:
-            if fallback not in targets or entry.get('object') not in (None, fallback):
-                raise ValueError('CHM fallback is outside the exact reviewed inventory')
-            for field in ('fallback', 'object', 'fallback_sha256', 'fallback_bytes', 'fallback_source_sha256'):
-                entry.pop(field, None)
-        elif entry.get('object') is not None:
-            raise ValueError('CHM object exists without a reviewed fallback')
+            _remove_fallback(entry)
         selected[key] = (entry, fallback)
+    return selected
+
+
+def _withdraw_sidecar_fallbacks(mappings, selected):
     for key, (entry, fallback) in selected.items():
-        mapping = updated_sidecar['f'].get(key)
+        mapping = mappings.get(key)
         if (not isinstance(mapping, dict) or mapping.get('m') != 'e' or mapping.get('s') != 2
                 or mapping.get('p') != entry['manifest'] or mapping.get('c') != entry['manifest']
                 or mapping.get('b') != ASSETS or mapping.get('cb') != ASSETS
@@ -148,16 +164,36 @@ def preview(index, sidecar, catalog, rows):
             mapping.pop('f')
             if mapping.get('fb') is not None:
                 raise ValueError('unexpected explicit fallback bucket')
-    for key, mapping in updated_sidecar['f'].items():
+
+
+def _verify_no_other_sidecar_fallbacks(mappings):
+    for mapping in mappings.values():
         if not isinstance(mapping, dict):
             raise ValueError('invalid Reader sidecar mapping')
         if any(isinstance(value, str) and value.startswith(PREFIX) for value in mapping.values()):
             raise ValueError('another sidecar mapping still names a historical CHM EPUB')
+
+
+def _verify_sidecar_reference_delta(sidecar, updated_sidecar, selected):
     before = {(r['bucket'], r['path']) for r in lifecycle.sidecar_references(sidecar)}
     after = {(r['bucket'], r['path']) for r in lifecycle.sidecar_references(updated_sidecar)}
     removed = {(ASSETS, fallback) for _, fallback in selected.values() if fallback is not None}
     if before - after != removed or after - before:
         raise ValueError('proposed sidecar changes references beyond CHM fallbacks')
+    return removed
+
+
+def preview(index, sidecar, catalog, rows):
+    targets = _reviewed_targets(rows)
+    if (index.get('version') != 1 or index.get('kind') != 'ebook-chapter-stream-index'
+            or not isinstance(index.get('files'), list)
+            or sidecar.get('v') != 1 or not isinstance(sidecar.get('f'), dict)):
+        raise ValueError('unexpected CHM index or Reader sidecar schema')
+    updated_index, updated_sidecar = copy.deepcopy(index), copy.deepcopy(sidecar)
+    selected = _withdraw_index_fallbacks(updated_index['files'], targets)
+    _withdraw_sidecar_fallbacks(updated_sidecar['f'], selected)
+    _verify_no_other_sidecar_fallbacks(updated_sidecar['f'])
+    removed = _verify_sidecar_reference_delta(sidecar, updated_sidecar, selected)
     new_catalog, generation = lifecycle.catalog_generation(updated_sidecar, catalog)
     old_generation = (catalog.get('current') or {}).get('generation')
     if not old_generation or old_generation not in new_catalog['generations']:

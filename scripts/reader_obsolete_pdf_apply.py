@@ -34,46 +34,44 @@ def _window(check_window):
     require(check_window() is not False, 'exclusive writer window unavailable')
 
 
-def _ordered(mutations):
-    """Validate the exact nine roots and byte splices, independently of ordering."""
+def _validate_mutation(mutation):
+    require(isinstance(mutation['before'], bytes) and isinstance(mutation['after'], bytes)
+            and mutation['before'] != mutation['after'], 'invalid mutation bytes')
+    require(mutation['before_identity'] == proof(mutation['before'])
+            and mutation['after_identity'] == proof(mutation['after']), 'mutation proof mismatch')
+
+
+def _mutation_roots(mutations):
     require(len(mutations) == 9, 'expected exactly nine mutations')
     roots = {(m['bucket'], m['path']): m for m in mutations}
     require(len(roots) == 9 and (BUCKET, INDEX) in roots, 'invalid mutation roots')
-    for m in mutations:
-        require(isinstance(m['before'], bytes) and isinstance(m['after'], bytes)
-                and m['before'] != m['after'], 'invalid mutation bytes')
-        require(m['before_identity'] == proof(m['before'])
-                and m['after_identity'] == proof(m['after']), 'mutation proof mismatch')
-    index = roots[BUCKET, INDEX]
-    document = json.loads(index['before'])
-    require(document.get('version') == 1 and document.get('kind') == 'pdf-derived-source-index',
-            'invalid canonical PDF index')
-    require(len({row['key'] for row in document['files']}) == len(document['files']),
-            'duplicate canonical keys')
-    manifests, after_index = [], index['before']
-    for row in document['files']:
-        key = (BUCKET, row.get('manifest_path'))
-        if key not in roots:
-            continue
-        path = row.get('new_path', '')
-        match = preparation.audit.NEW.fullmatch(path)
-        require(match and match[1] == match[2][:2] and match[2] == row.get('source_sha256')
-                and row.get('path') == path and row.get('bucket') == BUCKET
-                and row.get('source_extension') == 'pdf'
-                and row.get('profile') == row.get('generation') == 'gbk-font-repair-v2'
-                and key[1] == path.rsplit('/', 1)[0] + '/derived-manifest.json',
-                'invalid canonical object manifest path or identity')
-        m = roots[key]
-        require(json.loads(m['before']) == {**row, 'version': 1, 'kind': 'pdf-derived-source'},
-                'object manifest differs from canonical index')
-        previous = row['previous_pdf']
-        require(m['after'] == preparation.remove_reference(m['before'], 'previous_pdf', previous),
-                'unexpected manifest edit')
-        after_index = preparation.remove_reference(after_index, 'previous_pdf', previous)
-        manifests.append(m)
-    require(len(manifests) == 7 and len({m['path'] for m in manifests}) == 7,
-            'expected seven canonical object manifests')
-    require(index['after'] == after_index, 'unexpected canonical index edit')
+    for mutation in mutations:
+        _validate_mutation(mutation)
+    return roots
+
+
+def _manifest_mutation(row, roots, after_index):
+    key = (BUCKET, row.get('manifest_path'))
+    if key not in roots:
+        return None, after_index
+    path = row.get('new_path', '')
+    match = preparation.audit.NEW.fullmatch(path)
+    require(match and match[1] == match[2][:2] and match[2] == row.get('source_sha256')
+            and row.get('path') == path and row.get('bucket') == BUCKET
+            and row.get('source_extension') == 'pdf'
+            and row.get('profile') == row.get('generation') == 'gbk-font-repair-v2'
+            and key[1] == path.rsplit('/', 1)[0] + '/derived-manifest.json',
+            'invalid canonical object manifest path or identity')
+    mutation = roots[key]
+    require(json.loads(mutation['before']) == {**row, 'version': 1, 'kind': 'pdf-derived-source'},
+            'object manifest differs from canonical index')
+    previous = row['previous_pdf']
+    require(mutation['after'] == preparation.remove_reference(mutation['before'], 'previous_pdf', previous),
+            'unexpected manifest edit')
+    return mutation, preparation.remove_reference(after_index, 'previous_pdf', previous)
+
+
+def _ccrd_mutation(mutations, manifests):
     other = [m for m in mutations if (m['bucket'], m['path']) != (BUCKET, INDEX)
              and (m['bucket'], m['path']) not in {(x['bucket'], x['path']) for x in manifests}]
     require(len(other) == 1, 'expected one CCRD control root')
@@ -89,6 +87,27 @@ def _ordered(mutations):
             'unexpected CCRD provenance reference')
     require(ccrd['after'] == preparation.remove_reference(ccrd['before'], 'resources', ref, array=True),
             'unexpected CCRD bytes')
+    return ccrd
+
+
+def _ordered(mutations):
+    """Validate the exact nine roots and byte splices, independently of ordering."""
+    roots = _mutation_roots(mutations)
+    index = roots[BUCKET, INDEX]
+    document = json.loads(index['before'])
+    require(document.get('version') == 1 and document.get('kind') == 'pdf-derived-source-index',
+            'invalid canonical PDF index')
+    require(len({row['key'] for row in document['files']}) == len(document['files']),
+            'duplicate canonical keys')
+    manifests, after_index = [], index['before']
+    for row in document['files']:
+        mutation, after_index = _manifest_mutation(row, roots, after_index)
+        if mutation is not None:
+            manifests.append(mutation)
+    require(len(manifests) == 7 and len({m['path'] for m in manifests}) == 7,
+            'expected seven canonical object manifests')
+    require(index['after'] == after_index, 'unexpected canonical index edit')
+    ccrd = _ccrd_mutation(mutations, manifests)
     return manifests + [ccrd, index]
 
 
@@ -106,6 +125,100 @@ def _unpacked(mutation):
     return result
 
 
+def _validate_fresh_plan(reviewed, fresh):
+    require(_comparison(reviewed) == _comparison(fresh), 'plan differs from trusted fresh preparation')
+    require(fresh['kind'] == 'reader-obsolete-pdf-preparation' and fresh['bucket'] == BUCKET
+            and fresh['applied'] is False and fresh['deletion_authorized'] is False
+            and fresh['blockers'] == [], 'preparation is blocked or invalid')
+    require(len(set(fresh['delete_allowlist'])) == len(fresh['delete_allowlist']) == 30
+            and fresh['delete_allowlist'] == fresh['target_delete_paths'], 'invalid retirement targets')
+
+
+def _read_tokens(store, mutations):
+    tokens = []
+    for mutation in mutations:
+        raw, token = store.read_for_update(mutation['bucket'], mutation['path'])
+        require(raw == mutation['before'] and token is not None,
+                'root changed before intent: ' + mutation['path'])
+        tokens.append(token)
+    return tokens
+
+
+def _build_intent(fresh, mutations, owner):
+    intent = {'version': 1, 'kind': 'reader-obsolete-pdf-retirement-intent',
+              'generation': fresh['generation'], 'observations': fresh['observations'],
+              'projection_identity': fresh['projection_identity'], 'root_proofs': fresh['root_proofs'],
+              'target_delete_paths': fresh['target_delete_paths'], 'deletion_authorized': False,
+              'mutations': [_packed(mutation) for mutation in mutations]}
+    if owner is not None:
+        intent['owner'] = copy.deepcopy(owner)
+    intent_raw = preparation.p.encode(intent)
+    intent_ref = {'bucket': ASSETS, 'path': INTENTS + proof(intent_raw)['sha256'] + '.json', **proof(intent_raw)}
+    return intent_raw, intent_ref
+
+
+def _initial_result(fresh, mutations, intent_ref):
+    outcomes = [{'bucket': mutation['bucket'], 'path': mutation['path'],
+                 'outcome': 'not_attempted', 'cas_attempts': 0} for mutation in mutations]
+    result = {'kind': 'reader-obsolete-pdf-retirement-result', 'outcome': 'partial', 'applied': False,
+              'generation': fresh['generation'], 'deletion_authorized': False,
+              'intent_ref': intent_ref, 'intent_verified': False, 'roots': outcomes}
+    return result, outcomes
+
+
+def _stage_intent(store, intent_ref, intent_raw, result):
+    try:
+        store.immutable_put(ASSETS, intent_ref['path'], intent_raw)
+        require(store.read_bytes(ASSETS, intent_ref['path']) == intent_raw, 'intent readback mismatch')
+        result['intent_verified'] = True
+    except Exception as error:
+        result['error'] = 'intent: ' + type(error).__name__
+        return False
+    return True
+
+
+def _preflight_mutation(store, mutation, token, outcome, check_window):
+    try:
+        observed, latest = store.read_for_update(mutation['bucket'], mutation['path'])
+        if observed != mutation['before'] or latest != token:
+            outcome['outcome'] = 'conflict'
+            return False
+        _window(check_window)
+    except Exception as error:
+        outcome.update(outcome='unknown', error=type(error).__name__)
+        return False
+    return True
+
+
+def _apply_one(store, mutation, token, outcome, result, check_window, checkpoint):
+    if not _preflight_mutation(store, mutation, token, outcome, check_window):
+        return False
+    outcome['cas_attempts'] = 1
+    outcome['outcome'] = 'unknown'
+    if checkpoint:
+        checkpoint(copy.deepcopy(result))
+    try:
+        store.put_if_match(mutation['bucket'], mutation['path'], mutation['after'], token)
+    except Exception as error:
+        outcome['cas_error'] = type(error).__name__
+    try:
+        actual, _ = store.read_for_update(mutation['bucket'], mutation['path'])
+        outcome['outcome'] = ('applied' if actual == mutation['after'] else
+                              'unknown' if actual == mutation['before'] else 'conflict')
+        outcome['recognized'] = actual == mutation['after'] and 'cas_error' in outcome
+    except Exception as error:
+        outcome.update(outcome='unknown', error=type(error).__name__)
+    if checkpoint:
+        checkpoint(copy.deepcopy(result))
+    return outcome['outcome'] == 'applied'
+
+
+def _apply_mutations(store, mutations, tokens, outcomes, result, check_window, checkpoint):
+    for mutation, token, outcome in zip(mutations, tokens, outcomes):
+        if not _apply_one(store, mutation, token, outcome, result, check_window, checkpoint):
+            break
+
+
 def apply(store, plan, reprepare, check_window, checkpoint=None, owner=None):
     """Stage durable intent, then one CAS each: seven manifests, CCRD, index.
 
@@ -117,71 +230,17 @@ def apply(store, plan, reprepare, check_window, checkpoint=None, owner=None):
     reviewed = copy.deepcopy(plan)
     _window(check_window)
     fresh = copy.deepcopy(reprepare())
-    require(_comparison(reviewed) == _comparison(fresh), 'plan differs from trusted fresh preparation')
-    require(fresh['kind'] == 'reader-obsolete-pdf-preparation' and fresh['bucket'] == BUCKET
-            and fresh['applied'] is False and fresh['deletion_authorized'] is False
-            and fresh['blockers'] == [], 'preparation is blocked or invalid')
-    require(len(set(fresh['delete_allowlist'])) == len(fresh['delete_allowlist']) == 30
-            and fresh['delete_allowlist'] == fresh['target_delete_paths'], 'invalid retirement targets')
+    _validate_fresh_plan(reviewed, fresh)
     mutations = _ordered(fresh['mutations'])
-    tokens = []
-    for m in mutations:
-        raw, token = store.read_for_update(m['bucket'], m['path'])
-        require(raw == m['before'] and token is not None, 'root changed before intent: ' + m['path'])
-        tokens.append(token)
+    tokens = _read_tokens(store, mutations)
     _window(check_window)
-    intent = {'version': 1, 'kind': 'reader-obsolete-pdf-retirement-intent',
-              'generation': fresh['generation'], 'observations': fresh['observations'],
-              'projection_identity': fresh['projection_identity'], 'root_proofs': fresh['root_proofs'],
-              'target_delete_paths': fresh['target_delete_paths'], 'deletion_authorized': False,
-              'mutations': [_packed(m) for m in mutations]}
-    if owner is not None:
-        intent['owner'] = copy.deepcopy(owner)
-    intent_raw = preparation.p.encode(intent)
-    intent_ref = {'bucket': ASSETS, 'path': INTENTS + proof(intent_raw)['sha256'] + '.json', **proof(intent_raw)}
-    outcomes = [{'bucket': m['bucket'], 'path': m['path'], 'outcome': 'not_attempted', 'cas_attempts': 0}
-                for m in mutations]
-    result = {'kind': 'reader-obsolete-pdf-retirement-result', 'outcome': 'partial', 'applied': False,
-              'generation': fresh['generation'], 'deletion_authorized': False,
-              'intent_ref': intent_ref, 'intent_verified': False, 'roots': outcomes}
+    intent_raw, intent_ref = _build_intent(fresh, mutations, owner)
+    result, outcomes = _initial_result(fresh, mutations, intent_ref)
     if checkpoint:
         checkpoint(copy.deepcopy(result))
-    try:
-        store.immutable_put(ASSETS, intent_ref['path'], intent_raw)
-        require(store.read_bytes(ASSETS, intent_ref['path']) == intent_raw, 'intent readback mismatch')
-        result['intent_verified'] = True
-    except Exception as error:
-        result['error'] = 'intent: ' + type(error).__name__
+    if not _stage_intent(store, intent_ref, intent_raw, result):
         return result
-    for m, token, outcome in zip(mutations, tokens, outcomes):
-        try:
-            observed, latest = store.read_for_update(m['bucket'], m['path'])
-            if observed != m['before'] or latest != token:
-                outcome['outcome'] = 'conflict'
-                break
-            _window(check_window)
-        except Exception as error:
-            outcome.update(outcome='unknown', error=type(error).__name__)
-            break
-        outcome['cas_attempts'] = 1
-        outcome['outcome'] = 'unknown'
-        if checkpoint:
-            checkpoint(copy.deepcopy(result))
-        try:
-            store.put_if_match(m['bucket'], m['path'], m['after'], token)
-        except Exception as error:
-            outcome['cas_error'] = type(error).__name__
-        try:
-            actual, _ = store.read_for_update(m['bucket'], m['path'])
-            outcome['outcome'] = ('applied' if actual == m['after'] else
-                                  'unknown' if actual == m['before'] else 'conflict')
-            outcome['recognized'] = actual == m['after'] and 'cas_error' in outcome
-        except Exception as error:
-            outcome.update(outcome='unknown', error=type(error).__name__)
-        if checkpoint:
-            checkpoint(copy.deepcopy(result))
-        if outcome['outcome'] != 'applied':
-            break
+    _apply_mutations(store, mutations, tokens, outcomes, result, check_window, checkpoint)
     result['applied'] = all(row['outcome'] == 'applied' for row in outcomes)
     result['outcome'] = 'applied' if result['applied'] else 'partial'
     if checkpoint:

@@ -90,15 +90,28 @@ def decode(raw):
     return value
 
 
+def _validate_manifest_identity(value, match):
+    if (not match or value.get('generation') != match[1] or value.get('version') != 1
+            or value.get('kind') != 'search-snapshot-local'
+            or type(value.get('record_count')) is not int or value['record_count'] < 1):
+        raise ValueError('invalid generation manifest identity')
+
+
+def _manifest_object_refs(objects):
+    refs = {}
+    for members in objects.values():
+        for item in members.values():
+            if refs.setdefault(item['object'], item['bytes']) != item['bytes']:
+                raise ValueError('conflicting object sizes')
+    return refs
+
+
 def manifest_refs(raw, key):
     """Rebuild the staging manifest to check identity, paths, sizes and refs."""
     payload_key(key)
     match = MANIFEST_RE.fullmatch(key)
     value = decode(raw)
-    if (not match or value.get('generation') != match[1] or value.get('version') != 1
-            or value.get('kind') != 'search-snapshot-local'
-            or type(value.get('record_count')) is not int or value['record_count'] < 1):
-        raise ValueError('invalid generation manifest identity')
+    _validate_manifest_identity(value, match)
     checks = value.get('additional_checks')
     if checks is not None and (not isinstance(checks, dict) or
             any(not isinstance(k, str) or not isinstance(v, str) for k, v in checks.items())):
@@ -110,12 +123,7 @@ def manifest_refs(raw, key):
     expected = make_manifest(report)
     if {k: v for k, v in value.items() if k != 'additional_checks'} != expected:
         raise ValueError('manifest identity or references mismatch')
-    refs = {}
-    for members in value['objects'].values():
-        for item in members.values():
-            if refs.setdefault(item['object'], item['bytes']) != item['bytes']:
-                raise ValueError('conflicting object sizes')
-    return refs
+    return _manifest_object_refs(value['objects'])
 
 
 class JournalView:
@@ -155,18 +163,7 @@ def inventory(store):
     return items
 
 
-def graph(store, now):
-    """Full manifest inventory. Any missing referenced object fails closed."""
-    timestamp(now)
-    view = JournalView(store)
-    observation = journal.inspect(view)
-    pointer = decode_pointer(view.read_pointer())
-    root_provider = getattr(store, 'consumer_roots', None)
-    consumer_roots = root_provider() if root_provider is not None else {'revisions': {}, 'generations': {}}
-    if (not isinstance(consumer_roots, dict) or set(consumer_roots) != {'revisions', 'generations'}
-            or not isinstance(consumer_roots['revisions'], dict) or not isinstance(consumer_roots['generations'], dict)):
-        raise ValueError('invalid consumer roots')
-    items = inventory(store)
+def _inventory_manifests(store, items, now):
     manifests, refs = {}, {}
     for key, item in items.items():
         if item['mtime'] > now and key.startswith(('generations/', 'objects/')):
@@ -179,19 +176,20 @@ def graph(store, now):
         for key, size in members.items():
             if key not in items or items[key]['size'] != size or store.head(key) != items[key]:
                 raise ValueError('missing or changed referenced object: ' + key)
-    protected = {f'generations/{g}/manifest.json' for g in
-                 (pointer['desired'], pointer['previous']) if g is not None}
+    return manifests, refs
+
+
+def _retained_manifests(pointer, consumer_generations, manifests, now):
     retained = {}
     for role in ('desired', 'previous'):
         if pointer[role] is not None:
             retained.setdefault(f"generations/{pointer[role]}/manifest.json", []).append('current-' + role)
-    for label, generation in consumer_roots['generations'].items():
+    for label, generation in consumer_generations.items():
         if not isinstance(label, str) or not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{64}', generation):
             raise ValueError('invalid consumer root generation')
         key = f'generations/{generation}/manifest.json'
-        protected.add(key)
         retained.setdefault(key, []).append('consumer-' + label)
-    if not protected <= manifests.keys():
+    if not retained.keys() <= manifests.keys():
         raise ValueError('current/previous or consumer manifest is missing')
     newest = sorted((entry['meta']['mtime'] for entry in manifests.values()), reverse=True)
     cutoff = newest[min(1, len(newest) - 1)]
@@ -201,14 +199,30 @@ def graph(store, now):
             retained.setdefault(key, []).append('newest-at-least-two-including-ties')
         if now - entry['meta']['mtime'] < RETENTION:
             retained.setdefault(key, []).append('age-less-than-seven-days-plus-one-second-margin')
-    protected.update(retained)
+    return retained
+
+
+def graph(store, now):
+    """Full manifest inventory. Any missing referenced object fails closed."""
+    timestamp(now)
+    view = JournalView(store)
+    observation = journal.inspect(view)
+    pointer = decode_pointer(view.read_pointer())
+    root_provider = getattr(store, 'consumer_roots', None)
+    consumer_roots = root_provider() if root_provider is not None else {'revisions': {}, 'generations': {}}
+    if (not isinstance(consumer_roots, dict) or set(consumer_roots) != {'revisions', 'generations'}
+            or not isinstance(consumer_roots['revisions'], dict) or not isinstance(consumer_roots['generations'], dict)):
+        raise ValueError('invalid consumer roots')
+    items = inventory(store)
+    manifests, refs = _inventory_manifests(store, items, now)
+    retained = _retained_manifests(pointer, consumer_roots['generations'], manifests, now)
     journal.verify_unchanged(observation, journal.inspect(view))
     if root_provider is not None and root_provider() != consumer_roots:
         raise ValueError('consumer roots changed during inventory')
     if decode_pointer(view.read_pointer()) != pointer:
         raise ValueError('pointer changed during inventory')
     return {'items': items, 'manifests': manifests, 'refs': refs,
-            'protected': protected, 'retained_generations': retained, 'journal': observation}
+            'protected': set(retained), 'retained_generations': retained, 'journal': observation}
 
 
 def budget(manifests, objects):
@@ -218,10 +232,7 @@ def budget(manifests, objects):
         raise ValueError('GC candidate budget exceeded')
 
 
-def plan(store, *, run_id, now, run_attempt='1'):
-    run_identity(run_id)
-    run_identity(run_attempt)
-    current = graph(store, now)
+def _select_retirements(current):
     selected, objects = {}, {}
     eligible = sorted(set(current['manifests']) - current['protected'],
                       key=lambda k: (current['items'][k]['mtime'], k))
@@ -243,6 +254,10 @@ def plan(store, *, run_id, now, run_attempt='1'):
         selected, objects = trial, candidate_objects
         if len(selected) == MAX_MANIFESTS:
             break
+    return selected, objects
+
+
+def _select_old_orphans(store, current, now, selected, objects):
     all_refs = {ref for refs in current['refs'].values() for ref in refs}
     orphans = {}
     for key, item in sorted(current['items'].items(), key=lambda pair: (pair[1]['mtime'], pair[0])):
@@ -255,6 +270,15 @@ def plan(store, *, run_id, now, run_attempt='1'):
             if store.head(key) != item:
                 raise ValueError('orphan metadata changed during planning')
             objects, orphans[key] = trial, item
+    return objects, orphans
+
+
+def plan(store, *, run_id, now, run_attempt='1'):
+    run_identity(run_id)
+    run_identity(run_attempt)
+    current = graph(store, now)
+    selected, objects = _select_retirements(current)
+    objects, orphans = _select_old_orphans(store, current, now, selected, objects)
     return {'version': 1, 'kind': 'search-gc-plan', 'bucket': BUCKET,
             'run_id': run_id, 'run_attempt': run_attempt, 'created_at': now, 'journal': current['journal'],
             'manifest_inventory': {k: v['meta'] for k, v in current['manifests'].items()},
@@ -275,10 +299,17 @@ def validate_plan(value):
     for field in ('manifest_inventory', 'manifests', 'objects', 'orphan_objects', 'journal', 'retained_generations'):
         if not isinstance(value[field], dict):
             raise ValueError('invalid plan mapping')
-    refs = {}
     for key, item in value['manifest_inventory'].items():
         if not MANIFEST_RE.fullmatch(key) or metadata(item)['key'] != key:
             raise ValueError('invalid planned manifest inventory')
+    refs = _validate_planned_manifests(value)
+    _validate_planned_objects(value, refs)
+    budget(value['manifests'], value['objects'])
+    return value
+
+
+def _validate_planned_manifests(value):
+    refs = {}
     for key, entry in value['manifests'].items():
         if not isinstance(entry, dict) or set(entry) != {'meta', 'manifest'}:
             raise ValueError('invalid planned manifest evidence')
@@ -290,6 +321,10 @@ def validate_plan(value):
         for ref, size in manifest_refs(raw, key).items():
             if refs.setdefault(ref, size) != size:
                 raise ValueError('conflicting planned object size')
+    return refs
+
+
+def _validate_planned_objects(value, refs):
     for key, item in value['orphan_objects'].items():
         if (not OBJECT_RE.fullmatch(key) or metadata(item)['key'] != key
                 or value['objects'].get(key) != item or key in refs
@@ -300,8 +335,78 @@ def validate_plan(value):
         if (metadata(item)['key'] != key or not OBJECT_RE.fullmatch(key)
                 or (key not in value['orphan_objects'] and refs.get(key) != item['size'])):
             raise ValueError('planned object lacks manifest or orphan evidence')
-    budget(value['manifests'], value['objects'])
+
+
+def _validate_result_identity(result, key):
+    fields = {'version', 'kind', 'run_id', 'run_attempt', 'plan_key', 'plan_sha256',
+              'created_at', 'status', 'events', 'cancelled_manifests',
+              'known_writers_declared_coordinated', 'global_lock'}
+    if result.get('status') == 'stopped':
+        fields.add('error_type')
+    if (set(result) != fields or result['version'] != 1 or result['kind'] != 'search-gc-result'
+            or result['status'] not in {'complete', 'stopped'}
+            or result['known_writers_declared_coordinated'] is not True or result['global_lock'] is not False):
+        raise ValueError('malformed GC result evidence')
+    run_identity(result['run_id'])
+    run_identity(result['run_attempt'])
+    timestamp(result['created_at'])
+    if key != f"gc/results/{result['run_id']}.json":
+        raise ValueError('GC result run identity mismatch')
+
+
+def _read_result_plan(store, items, result):
+    plan_key = result['plan_key']
+    match = GC_RE.fullmatch(plan_key) if isinstance(plan_key, str) else None
+    if not match or match[1] != 'plans' or plan_key not in items:
+        raise ValueError('GC result plan evidence is missing')
+    raw = store.read(plan_key, items[plan_key])
+    value = validate_plan(decode(raw))
+    if (value['run_id'] != match[2] or value['run_id'] == result['run_id']
+            or hashlib.sha256(raw).hexdigest() != result['plan_sha256']
+            or result['created_at'] - max(value['created_at'], items[plan_key]['mtime']) < MARK_DELAY):
+        raise ValueError('GC result plan identity or age mismatch')
     return value
+
+
+def _verify_result_attempt(store, items, result):
+    attempt_key = f"gc/attempts/{result['run_id']}.json"
+    if attempt_key not in items:
+        raise ValueError('GC result attempt evidence is missing')
+    attempt = {k: v for k, v in result.items() if k != 'error_type'}
+    attempt.update(status='started', events=[])
+    if decode(store.read(attempt_key, items[attempt_key])) != attempt:
+        raise ValueError('GC result differs from immutable attempt')
+
+
+def _validate_result_event(event, value, cancelled, seen):
+    if not isinstance(event, dict) or not isinstance(event.get('key'), str):
+        raise ValueError('invalid GC result event')
+    target, status = event['key'], event.get('status')
+    expected_fields = {'key', 'status'}
+    if status in {'deleted', 'present', 'unknown'}:
+        expected_fields.add('readback')
+    if (set(event) != expected_fields or target in seen or target in cancelled
+            or target not in (value['manifests'].keys() | value['objects'].keys())
+            or status not in {'deleted', 'present', 'unknown', 'absent',
+                              'retained-reference', 'retained-changed'}):
+        raise ValueError('invalid GC result event binding')
+    seen.add(target)
+    return status
+
+
+def _validate_result_events(result, value):
+    cancelled = result['cancelled_manifests']
+    if (not isinstance(cancelled, list) or any(not isinstance(k, str) for k in cancelled)
+            or len(set(cancelled)) != len(cancelled) or not set(cancelled) <= value['manifests'].keys()
+            or not isinstance(result['events'], list)):
+        raise ValueError('invalid GC result events or cancellations')
+    seen = set()
+    for event in result['events']:
+        status = _validate_result_event(event, value, cancelled, seen)
+        if status == 'deleted' and event['readback'] is not None:
+            raise ValueError('GC deleted event lacks absent readback')
+        if status in {'unknown', 'present'} and result['status'] != 'stopped':
+            raise ValueError('GC unknown result cannot be complete')
 
 
 def verified_results(store, items):
@@ -315,60 +420,10 @@ def verified_results(store, items):
         if not key.startswith('gc/results/'):
             continue
         result = decode(store.read(key, item))
-        fields = {'version', 'kind', 'run_id', 'run_attempt', 'plan_key', 'plan_sha256',
-                  'created_at', 'status', 'events', 'cancelled_manifests',
-                  'known_writers_declared_coordinated', 'global_lock'}
-        if result.get('status') == 'stopped':
-            fields.add('error_type')
-        if (set(result) != fields or result['version'] != 1 or result['kind'] != 'search-gc-result'
-                or result['status'] not in {'complete', 'stopped'}
-                or result['known_writers_declared_coordinated'] is not True or result['global_lock'] is not False):
-            raise ValueError('malformed GC result evidence')
-        run_identity(result['run_id'])
-        run_identity(result['run_attempt'])
-        timestamp(result['created_at'])
-        if key != f"gc/results/{result['run_id']}.json":
-            raise ValueError('GC result run identity mismatch')
-        plan_key = result['plan_key']
-        match = GC_RE.fullmatch(plan_key) if isinstance(plan_key, str) else None
-        if not match or match[1] != 'plans' or plan_key not in items:
-            raise ValueError('GC result plan evidence is missing')
-        raw = store.read(plan_key, items[plan_key])
-        value = validate_plan(decode(raw))
-        if (value['run_id'] != match[2] or value['run_id'] == result['run_id']
-                or hashlib.sha256(raw).hexdigest() != result['plan_sha256']
-                or result['created_at'] - max(value['created_at'], items[plan_key]['mtime']) < MARK_DELAY):
-            raise ValueError('GC result plan identity or age mismatch')
-        attempt_key = f"gc/attempts/{result['run_id']}.json"
-        if attempt_key not in items:
-            raise ValueError('GC result attempt evidence is missing')
-        attempt = {k: v for k, v in result.items() if k != 'error_type'}
-        attempt.update(status='started', events=[])
-        if decode(store.read(attempt_key, items[attempt_key])) != attempt:
-            raise ValueError('GC result differs from immutable attempt')
-        cancelled = result['cancelled_manifests']
-        if (not isinstance(cancelled, list) or any(not isinstance(k, str) for k in cancelled)
-                or len(set(cancelled)) != len(cancelled) or not set(cancelled) <= value['manifests'].keys()
-                or not isinstance(result['events'], list)):
-            raise ValueError('invalid GC result events or cancellations')
-        seen = set()
-        for event in result['events']:
-            if not isinstance(event, dict) or not isinstance(event.get('key'), str):
-                raise ValueError('invalid GC result event')
-            target, status = event['key'], event.get('status')
-            expected_fields = {'key', 'status'}
-            if status in {'deleted', 'present', 'unknown'}:
-                expected_fields.add('readback')
-            if (set(event) != expected_fields or target in seen or target in cancelled
-                    or target not in (value['manifests'].keys() | value['objects'].keys())
-                    or status not in {'deleted', 'present', 'unknown', 'absent',
-                                      'retained-reference', 'retained-changed'}):
-                raise ValueError('invalid GC result event binding')
-            seen.add(target)
-            if status == 'deleted' and event['readback'] is not None:
-                raise ValueError('GC deleted event lacks absent readback')
-            if status in {'unknown', 'present'} and result['status'] != 'stopped':
-                raise ValueError('GC unknown result cannot be complete')
+        _validate_result_identity(result, key)
+        value = _read_result_plan(store, items, result)
+        _verify_result_attempt(store, items, result)
+        _validate_result_events(result, value)
         yield result, value
 
 
@@ -445,15 +500,7 @@ def delete_once(store, item, events, observation):
         raise ValueError('conditional delete readback still present: ' + key)
 
 
-def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_coordinated=False):
-    coordinated(known_writers_coordinated)
-    unused_run(store, run_id)
-    run_identity(run_attempt)
-    if plan_key is None:
-        plan_key = oldest_plan(store, run_id=run_id, now=now)
-        if plan_key is None:
-            graph(store, now)
-            return {'status': 'skip', 'reason': 'no eligible marked plan'}
+def _read_sweep_plan(store, plan_key, run_id, now):
     match = GC_RE.fullmatch(plan_key)
     if not match or match[1] != 'plans':
         raise ValueError('sweep requires an immutable GC plan key')
@@ -464,7 +511,10 @@ def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_c
     timestamp(now)
     if plan_meta is None or now - max(value['created_at'], plan_meta['mtime']) < MARK_DELAY:
         raise ValueError('mark must be at least 24h old plus one second precision margin')
-    current = graph(store, now)
+    return value
+
+
+def _approve_retirements(store, value, current, now):
     unexpected = set(value['manifest_inventory']) - set(current['manifests']) - set(value['manifests'])
     if unexpected:
         missing = {key: value['manifest_inventory'][key] for key in unexpected}
@@ -479,6 +529,41 @@ def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_c
         if (key not in current['protected'] and current['manifests'][key] == entry
                 and now - entry['meta']['mtime'] >= RETENTION):
             approved[key] = entry['meta']
+    return approved
+
+
+def _sweep_objects(store, objects, current, approved, now, events):
+    # Re-list ALL manifests after retirement, including future/new references.
+    after = graph(store, now)
+    journal.verify_unchanged(current['journal'], after['journal'])
+    unexpected = set(current['manifests']) - set(after['manifests']) - set(approved)
+    if unexpected:
+        raise ValueError('unexpected missing manifest during sweep')
+    remaining_refs = {ref for refs in after['refs'].values() for ref in refs}
+    for key, item in objects.items():
+        if key in remaining_refs:
+            events.append({'key': key, 'status': 'retained-reference'})
+            continue
+        observed = store.head(key)
+        if observed is not None and observed != item:
+            events.append({'key': key, 'status': 'retained-changed'})
+            continue
+        delete_once(store, item, events, current['journal'])
+    journal.verify_unchanged(current['journal'], journal.inspect(JournalView(store)))
+
+
+def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_coordinated=False):
+    coordinated(known_writers_coordinated)
+    unused_run(store, run_id)
+    run_identity(run_attempt)
+    if plan_key is None:
+        plan_key = oldest_plan(store, run_id=run_id, now=now)
+        if plan_key is None:
+            graph(store, now)
+            return {'status': 'skip', 'reason': 'no eligible marked plan'}
+    value = _read_sweep_plan(store, plan_key, run_id, now)
+    current = graph(store, now)
+    approved = _approve_retirements(store, value, current, now)
     result = {'version': 1, 'kind': 'search-gc-result', 'run_id': run_id, 'plan_key': plan_key,
               'plan_sha256': hashlib.sha256(canonical(value)).hexdigest(), 'created_at': now,
               'run_attempt': run_attempt,
@@ -489,23 +574,7 @@ def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_c
     try:
         for item in approved.values():
             delete_once(store, item, result['events'], current['journal'])
-        # Re-list ALL manifests after retirement, including future/new references.
-        after = graph(store, now)
-        journal.verify_unchanged(current['journal'], after['journal'])
-        unexpected = set(current['manifests']) - set(after['manifests']) - set(approved)
-        if unexpected:
-            raise ValueError('unexpected missing manifest during sweep')
-        remaining_refs = {ref for refs in after['refs'].values() for ref in refs}
-        for key, item in value['objects'].items():
-            if key in remaining_refs:
-                result['events'].append({'key': key, 'status': 'retained-reference'})
-                continue
-            observed = store.head(key)
-            if observed is not None and observed != item:
-                result['events'].append({'key': key, 'status': 'retained-changed'})
-                continue
-            delete_once(store, item, result['events'], current['journal'])
-        journal.verify_unchanged(current['journal'], journal.inspect(JournalView(store)))
+        _sweep_objects(store, value['objects'], current, approved, now, result['events'])
         result['status'] = 'complete'
     except Exception as error:
         result['status'] = 'stopped'
@@ -542,6 +611,17 @@ def auto(store, *, run_id, now, run_attempt='1', known_writers_coordinated=False
     return mark(store, **kwargs)
 
 
+def _validate_cli_args(args):
+    if args.mode != 'preview':
+        coordinated(args.known_writers_coordinated)
+        run_identity(args.run_id)
+    run_identity(args.run_attempt)
+    if args.mode != 'sweep' and args.plan_key is not None:
+        raise ValueError('--plan-key is allowed only for sweep')
+    if args.output and (args.output.exists() or args.output.is_symlink()):
+        raise ValueError('--output must be a new file')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=('preview', 'mark', 'sweep', 'auto'), default='preview')
@@ -556,14 +636,7 @@ def main(argv=None):
         '(cancel-in-progress false); other known writers stopped/coordinated; unknown writers prohibit apply; '
         'this is not a global lock'))
     args = parser.parse_args(argv)
-    if args.mode != 'preview':
-        coordinated(args.known_writers_coordinated)
-        run_identity(args.run_id)
-    run_identity(args.run_attempt)
-    if args.mode != 'sweep' and args.plan_key is not None:
-        raise ValueError('--plan-key is allowed only for sweep')
-    if args.output and (args.output.exists() or args.output.is_symlink()):
-        raise ValueError('--output must be a new file')
+    _validate_cli_args(args)
     try:
         from .search_gc_s3 import S3SearchGCStore
     except ImportError:

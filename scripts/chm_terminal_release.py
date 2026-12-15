@@ -91,6 +91,19 @@ def locked_receipts():
     return final.locked.IDENTITY['old_receipts_sha256']
 
 
+def _terminal_write_path_allowed(path):
+    import re
+    return (path == PREFIX + 'original-maintenance.json'
+            or bool(re.fullmatch(re.escape(PREFIX) + r'[0-9a-f]{64}\.json', path))
+            or path == maintenance.DURABLE_JOURNAL)
+
+
+def _validate_terminal_write_response(response):
+    meta = response.get('ResponseMetadata', {})
+    if meta.get('HTTPStatusCode') not in (200, 201) or meta.get('RetryAttempts', 0) != 0:
+        raise RuntimeError('terminal CHM write response ambiguous')
+
+
 class Writer:
     def __init__(self):
         access, secret = os.environ.get('HF_S3_ACCESS_KEY_ID'), os.environ.get('HF_S3_SECRET_ACCESS_KEY')
@@ -103,11 +116,7 @@ class Writer:
                                                  request_checksum_calculation='when_required',
                                                  response_checksum_validation='when_required'))
     def put(self, path, raw, *, etag=None):
-        import re
-        allowed = (path == PREFIX + 'original-maintenance.json'
-                   or bool(re.fullmatch(re.escape(PREFIX) + r'[0-9a-f]{64}\.json', path))
-                   or path == maintenance.DURABLE_JOURNAL)
-        if not allowed or not isinstance(raw, bytes) or not raw:
+        if not _terminal_write_path_allowed(path) or not isinstance(raw, bytes) or not raw:
             raise ValueError('terminal CHM write outside audit or maintenance key')
         if path == maintenance.DURABLE_JOURNAL and not etag or path != maintenance.DURABLE_JOURNAL and etag:
             raise ValueError('terminal CHM write condition differs')
@@ -117,9 +126,7 @@ class Writer:
                                               ContentType='application/json', **conditions)
         except Exception as error:
             raise RuntimeError('terminal CHM write outcome unknown; reconcile before retry') from error
-        meta = response.get('ResponseMetadata', {})
-        if meta.get('HTTPStatusCode') not in (200, 201) or meta.get('RetryAttempts', 0) != 0:
-            raise RuntimeError('terminal CHM write response ambiguous')
+        _validate_terminal_write_response(response)
 
 
 def save_exact(reader, writer, path, raw):
@@ -132,18 +139,22 @@ def save_exact(reader, writer, path, raw):
         raise ValueError('terminal CHM audit object differs: ' + path)
 
 
-def prepare(reader, writer, fence, rows, plan, progress, run_id, owner):
+def _validate_old_callback_owner(run_id, owner):
     if (not str(run_id).isdigit() or owner.get('id') != int(OLD_OWNER) or owner.get('status') != 'completed'
             or owner.get('path', '').split('@', 1)[0] != '.github/workflows/chm-epub-retirement.yml'):
         raise ValueError('old CHM callback owner is not terminal')
-    progress_raw, maintenance_raw, retention_raw, current = preflight._identity(reader)
-    window = json.loads(maintenance_raw)
+
+
+def _validate_original_window(window, progress, current):
     if (window.get('callback_owner_run_id') != OLD_OWNER or window.get('callback_mutation_started') is not True
             or window.get('callback_handoff_stage') != 'references-retired'
             or window.get('callback_committed') is True or current != progress
             or not isinstance(window.get('repositories'), dict)
             or any(record.get('cancelled') for record in window['repositories'].values())):
         raise ValueError('original CHM maintenance identity differs')
+
+
+def _save_terminal_evidence(reader, writer, fence, rows, plan, progress, maintenance_raw):
     fence.check()
     evidence = terminal_evidence(reader, rows, plan, progress)
     # The exact original audit and retention are saved separately, never changed.
@@ -155,6 +166,10 @@ def prepare(reader, writer, fence, rows, plan, progress, run_id, owner):
     fence.check()
     if terminal_evidence(reader, rows, plan, progress) != evidence:
         raise ValueError('CHM terminal evidence changed before maintenance handoff')
+    return evidence_raw, evidence_path
+
+
+def _write_terminal_handoff(reader, writer, window, maintenance_raw, evidence_raw, evidence_path, run_id):
     # This is an explicit separate handoff, not a claim that the original
     # 600-receipt progress was itself updated to 972.
     updated = dict(window)
@@ -169,20 +184,40 @@ def prepare(reader, writer, fence, rows, plan, progress, run_id, owner):
     writer.put(maintenance.DURABLE_JOURNAL, new_raw, etag=etag)
     if reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != new_raw:
         raise RuntimeError('terminal maintenance handoff readback differs')
+    return updated
+
+
+def prepare(reader, writer, fence, rows, plan, progress, run_id, owner):
+    _validate_old_callback_owner(run_id, owner)
+    progress_raw, maintenance_raw, retention_raw, current = preflight._identity(reader)
+    window = json.loads(maintenance_raw)
+    _validate_original_window(window, progress, current)
+    evidence_raw, evidence_path = _save_terminal_evidence(
+        reader, writer, fence, rows, plan, progress, maintenance_raw)
+    updated = _write_terminal_handoff(
+        reader, writer, window, maintenance_raw, evidence_raw, evidence_path, run_id)
     return evidence_path, updated
+
+
+def _valid_terminal_handoff(handoff):
+    return (isinstance(handoff, dict) and set(handoff) == {'bucket', 'path', 'sha256'}
+            and handoff['bucket'] == ASSETS and isinstance(handoff['path'], str)
+            and handoff['path'] == PREFIX + str(handoff['sha256']) + '.json')
+
+
+def _valid_bridge_window(window):
+    return (window.get('maintenance_id') == preflight.OWNER
+            and window.get('callback_plan_sha256') == preflight.PLAN_SHA
+            and window.get('callback_handoff_stage') == 'exact-terminal-bridge'
+            and window.get('callback_committed') is True
+            and window.get('callback_recovery_required') is False
+            and isinstance(window.get('repositories'), dict)
+            and not any(record.get('cancelled') for record in window['repositories'].values()))
 
 
 def check_bridged(reader, rows, plan, progress, window):
     handoff = window.get('terminal_handoff')
-    if (not isinstance(handoff, dict) or set(handoff) != {'bucket', 'path', 'sha256'}
-            or handoff['bucket'] != ASSETS or not isinstance(handoff['path'], str)
-            or handoff['path'] != PREFIX + str(handoff['sha256']) + '.json'
-            or window.get('maintenance_id') != preflight.OWNER
-            or window.get('callback_plan_sha256') != preflight.PLAN_SHA
-            or window.get('callback_handoff_stage') != 'exact-terminal-bridge'
-            or window.get('callback_committed') is not True or window.get('callback_recovery_required') is not False
-            or not isinstance(window.get('repositories'), dict)
-            or any(record.get('cancelled') for record in window['repositories'].values())):
+    if not _valid_terminal_handoff(handoff) or not _valid_bridge_window(window):
         raise ValueError('terminal CHM bridge identity differs')
     raw = reader.read_bytes(ASSETS, handoff['path'])
     if sha(raw) != handoff['sha256'] or model.encode(terminal_evidence(reader, rows, plan, progress)) != raw:
@@ -224,7 +259,7 @@ def filter_restore_scope(window):
     return updated
 
 
-def main():
+def _validate_release_context():
     if (os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('GITHUB_REPOSITORY') != 'anftm/pipeline'
             or os.environ.get('GITHUB_WORKFLOW_REF') != WORKFLOW_REF or not os.environ.get('GITHUB_RUN_ID', '').isdigit()):
         raise RuntimeError('CHM terminal release requires its central workflow')
@@ -237,8 +272,9 @@ def main():
             raise RuntimeError('CHM conversion workflow is unavailable')
     except OSError as error:
         raise RuntimeError('CHM conversion workflow cannot be verified') from error
-    reader = preflight.ReadOnlyStore()
-    rows = preflight.chm.preview.load_inventory(preflight.INVENTORY)['targets']
+
+
+def _verify_reviewed_plan(reader, rows):
     original_plan, _, updates, original_sha = original.load_plan(reader, rows)
     if (original_sha != preflight.PLAN_SHA
             or original_plan['overrides'].get(preflight.RETENTION) != reader.read_bytes(ASSETS, preflight.RETENTION)):
@@ -251,6 +287,9 @@ def main():
     preflight.safety.verify_retired_rollback_aliases(reader, original_plan)
     with httpx.Client(timeout=120, follow_redirects=True) as client:
         preflight.safety.observe_planned_projection(reader, client, original_plan)
+
+
+def _bind_terminal_plan(reader, rows):
     progress_raw = reader.read_bytes(ASSETS, original_progress_path())
     if sha(progress_raw) != preflight.PROGRESS_SHA:
         raise ValueError('original CHM progress changed')
@@ -270,34 +309,46 @@ def main():
                            old_progress_raw=progress_raw)['plan']
     if model.digest(plan) != subset.PLAN_SHA:
         raise ValueError('fixed CHM terminal plan differs')
+    return progress, plan
+
+
+def _claim_terminal_recovery(reader, current_raw, window):
+    if not os.environ.get('READER_GC_DURABLE_MAINTENANCE') == 'true':
+        raise RuntimeError('terminal CHM recovery requires durable maintenance')
+    updated = {**window, 'callback_owner_run_id': os.environ['GITHUB_RUN_ID']}
+    raw = (json.dumps(updated, sort_keys=True, indent=2) + '\n').encode()
+    if reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != current_raw:
+        raise ValueError('terminal CHM recovery cursor changed')
+    etag = reader.reader.read_etags.get((ASSETS, maintenance.DURABLE_JOURNAL))
+    Writer().put(maintenance.DURABLE_JOURNAL, raw, etag=etag)
+    if reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != raw:
+        raise RuntimeError('terminal CHM recovery cursor readback differs')
+    return updated
+
+
+def _handoff_or_resume(reader, rows, plan, progress):
     fence = GitHubProducerFence(api=preflight.github_get)
     current_raw = reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
     window = json.loads(current_raw)
     if sha(current_raw) == preflight.MAINTENANCE_SHA:
         owner = fence.single('repos/anftm/pipeline/actions/runs/' + OLD_OWNER)
-        evidence_path, window = prepare(reader, Writer(), fence, rows, plan, progress, os.environ['GITHUB_RUN_ID'], owner)
-    else:
-        evidence_path = check_bridged(reader, rows, plan, progress, window)
-        old_owner = str(window.get('callback_owner_run_id') or '')
-        if not old_owner.isdigit():
-            raise ValueError('terminal CHM recovery owner is invalid')
-        owner = fence.single('repos/anftm/pipeline/actions/runs/' + old_owner)
-        if (old_owner != os.environ['GITHUB_RUN_ID'] and
-                (owner.get('id') != int(old_owner) or owner.get('status') != 'completed'
-                 or owner.get('path', '').split('@', 1)[0] != '.github/workflows/chm-terminal-release.yml')):
-            raise ValueError('previous terminal CHM owner is still active or unverified')
-        if window.get('restored') is not True and old_owner != os.environ['GITHUB_RUN_ID']:
-            if not os.environ.get('READER_GC_DURABLE_MAINTENANCE') == 'true':
-                raise RuntimeError('terminal CHM recovery requires durable maintenance')
-            updated = {**window, 'callback_owner_run_id': os.environ['GITHUB_RUN_ID']}
-            raw = (json.dumps(updated, sort_keys=True, indent=2) + '\n').encode()
-            if reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != current_raw:
-                raise ValueError('terminal CHM recovery cursor changed')
-            etag = reader.reader.read_etags.get((ASSETS, maintenance.DURABLE_JOURNAL))
-            Writer().put(maintenance.DURABLE_JOURNAL, raw, etag=etag)
-            if reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != raw:
-                raise RuntimeError('terminal CHM recovery cursor readback differs')
-            window = updated
+        return prepare(reader, Writer(), fence, rows, plan, progress, os.environ['GITHUB_RUN_ID'], owner)
+
+    evidence_path = check_bridged(reader, rows, plan, progress, window)
+    old_owner = str(window.get('callback_owner_run_id') or '')
+    if not old_owner.isdigit():
+        raise ValueError('terminal CHM recovery owner is invalid')
+    owner = fence.single('repos/anftm/pipeline/actions/runs/' + old_owner)
+    if (old_owner != os.environ['GITHUB_RUN_ID'] and
+            (owner.get('id') != int(old_owner) or owner.get('status') != 'completed'
+             or owner.get('path', '').split('@', 1)[0] != '.github/workflows/chm-terminal-release.yml')):
+        raise ValueError('previous terminal CHM owner is still active or unverified')
+    if window.get('restored') is not True and old_owner != os.environ['GITHUB_RUN_ID']:
+        window = _claim_terminal_recovery(reader, current_raw, window)
+    return evidence_path, window
+
+
+def _restore_producers(reader, window):
     if window.get('restored') is not True and 'terminal_restore_exclusions' not in window:
         current_raw = reader.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
         if json.loads(current_raw) != window:
@@ -320,6 +371,16 @@ def main():
     if (restored.get('restored') is not True or restored.get('callback_recovery_required')
             or any(record.get('restored') is not True for record in restored.get('repositories', {}).values())):
         raise RuntimeError('producer restoration requires recovery')
+
+
+def main():
+    _validate_release_context()
+    reader = preflight.ReadOnlyStore()
+    rows = preflight.chm.preview.load_inventory(preflight.INVENTORY)['targets']
+    _verify_reviewed_plan(reader, rows)
+    progress, plan = _bind_terminal_plan(reader, rows)
+    evidence_path, window = _handoff_or_resume(reader, rows, plan, progress)
+    _restore_producers(reader, window)
     result = {'kind': 'chm-terminal-maintenance-release', 'handoff_path': evidence_path,
               'verified_absent_objects': 972, 'original_progress_unchanged': True,
               'maintenance_restored': True, 'ordinary_gc_authorized': False,

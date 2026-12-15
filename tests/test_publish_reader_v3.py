@@ -267,8 +267,152 @@ class V3PublicationTests(unittest.TestCase):
         reader.close()
         fresh.close()
 
+    def test_dataset_reads_share_the_candidate_cache_and_preserve_exact_pins(self):
+        raw = b"12345"
+        primary = {"kind": "dataset-source", "repo": "VoiceOfML/books", "path": "folder/book.pdf",
+                   "revision": "b" * 40, "sha256": hashlib.sha256(raw).hexdigest(),
+                   "bytes": len(raw), "role": "runtime"}
+        dataset_key = (primary["repo"], primary["path"], primary["revision"])
+        preview = publish.metadata(v3.shared.PDF_PAGES_BUCKET,
+                                   f"objects/aa/{'a' * 64}/{'b' * 16}/preview/page-000001.png", b"67890")
+        bucket_key = (preview["bucket"], preview["path"])
+        self.store.objects[bucket_key] = b"67890"
+        reader = publish.CandidateReader(self.store, cache_bytes=len(raw))
+        self.addCleanup(reader.close)
+        with patch.object(publish, "read_dataset_primary", return_value=raw) as download:
+            self.assertEqual(reader(primary), raw)
+            self.assertEqual(reader(dict(primary)), raw)
+            with self.assertRaisesRegex(ValueError, "conflicting pinned dataset source"):
+                reader({**primary, "sha256": "c" * 64})
+            download.assert_called_once_with(primary)
+            self.assertEqual(reader(preview), b"67890")
+            self.assertEqual(list(reader.cache), [bucket_key])
+            self.assertEqual(reader(primary), raw)
+            self.assertEqual(download.call_args_list, [call(primary), call(primary)])
+        self.assertEqual(reader.cached_bytes, len(raw))
+        self.assertEqual(reader.dataset_sources, {dataset_key: primary})
+        self.assertEqual(reader.refs, {bucket_key: preview})
+        self.assertEqual(reader.verified, {bucket_key})
+        self.assertEqual(reader.read_stats, {"remote_reads": 3, "cache_hits": 1, "remote_bytes": 15})
+        self.assertEqual(self.store.writes, [])
 
 
+class CatalogPromotionTests(unittest.TestCase):
+    def test_conditional_promotion_writes_proof_then_cas_and_only_reads_back_on_success(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                self.check_conditional_promotion(lost=lost)
+
+    def check_conditional_promotion(self, *, lost):
+        store = Store()
+        base = {"version": 3, "kind": "reader-reading-catalog", "files": {}}
+        previous = publish.commit_catalog(store, {**base, "parent_generation": None}, None, apply=True)["pointer"]
+        old_path = previous["catalog"]["path"]
+        candidate = {**base, "parent_generation": previous["generation"]}
+        generation = text.digest(candidate)
+        raw = publish.encode({**candidate, "generation": generation})
+        path = f"reader-index/v3/generations/{generation}/catalog.json"
+        history_path = f"reader-index/v3/promotions/{generation}.json"
+        ref = publish.metadata(publish.ASSETS, path, raw)
+        pointer = {**previous, "generation": generation, "catalog": ref, "resources": [ref]}
+        now = "2026-01-02T00:00:00Z"
+        history = {"version": 1, "kind": "reader-reading-promotion", "generation": generation,
+                   "parent_generation": previous["generation"], "resources": [ref],
+                   "acks": {"hf": False, "pages": False}, "retention_days": 30, "created_at": now}
+        trace = Mock()
+        trace.read.side_effect = store.read_bytes
+        trace.put.side_effect = store.put_bytes
+        trace.guard.side_effect = store.assert_serialized_writer
+        trace.cas_read.return_value = (publish.encode(previous), '"etag"')
+
+        def put_if_match(bucket, key, wire, etag):
+            store.objects[bucket, key] = wire
+            if lost:
+                raise OSError("pointer response lost")
+
+        trace.cas_put.side_effect = put_if_match
+        with patch.object(publish.reader_lifecycle, "now_iso", return_value=now), patch.multiple(
+                store, read_bytes=trace.read, put_bytes=trace.put, assert_serialized_writer=trace.guard,
+                read_for_update=trace.cas_read, put_if_match=trace.cas_put, create=True):
+            if lost:
+                with self.assertRaisesRegex(OSError, "pointer response lost"):
+                    publish.commit_catalog(store, candidate, previous, apply=True, conditional_pointer=True)
+            else:
+                report = publish.commit_catalog(store, candidate, previous, apply=True, conditional_pointer=True)
+                self.assertEqual(report, {"generation": generation, "parent_generation": previous["generation"],
+                                          "pointer": pointer, "files": 0, "applied": True})
+        assets, current = publish.ASSETS, publish.POINTER
+        old_reads = [call.read(assets, current), call.read(assets, old_path)]
+        expected = [call.guard(publish.PROTOCOL), *old_reads,
+                    call.read(assets, path), call.put(assets, path, raw), call.read(assets, path),
+                    call.read(assets, history_path), call.put(assets, history_path, publish.encode(history)),
+                    *old_reads, *old_reads, call.cas_read(assets, current),
+                    call.cas_put(assets, current, publish.encode(pointer), '"etag"')]
+        if not lost:
+            expected.extend([call.read(assets, current), call.read(assets, path)])
+        self.assertEqual(trace.mock_calls, expected)
+        self.assertEqual(store.objects[assets, current], publish.encode(pointer))
+
+
+class PublisherCliOrderTests(unittest.TestCase):
+    def test_route_json_then_generation_then_wait_validation(self):
+        with patch.object(publish, "CentralHubStore") as store, patch("httpx.Client") as client, \
+                patch("sys.argv", ["publish_reader_v3.py", "verify-route", "--resource-json", "{"]):
+            with self.assertRaises(json.JSONDecodeError):
+                publish.main()
+            store.assert_called_once_with()
+            client.assert_not_called()
+        args = ["publish_reader_v3.py", "verify-route", "--expected-parent", "short", "--wait-seconds", "1201"]
+        with patch("sys.argv", args), patch.object(publish, "CentralHubStore"), \
+                patch("httpx.Client") as client, patch.object(publish.text, "sha", wraps=text.sha) as sha:
+            with self.assertRaises(ValueError):
+                publish.main()
+            sha.assert_called_once_with("short")
+            client.assert_not_called()
+
+    def test_reset_apply_fences_before_parsing_options(self):
+        from scripts import reader_document_reset as reset
+
+        trace = Mock()
+        trace.store.return_value = Mock(spec=Store)
+        trace.fence.return_value.check.side_effect = RuntimeError("producer window not drained")
+        args = ["publish_reader_v3.py", "reset-documents", "--apply", "--resource-json", "{"]
+        with patch("sys.argv", args), patch.object(publish, "CentralHubStore", trace.store), \
+                patch.object(reset, "DocumentProducerFence", trace.fence), patch.object(reset, "withdraw", trace.withdraw):
+            with self.assertRaisesRegex(RuntimeError, "producer window not drained"):
+                publish.main()
+        self.assertEqual(trace.mock_calls, [call.store(), call.store().assert_serialized_writer(publish.PROTOCOL),
+                                            call.fence(), call.fence().check()])
+
+    def test_consumer_refresh_reports_unknown_outcome_without_retry(self):
+        from scripts import reader_page_consumer_refresh as refresh, reader_page_consumer_store as adapter
+
+        plan = {"before": b"before", "after": b"after"}
+        report = {"outcome": "unknown", "applied": False, "detail": "状态未知"}
+        identities = {"v3_generation": "a" * 64, "old_root_sha256": "b" * 64}
+        argv = ["publish_reader_v3.py", "refresh-reader-consumers", "--apply", "--resource-json", json.dumps(identities)]
+        trace = Mock()
+        trace.store.return_value = Mock(spec=Store)
+        trace.client.return_value = Mock()
+        trace.client.return_value.__enter__ = Mock()
+        trace.client.return_value.__exit__ = Mock(return_value=False)
+        trace.prepare.return_value = plan
+        trace.apply.return_value = report
+        with patch("sys.argv", argv), patch.object(publish, "CentralHubStore", trace.store), \
+                patch.object(adapter, "ConditionalConsumerStore", trace.conditional), patch("httpx.Client", trace.client), \
+                patch.object(refresh, "prepare", trace.prepare), patch.object(refresh, "apply", trace.apply), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with self.assertRaisesRegex(RuntimeError, "history publication outcome requires inspection; do not retry"):
+                publish.main()
+            self.assertEqual(stdout.getvalue(), '{"applied": false, "detail": "状态未知", "outcome": "unknown"}\n')
+        client = trace.client.return_value.__enter__.return_value
+        conditional = trace.conditional.return_value
+        kwargs = {"current_generation": identities["v3_generation"], "old_root_sha256": identities["old_root_sha256"]}
+        self.assertEqual(trace.mock_calls, [
+            call.store(), call.store().assert_serialized_writer(publish.PROTOCOL),
+            call.conditional(trace.store.return_value), call.client(timeout=120, follow_redirects=True),
+            call.client().__enter__(), call.prepare(conditional, client, **kwargs),
+            call.apply(conditional, plan, client, **kwargs), call.client().__exit__(None, None, None)])
 
 
 class AcknowledgeAllTests(unittest.TestCase):

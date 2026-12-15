@@ -81,12 +81,12 @@ class Delivery:
             if self.before.get('state')=='complete':return False
             raise RuntimeError('prior submission requires explicit recovery; effects will not be replayed')
         self.save();return True
-    def call(self,send,token,method,path,payload=None):
-        if method in {'GET','HEAD'}:return send(token,method,path,payload)
+    def _require_mutation_state(self,method):
         if getattr(self,'poisoned',False):raise RuntimeError('prior receipt outcome unknown')
         if any(e.get('state')=='intent' for e in self.state['effects']):
             raise RuntimeError('unresolved effect blocks further mutations')
         if method not in {'POST','PUT','PATCH','DELETE'}:raise ValueError('unsupported mutation')
+    def _require_mutation_endpoint(self,method,path,payload):
         # Preserve human review: live resumed delivery never auto-merges or
         # deletes branches. Review/revert workflows provide separate controls.
         if method=='DELETE' or (path.endswith('/merge') and not getattr(self,'review_merge',False)):
@@ -95,8 +95,15 @@ class Delivery:
                 or not re.fullmatch(r'[0-9a-f]{40}',str(payload.get('sha','')))):
             raise ValueError('review merge requires exact head SHA')
         if not path.startswith('/repos/'):raise ValueError('unexpected mutation endpoint')
+    def _mutation_payload(self,method,path,payload):
         if method=='PUT' and '/contents/' in path:
-            payload={**payload,'author':IDENTITY,'committer':IDENTITY}
+            return {**payload,'author':IDENTITY,'committer':IDENTITY}
+        return payload
+    def call(self,send,token,method,path,payload=None):
+        if method in {'GET','HEAD'}:return send(token,method,path,payload)
+        self._require_mutation_state(method)
+        self._require_mutation_endpoint(method,path,payload)
+        payload=self._mutation_payload(method,path,payload)
         effect={'method':method,'path':path,'payload_sha256':digest(payload),'state':'intent'}
         self.state['effects'].append(effect);self.save()
         status,data=send(token,method,path,payload)

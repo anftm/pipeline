@@ -31,6 +31,7 @@ jobs:
       - name: Inspect published sources and both Reader consumers
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          READER_EBOOK_PROFILE_INVENTORY_ENABLED: 'true'
         run: |
           set -euo pipefail
           python -B scripts/reader_format_backlog.py --threshold 10 \
@@ -75,7 +76,8 @@ jobs:
         if: ${{ always() && steps.threshold.outcome == 'success' }}
         run: |
           python -B scripts/reader_threshold_autobuild.py verify \
-            --decision output/reader-backlog/threshold-decision.json --output output/reader-shadow
+            --decision output/reader-backlog/threshold-decision.json --output output/reader-shadow \
+            --allow-policy-deferred-profile-upgrades
       - name: Preserve only conversion reports
         if: ${{ always() && steps.threshold.outcome == 'success' }}
         uses: actions/upload-artifact@v7

@@ -62,11 +62,7 @@ def close_pull(token, repo, number):
     return True
 
 
-def main():
-    archive_token = os.environ.get("GH_PAT", "")
-    tracker_token = os.environ.get("TRACKER_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-    if not archive_token or not tracker_token:
-        raise RuntimeError("GH_PAT and TRACKER_TOKEN are required")
+def _read_review_event():
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     event = json.loads(Path(event_path).read_text(encoding="utf-8")) if event_path else {}
     issue = event.get("issue") or {}
@@ -75,16 +71,10 @@ def main():
     body = str(comment.get("body") or "")
     approve = APPROVE_RE.fullmatch(body)
     reject = REJECT_RE.fullmatch(body)
-    if not approve and not reject:
-        return
-    if not authorized(tracker_token, actor):
-        raise RuntimeError(f"{actor or 'commenter'} is not authorized to review proofreading")
-    pulls = linked_pulls(issue.get("body"))
-    if not pulls:
-        raise RuntimeError("review issue contains no linked pull requests")
-    issue_number = int(issue.get("number") or 0)
-    if not issue_number:
-        raise RuntimeError("review issue number is missing")
+    return issue, actor, approve, reject
+
+
+def _review_pulls(archive_token, pulls, approve):
     results = []
     all_resolved = True
     for pull in pulls:
@@ -108,6 +98,10 @@ def main():
             close_pull(archive_token, repo, number)
             delete_pull_branch(archive_token, repo, data)
             results.append(f"{repo}#{number}: closed")
+    return results, all_resolved
+
+
+def _report_review(tracker_token, issue_number, actor, approve, reject, results, all_resolved):
     summary = "已同意并合并/关闭相关 PR" if approve else "已拒绝本次校订"
     reason = reject.group(1) if reject else ""
     lines = [f"<!-- review-command:{actor} -->", f"**{summary}**", ""]
@@ -127,6 +121,26 @@ def main():
         "command": "approve" if approve else "reject", "actor": actor,
         "results": results, "issue_closed": all_resolved,
     }, ensure_ascii=False))
+
+
+def main():
+    archive_token = os.environ.get("GH_PAT", "")
+    tracker_token = os.environ.get("TRACKER_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+    if not archive_token or not tracker_token:
+        raise RuntimeError("GH_PAT and TRACKER_TOKEN are required")
+    issue, actor, approve, reject = _read_review_event()
+    if not approve and not reject:
+        return
+    if not authorized(tracker_token, actor):
+        raise RuntimeError(f"{actor or 'commenter'} is not authorized to review proofreading")
+    pulls = linked_pulls(issue.get("body"))
+    if not pulls:
+        raise RuntimeError("review issue contains no linked pull requests")
+    issue_number = int(issue.get("number") or 0)
+    if not issue_number:
+        raise RuntimeError("review issue number is missing")
+    results, all_resolved = _review_pulls(archive_token, pulls, approve)
+    _report_review(tracker_token, issue_number, actor, approve, reject, results, all_resolved)
 
 
 if __name__ == "__main__":

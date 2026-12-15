@@ -60,6 +60,34 @@ class SourceText(HTMLParser):
             self.fragments.append(text)
 
 
+def _read_epub_spine_documents(archive, package, opf):
+    manifest = {item.attrib["id"]: item for item in package.findall(".//{*}manifest/{*}item")}
+    docs, omitted = [], []
+    for ref in package.findall(".//{*}spine/{*}itemref"):
+        item = manifest[ref.attrib["idref"]]
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(opf), urllib.parse.unquote(item.attrib["href"].split("#")[0])))
+        text = archive.read(name).decode("utf-8")
+        root = ET.fromstring(text)
+        body = root.find(".//{*}body")
+        expected = compact("".join(body.itertext())) if body is not None else ""
+        doc = {"name": name, "html": text, "expected": expected}
+        if ref.get("linear") == "no":
+            omitted.append({"name": name, "chars": len(expected)})
+        else:
+            docs.append(doc)
+    return docs, omitted
+
+
+def _read_epub_unspined_documents(archive, spine_names):
+    unspined = []
+    for name in archive.namelist():
+        if Path(name).suffix.lower() in {".htm", ".html", ".xhtml"} and name not in spine_names:
+            root = ET.fromstring(archive.read(name))
+            body = root.find(".//{*}body")
+            unspined.append({"name": name, "chars": len(compact("".join(body.itertext()))) if body is not None else 0})
+    return unspined
+
+
 def epub_documents(path):
     with zipfile.ZipFile(path) as archive:
         if archive.testzip() is not None:
@@ -67,29 +95,11 @@ def epub_documents(path):
         rootfile = ET.fromstring(archive.read("META-INF/container.xml")).find(".//{*}rootfile")
         opf = rootfile.attrib["full-path"]
         package = ET.fromstring(archive.read(opf))
-        manifest = {item.attrib["id"]: item for item in package.findall(".//{*}manifest/{*}item")}
-        docs, omitted = [], []
-        for ref in package.findall(".//{*}spine/{*}itemref"):
-            item = manifest[ref.attrib["idref"]]
-            name = posixpath.normpath(posixpath.join(posixpath.dirname(opf), urllib.parse.unquote(item.attrib["href"].split("#")[0])))
-            text = archive.read(name).decode("utf-8")
-            root = ET.fromstring(text)
-            body = root.find(".//{*}body")
-            expected = compact("".join(body.itertext())) if body is not None else ""
-            doc = {"name": name, "html": text, "expected": expected}
-            if ref.get("linear") == "no":
-                omitted.append({"name": name, "chars": len(expected)})
-            else:
-                docs.append(doc)
+        docs, omitted = _read_epub_spine_documents(archive, package, opf)
         if not docs:
             raise ValueError("EPUB has no readable spine")
         spine_names = {doc["name"] for doc in docs} | {doc["name"] for doc in omitted}
-        unspined = []
-        for name in archive.namelist():
-            if Path(name).suffix.lower() in {".htm", ".html", ".xhtml"} and name not in spine_names:
-                root = ET.fromstring(archive.read(name))
-                body = root.find(".//{*}body")
-                unspined.append({"name": name, "chars": len(compact("".join(body.itertext()))) if body is not None else 0})
+        unspined = _read_epub_unspined_documents(archive, spine_names)
         return docs, omitted, unspined
 
 
@@ -101,7 +111,7 @@ def html_documents(path):
     return [{"name": path.name, "html": document, "expected": expected}], [], []
 
 
-def source_documents(path):
+def _listed_chm_members(path):
     listing = subprocess.run(["7z", "l", "-slt", str(path)], capture_output=True, text=True, timeout=120)
     members = re.findall(r"^Path = (.+)$", listing.stdout, re.MULTILINE)[1:]
     sizes = [int(value) for value in re.findall(r"^Size = (\d+)\s*$", listing.stdout, re.MULTILINE)]
@@ -111,36 +121,56 @@ def source_documents(path):
         normalized = member.replace("\\", "/")
         if normalized.startswith("/") or ".." in normalized.split("/"):
             raise ValueError("unsafe CHM member path")
+    return members, listing.returncode
+
+
+def _mhtml_document_rows(source, root):
     docs = []
+    message = BytesParser(policy=email.policy.default).parsebytes(source.read_bytes())
+    for index, part in enumerate(message.walk()):
+        if part.get_content_type() != "text/html":
+            continue
+        payload = part.get_payload(decode=True) or b""
+        try:
+            text = payload.decode(part.get_content_charset() or "utf-8")
+        except (LookupError, UnicodeDecodeError):
+            text = payload.decode("gb18030", "replace")
+        parser = SourceText()
+        parser.feed(text)
+        docs.append((f"{source.relative_to(root)}#{index}", parser.fragments, parser.scripts))
+    return docs
+
+
+def _source_document_rows(source, root):
+    suffix = source.suffix.lower()
+    if suffix in {".htm", ".html", ".xhtml", ".txt"}:
+        text = decode_html_source(source)
+        if suffix == ".txt":
+            return [(source.relative_to(root).as_posix(), [compact(text)], 0)]
+        parser = SourceText()
+        parser.feed(text)
+        return [(source.relative_to(root).as_posix(), parser.fragments, parser.scripts)]
+    if suffix in {".mht", ".mhtml"}:
+        return _mhtml_document_rows(source, root)
+    return []
+
+
+def _extracted_chm_documents(root, path):
+    result = subprocess.run(["7z", "x", "-y", f"-o{root}", str(path)], capture_output=True, timeout=120)
+    docs = []
+    for source in sorted(root.rglob("*")):
+        if not source.is_file() or source.is_symlink():
+            continue
+        docs.extend(_source_document_rows(source, root))
+    return docs, result
+
+
+def source_documents(path):
+    members, listing_exit = _listed_chm_members(path)
     with tempfile.TemporaryDirectory(prefix="chm-audit-") as temporary:
         root = Path(temporary)
-        result = subprocess.run(["7z", "x", "-y", f"-o{root}", str(path)], capture_output=True, timeout=120)
-        for source in sorted(root.rglob("*")):
-            if not source.is_file() or source.is_symlink():
-                continue
-            suffix = source.suffix.lower()
-            if suffix in {".htm", ".html", ".xhtml", ".txt"}:
-                text = decode_html_source(source)
-                if suffix == ".txt":
-                    docs.append((source.relative_to(root).as_posix(), [compact(text)], 0))
-                    continue
-                parser = SourceText()
-                parser.feed(text)
-                docs.append((source.relative_to(root).as_posix(), parser.fragments, parser.scripts))
-            elif suffix in {".mht", ".mhtml"}:
-                message = BytesParser(policy=email.policy.default).parsebytes(source.read_bytes())
-                for index, part in enumerate(message.walk()):
-                    if part.get_content_type() != "text/html":
-                        continue
-                    payload = part.get_payload(decode=True) or b""
-                    try:
-                        text = payload.decode(part.get_content_charset() or "utf-8")
-                    except (LookupError, UnicodeDecodeError):
-                        text = payload.decode("gb18030", "replace")
-                    parser = SourceText()
-                    parser.feed(text)
-                    docs.append((f"{source.relative_to(root)}#{index}", parser.fragments, parser.scripts))
-        return docs, {"listing_exit": listing.returncode, "extraction_exit": result.returncode,
+        docs, result = _extracted_chm_documents(root, path)
+        return docs, {"listing_exit": listing_exit, "extraction_exit": result.returncode,
                       "extraction_error": result.stderr.decode("utf-8", "replace")[:2000]}
 
 
@@ -174,14 +204,16 @@ def reader_functions(text):
     return text[text.index("const EPUB_HTML_TAGS"):text.index("function disposeReader()")]
 
 
-def audit_book(job, folder, browser_page):
-    entry = job["entry"]
+def _verify_artifacts(entry, folder):
     # Download cache names are stable; actual format is specified by manifest.
     artifact_name = "book.epub"
     for name, digest in [(artifact_name, entry["sha256"]), ("book.chm", entry["source_sha256"])]:
         if hashlib.sha256((folder / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"{name} digest mismatch")
-    artifact_path = folder / artifact_name
+    return artifact_name
+
+
+def _select_documents(entry, artifact_path):
     if entry.get("reader_mode") == "epub":
         docs, omitted, unspined = epub_documents(artifact_path)
         artifact_mode = "epub"
@@ -190,23 +222,43 @@ def audit_book(job, folder, browser_page):
         artifact_mode = "html"
     else:
         raise ValueError(f"unsupported CHM audit reader mode: {entry.get('reader_mode')}")
+    return docs, omitted, unspined, artifact_mode
+
+
+def _chapter_checks(docs, artifact_mode, browser_page):
     chapters = []
     for offset in range(0, len(docs), 24):
         chapters.extend(browser_page.evaluate(BROWSER_CHECK, {"mode": artifact_mode, "documents": docs[offset:offset + 24]}))
+    return chapters
+
+
+def _build_source_pages(source, docs):
+    book_text = "\n".join(doc["expected"] for doc in docs)
+    source_pages = []
+    for name, fragments, scripts in source:
+        text = "".join(fragments)
+        missing = [fragment for fragment in fragments if fragment not in book_text]
+        source_pages.append({"name": name, "chars": len(text), "exact_page_present": text in book_text,
+                             "scripts": scripts, "missing_chars": sum(map(len, missing)),
+                             "missing_fragments": missing})
+    return source_pages
+
+
+def _source_audit(folder, entry, docs):
     previous_path = folder / "audit.json"
     previous = json.loads(previous_path.read_text()) if previous_path.exists() else {}
     if previous.get("source_sha256") == entry["source_sha256"] and previous.get("artifact") == entry["path"] and previous.get("source_pages"):
-        source_pages, extraction = previous["source_pages"], previous["extraction"]
-    else:
-        source, extraction = source_documents(folder / "book.chm")
-        book_text = "\n".join(doc["expected"] for doc in docs)
-        source_pages = []
-        for name, fragments, scripts in source:
-            text = "".join(fragments)
-            missing = [fragment for fragment in fragments if fragment not in book_text]
-            source_pages.append({"name": name, "chars": len(text), "exact_page_present": text in book_text,
-                                 "scripts": scripts, "missing_chars": sum(map(len, missing)),
-                                 "missing_fragments": missing})
+        return previous["source_pages"], previous["extraction"]
+    source, extraction = source_documents(folder / "book.chm")
+    return _build_source_pages(source, docs), extraction
+
+
+def audit_book(job, folder, browser_page):
+    entry = job["entry"]
+    artifact_name = _verify_artifacts(entry, folder)
+    docs, omitted, unspined, artifact_mode = _select_documents(entry, folder / artifact_name)
+    chapters = _chapter_checks(docs, artifact_mode, browser_page)
+    source_pages, extraction = _source_audit(folder, entry, docs)
     return {"source_sha256": entry["source_sha256"], "keys": job["keys"], "artifact": entry["path"],
             "chapters": chapters, "omitted_spine": omitted, "unspined": unspined,
             "source_pages": source_pages, "extraction": extraction,
@@ -251,6 +303,59 @@ def summarize(root, jobs, fingerprint):
     return dict(totals)
 
 
+def _reader_sources(reader_root):
+    after = (reader_root / "static/reader.js").read_text()
+    before = subprocess.check_output(["git", "-c", f"safe.directory={reader_root}", "show", "HEAD:static/reader.js"], cwd=reader_root).decode()
+    fingerprint = hashlib.sha256((reader_functions(before) + reader_functions(after) + Path(__file__).read_text()).encode()).hexdigest()
+    return before, after, fingerprint
+
+
+def _open_audit_page(playwright, before, after):
+    browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+    page = browser.new_page()
+    for name, text in [("auditBefore", before), ("auditAfter", after)]:
+        page.add_script_tag(content=f"window.{name} = (() => {{\n{reader_functions(text)}\nreturn {{sanitizeEpubDocument,epubContentBody}};}})();")
+    return browser, page
+
+
+def _audit_job(job, root, page, fingerprint):
+    folder = root / "books" / job["entry"]["source_sha256"]
+    output = folder / "audit.json"
+    if output.exists() and json.loads(output.read_text()).get("fingerprint") == fingerprint:
+        return None
+    if not (folder / "fetch.json").exists():
+        return "waiting"
+    try:
+        result = audit_book(job, folder, page)
+    except Exception as exc:
+        result = {"error": str(exc), "type": type(exc).__name__}
+    result["fingerprint"] = fingerprint
+    output.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps({"book": job["keys"][0], "error": result.get("error"),
+        "chapters": len(result.get("chapters", [])),
+        "before_bad": sum(not row["before_equal"] for row in result.get("chapters", [])),
+        "after_bad": sum(not row["after_equal"] for row in result.get("chapters", [])),
+        "source_missing": sum(row["missing_chars"] for row in result.get("source_pages", []))}, ensure_ascii=False), flush=True)
+    return "done"
+
+
+def _run_audit_loop(root, jobs, page, fingerprint, watch):
+    while True:
+        remaining = 0
+        progress = 0
+        for job in jobs:
+            state = _audit_job(job, root, page, fingerprint)
+            if state == "waiting":
+                remaining += 1
+            elif state == "done":
+                progress += 1
+        print(json.dumps(summarize(root, jobs, fingerprint)), flush=True)
+        if not remaining or not watch:
+            break
+        if not progress:
+            time.sleep(5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", required=True, type=Path)
@@ -259,42 +364,10 @@ def main():
     args = parser.parse_args()
     root = args.snapshot.resolve()
     jobs = json.loads((root / "jobs.json").read_text())
-    after = (args.reader_root / "static/reader.js").read_text()
-    before = subprocess.check_output(["git", "-c", f"safe.directory={args.reader_root}", "show", "HEAD:static/reader.js"], cwd=args.reader_root).decode()
-    fingerprint = hashlib.sha256((reader_functions(before) + reader_functions(after) + Path(__file__).read_text()).encode()).hexdigest()
+    before, after, fingerprint = _reader_sources(args.reader_root)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        page = browser.new_page()
-        for name, text in [("auditBefore", before), ("auditAfter", after)]:
-            page.add_script_tag(content=f"window.{name} = (() => {{\n{reader_functions(text)}\nreturn {{sanitizeEpubDocument,epubContentBody}};}})();")
-        while True:
-            remaining = 0
-            progress = 0
-            for job in jobs:
-                folder = root / "books" / job["entry"]["source_sha256"]
-                output = folder / "audit.json"
-                if output.exists() and json.loads(output.read_text()).get("fingerprint") == fingerprint:
-                    continue
-                if not (folder / "fetch.json").exists():
-                    remaining += 1
-                    continue
-                try:
-                    result = audit_book(job, folder, page)
-                except Exception as exc:
-                    result = {"error": str(exc), "type": type(exc).__name__}
-                result["fingerprint"] = fingerprint
-                output.write_text(json.dumps(result, ensure_ascii=False, indent=2))
-                progress += 1
-                print(json.dumps({"book": job["keys"][0], "error": result.get("error"),
-                    "chapters": len(result.get("chapters", [])),
-                    "before_bad": sum(not row["before_equal"] for row in result.get("chapters", [])),
-                    "after_bad": sum(not row["after_equal"] for row in result.get("chapters", [])),
-                    "source_missing": sum(row["missing_chars"] for row in result.get("source_pages", []))}, ensure_ascii=False), flush=True)
-            print(json.dumps(summarize(root, jobs, fingerprint)), flush=True)
-            if not remaining or not args.watch:
-                break
-            if not progress:
-                time.sleep(5)
+        browser, page = _open_audit_page(playwright, before, after)
+        _run_audit_loop(root, jobs, page, fingerprint, args.watch)
         browser.close()
 
 

@@ -24,7 +24,7 @@ except ImportError:
     from reader_bucket_store import HubBucketStore
 
 
-def check(store, download=source.download_override, observe=consumer.observe, *, capture=None):
+def _read_manifest(store):
     before = store.read_bytes(lifecycle.BUCKET, 'current.json')
     manifest = json.loads(before)
     if manifest.get('format') != 2:
@@ -36,6 +36,10 @@ def check(store, download=source.download_override, observe=consumer.observe, *,
     lifecycle.sha(recorded.get('sha256'))
     if type(recorded.get('bytes')) is not int or recorded['bytes'] <= 0:
         raise ValueError('current CW:0 byte size is invalid')
+    return before, manifest, refs, recorded
+
+
+def _capture_source(download, capture):
     if capture is None:
         with tempfile.TemporaryDirectory(prefix='ccrd-source-readonly-') as directory:
             target = Path(directory) / 'source.txt'
@@ -45,22 +49,41 @@ def check(store, download=source.download_override, observe=consumer.observe, *,
         raw, observed = capture()
         if not isinstance(observed, dict) or observed.get('source_stable') is not True:
             raise ValueError('pinned CW:0 source is not stable')
+    return raw, observed
+
+
+def _source_identity(raw, observed):
     if not isinstance(raw, bytes) or len(raw) > source.MAX_OVERRIDE_BYTES or not isinstance(observed, dict):
         raise ValueError('invalid CW:0 source snapshot')
     actual = {'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)}
     if not raw or any(observed.get(field) != value for field, value in actual.items()):
         raise ValueError('downloaded CW:0 identity is inconsistent')
     raw.decode('utf-8')
-    recorded_identity = {field: recorded[field] for field in ('sha256', 'bytes')}
-    observed_consumer = observe(manifest['generation'], recorded_identity)
-    if store.read_bytes(lifecycle.BUCKET, 'current.json') != before:
-        raise RuntimeError('current CCRD manifest changed during the check')
-    result = {'version': 1, 'kind': 'ccrd-four-source-readonly-check',
+    return actual
+
+
+def _recorded_identity(recorded):
+    return {field: recorded[field] for field in ('sha256', 'bytes')}
+
+
+def _check_report(manifest, before, refs, recorded_identity, actual, observed_consumer):
+    return {'version': 1, 'kind': 'ccrd-four-source-readonly-check',
             'generation': manifest['generation'], 'current_sha256': hashlib.sha256(before).hexdigest(),
             'sources': sorted(manifest['databases']), 'declared_resources': len(refs),
             'recorded': recorded_identity, 'upstream': actual, 'source_changed': actual != recorded_identity,
             'consumer': observed_consumer, 'remote_writes': 0, 'publication_ready': False,
             'scope': 'four-source manifest, upstream snapshot and CW:0 consumer bytes; other consumer bytes unverified'}
+
+
+def check(store, download=source.download_override, observe=consumer.observe, *, capture=None):
+    before, manifest, refs, recorded = _read_manifest(store)
+    raw, observed = _capture_source(download, capture)
+    actual = _source_identity(raw, observed)
+    recorded_identity = _recorded_identity(recorded)
+    observed_consumer = observe(manifest['generation'], recorded_identity)
+    if store.read_bytes(lifecycle.BUCKET, 'current.json') != before:
+        raise RuntimeError('current CCRD manifest changed during the check')
+    result = _check_report(manifest, before, refs, recorded_identity, actual, observed_consumer)
     if capture is not None:
         result['source_observation'] = observed
     return result

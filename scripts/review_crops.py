@@ -44,27 +44,44 @@ def requested_crops(request: dict) -> list[tuple[int, dict, list[tuple[int, list
     return result
 
 
+def _preview_paths(meta: dict) -> list:
+    return (meta.get("page_previews") or {}).get("paths") or []
+
+
+def _meta_path(meta: dict) -> str | None:
+    path = meta.get("path")
+    if path:
+        return str(path)
+    return None
+
+
+def _single_source_path(meta: dict, page: int) -> str | None:
+    previews = _preview_paths(meta)
+    if previews:
+        if page > len(previews):
+            raise RuntimeError(f"source mirror has no preview for page {page}")
+        return str(previews[page - 1])
+    if page != 1:
+        raise RuntimeError(f"single source image cannot provide page {page}")
+    return _meta_path(meta)
+
+
+def _indexed_source_path(meta: dict) -> str | None:
+    previews = _preview_paths(meta)
+    if previews:
+        return str(previews[0])
+    return _meta_path(meta)
+
+
 def source_path(source_files: list[str], files: dict, page: int) -> str:
     if len(source_files) == 1:
-        meta = files.get(source_files[0]) or {}
-        previews = (meta.get("page_previews") or {}).get("paths") or []
-        if previews:
-            if page > len(previews):
-                raise RuntimeError(f"source mirror has no preview for page {page}")
-            return str(previews[page - 1])
-        if page != 1:
-            raise RuntimeError(f"single source image cannot provide page {page}")
-        path = meta.get("path")
-        if path:
-            return str(path)
+        path = _single_source_path(files.get(source_files[0]) or {}, page)
+        if path is not None:
+            return path
     elif 1 <= page <= len(source_files):
-        meta = files.get(source_files[page - 1]) or {}
-        previews = (meta.get("page_previews") or {}).get("paths") or []
-        if previews:
-            return str(previews[0])
-        path = meta.get("path")
-        if path:
-            return str(path)
+        path = _indexed_source_path(files.get(source_files[page - 1]) or {})
+        if path is not None:
+            return path
     raise RuntimeError(f"source mirror cannot resolve parse page {page}")
 
 
@@ -126,28 +143,22 @@ def montage_bytes(api, revision: str, source_files: list[str], files: dict, page
     return value
 
 
-def build_review_crops(request: dict) -> list[dict]:
-    crops = requested_crops(request)
-    if not crops:
-        return []
-    token = os.environ.get("HF_TOKEN", "")
-    if not token:
-        raise RuntimeError("HF_TOKEN is required for cropped parse review images")
-    body = request.get("body") if isinstance(request.get("body"), dict) else request
+def _validate_source_files(body: dict) -> list[str]:
     source_files = body.get("source_files")
     if not isinstance(source_files, list) or not source_files or any(not isinstance(value, str) for value in source_files):
         raise RuntimeError("parse review source files are invalid")
+    return source_files
 
-    from huggingface_hub import CommitOperationAdd, HfApi
 
-    api = HfApi(token=token)
-    revision = api.repo_info(HF_REPOSITORY, repo_type="dataset").sha
+def _manifest_files(api, revision: str) -> dict:
     manifest_path = api.hf_hub_download(
         repo_id=HF_REPOSITORY, repo_type="dataset", filename="manifest.json", revision=revision,
     )
     with open(manifest_path, encoding="utf-8") as stream:
-        files = (json.load(stream) or {}).get("files") or {}
+        return (json.load(stream) or {}).get("files") or {}
 
+
+def _crop_assets(crops, api, revision: str, source_files: list[str], files: dict):
     assets = []
     data_by_path = {}
     total = 0
@@ -165,15 +176,42 @@ def build_review_crops(request: dict) -> list[dict]:
             "pages": [page for page, _thresholds in pages],
             "path": path,
         })
+    return assets, data_by_path
+
+
+def _commit_assets(api, revision: str, data_by_path: dict, operation_add) -> str:
     commit = api.create_commit(
         repo_id=HF_REPOSITORY,
         repo_type="dataset",
-        operations=[CommitOperationAdd(path_in_repo=path, path_or_fileobj=value) for path, value in sorted(data_by_path.items())],
+        operations=[operation_add(path_in_repo=path, path_or_fileobj=value) for path, value in sorted(data_by_path.items())],
         commit_message="Add BHA parse review crops",
         parent_commit=revision,
     )
-    output_revision = commit.oid
-    base = f"https://huggingface.co/datasets/{HF_REPOSITORY}/resolve/{output_revision}"
+    return commit.oid
+
+
+def _attach_urls(assets: list[dict], revision: str) -> None:
+    base = f"https://huggingface.co/datasets/{HF_REPOSITORY}/resolve/{revision}"
     for asset in assets:
         asset["url"] = f"{base}/{urllib.parse.quote(asset['path'], safe='/')}"
+
+
+def build_review_crops(request: dict) -> list[dict]:
+    crops = requested_crops(request)
+    if not crops:
+        return []
+    token = os.environ.get("HF_TOKEN", "")
+    if not token:
+        raise RuntimeError("HF_TOKEN is required for cropped parse review images")
+    body = request.get("body") if isinstance(request.get("body"), dict) else request
+    source_files = _validate_source_files(body)
+
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    api = HfApi(token=token)
+    revision = api.repo_info(HF_REPOSITORY, repo_type="dataset").sha
+    files = _manifest_files(api, revision)
+    assets, data_by_path = _crop_assets(crops, api, revision, source_files, files)
+    output_revision = _commit_assets(api, revision, data_by_path, CommitOperationAdd)
+    _attach_urls(assets, output_revision)
     return assets

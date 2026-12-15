@@ -105,12 +105,23 @@ def _verify_candidate_sources(manifest, expected_digest, *, revision=None):
         raise CandidateSourcesChanged('search candidate sources changed before update')
 
 
-def apply_once(store, *, api, operation_id: str, hub=None) -> dict:
+def _pending_space_operation(store, operation_id):
     current = tx.load(store)
     pending = current.record['pending'] if current is not None else None
     if (current is None or not isinstance(pending, dict) or pending.get('site') != 'space'
             or pending.get('operation') not in {'apply', 'rollback'} or pending.get('operation_id') != operation_id):
         raise ValueError('no exact pending Space operation')
+    return current, pending
+
+
+def _operation_target(current, pending):
+    if pending['operation'] == 'rollback':
+        return current.record['parent_pointer']['desired']
+    return current.record['candidate']
+
+
+def apply_once(store, *, api, operation_id: str, hub=None) -> dict:
+    current, pending = _pending_space_operation(store, operation_id)
     if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('search desired pointer changed before Space update')
     # A durable intent alone does not prove that the candidate objects or
@@ -118,7 +129,7 @@ def apply_once(store, *, api, operation_id: str, hub=None) -> dict:
     # exact intended generation immediately before consuming the write claim.
     if hub is None:
         raise ValueError('Space update requires a fresh target generation check')
-    target = current.record['parent_pointer']['desired'] if pending['operation'] == 'rollback' else current.record['candidate']
+    target = _operation_target(current, pending)
     manifest = adoption.validate_generation(hub, target)
     if pending['operation'] == 'apply':
         _verify_candidate_sources(manifest, current.record['source_revisions_sha256'])
@@ -146,6 +157,80 @@ def search_parent_bytes(current: tx.Current) -> bytes:
 SPACE_GIT_URL = 'https://huggingface.co/spaces/VoiceOfML/Search'
 
 
+def _is_test_path(path):
+    return path.startswith('tests/') and path.endswith('.py')
+
+
+def _validate_reviewed_path(path):
+    if (not (_is_test_path(path) or (path.startswith('static/reader/') and path.endswith('.mjs')))
+            or str(PurePosixPath(path)) != path
+            or any(part in {'', '.', '..'} for part in path.split('/'))
+            or any(ord(char) < 32 for char in path) or any(char in path for char in '\\*?[]')):
+        raise ValueError('reviewed Space path must be an exact tests Python or static/reader mjs file')
+
+
+def _reviewed_successor_paths(test_path, reviewed_paths):
+    if reviewed_paths is not None and not isinstance(reviewed_paths, (list, tuple)):
+        raise ValueError('reviewed Space paths must be an explicit list')
+    paths = list(reviewed_paths or [])
+    if test_path is not None:
+        if not isinstance(test_path, str) or not _is_test_path(test_path):
+            raise ValueError('legacy reviewed test path must be a tests Python file')
+        paths.append(test_path)
+    if not paths or any(not isinstance(path, str) for path in paths) or len(paths) != len(set(paths)):
+        raise ValueError('reviewed Space paths must be nonempty and unique')
+    for path in paths:
+        _validate_reviewed_path(path)
+    return paths
+
+
+def _space_ancestor_chain(git, expected_revision, successor):
+    chain = [successor]
+    for _ in range(31):
+        commit = git('cat-file', 'commit', chain[-1])
+        parents = [line[7:].decode('ascii') for line in commit.split(b'\n\n', 1)[0].splitlines()
+                   if line.startswith(b'parent ')]
+        if len(parents) != 1:
+            raise ValueError('reviewed Space successor requires a single-parent chain')
+        chain.append(parents[0])
+        if parents[0] == expected_revision:
+            return chain
+    raise ValueError('expected Space ancestor not reached within 31 successors')
+
+
+def _space_tree(git, sha):
+    raw = git('ls-tree', '-r', '-z', '--full-tree', sha)
+    entries = {}
+    for entry in raw.split(b'\0'):
+        if not entry:
+            continue
+        metadata, path = entry.split(b'\t', 1)
+        if path in entries:
+            raise ValueError('duplicate Space Git tree path')
+        entries[path] = metadata
+    return raw, entries
+
+
+def _reviewed_space_file(path, before, after):
+    key = path.encode('utf8')
+    if key not in after:
+        raise ValueError('reviewed Space file deletion is not allowed')
+    new_mode, new_type, new_blob = after[key].split()
+    old_mode, old_type, old_blob = before[key].split() if key in before else (None, None, None)
+    mode_error = 'reviewed Space files require unchanged mode; only regular 100644 tests may be added'
+    if new_type != b'blob' or new_mode not in {b'100644', b'100755'}:
+        raise ValueError(mode_error)
+    if key in before:
+        if old_mode != new_mode or old_type != b'blob':
+            raise ValueError(mode_error)
+    elif not path.startswith('tests/') or new_mode != b'100644':
+        raise ValueError(mode_error)
+    return {'path': path, 'before_blob': old_blob.decode('ascii') if old_blob else None,
+            'after_blob': new_blob.decode('ascii'),
+            'before_mode': old_mode.decode('ascii') if old_mode else None,
+            'after_mode': new_mode.decode('ascii')}
+
+
 def verify_reviewed_successor(*, expected_revision, successor, test_path=None, reviewed_paths=None) -> dict:
     """Verify a bounded single-parent chain and the exact manually reviewed diff.
 
@@ -155,23 +240,7 @@ def verify_reviewed_successor(*, expected_revision, successor, test_path=None, r
     if (not isinstance(successor, str) or not SHA.fullmatch(successor)
             or not SHA.fullmatch(expected_revision) or successor == expected_revision):
         raise ValueError('reviewed Space successor requires two distinct exact SHAs')
-    if reviewed_paths is not None and not isinstance(reviewed_paths, (list, tuple)):
-        raise ValueError('reviewed Space paths must be an explicit list')
-    paths = list(reviewed_paths or [])
-    if test_path is not None:
-        if not isinstance(test_path, str) or not test_path.startswith('tests/') or not test_path.endswith('.py'):
-            raise ValueError('legacy reviewed test path must be a tests Python file')
-        paths.append(test_path)
-    if not paths or any(not isinstance(path, str) for path in paths) or len(paths) != len(set(paths)):
-        raise ValueError('reviewed Space paths must be nonempty and unique')
-    for path in paths:
-        if (not isinstance(path, str)
-                or not ((path.startswith('tests/') and path.endswith('.py'))
-                        or (path.startswith('static/reader/') and path.endswith('.mjs')))
-                or str(PurePosixPath(path)) != path
-                or any(part in {'', '.', '..'} for part in path.split('/'))
-                or any(ord(char) < 32 for char in path) or any(char in path for char in '\\*?[]')):
-            raise ValueError('reviewed Space path must be an exact tests Python or static/reader mjs file')
+    paths = _reviewed_successor_paths(test_path, reviewed_paths)
     with tempfile.TemporaryDirectory(prefix='search-space-successor-') as directory:
         def git(*args):
             return subprocess.run(['git', '-C', directory, '-c', 'credential.helper=',
@@ -180,126 +249,107 @@ def verify_reviewed_successor(*, expected_revision, successor, test_path=None, r
                                   env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_LFS_SKIP_SMUDGE': '1'}).stdout
         git('init', '--bare', '--quiet')
         git('fetch', '--quiet', '--no-tags', '--depth=32', SPACE_GIT_URL, successor)
-        chain = [successor]
-        for _ in range(31):
-            commit = git('cat-file', 'commit', chain[-1])
-            parents = [line[7:].decode('ascii') for line in commit.split(b'\n\n', 1)[0].splitlines()
-                       if line.startswith(b'parent ')]
-            if len(parents) != 1:
-                raise ValueError('reviewed Space successor requires a single-parent chain')
-            chain.append(parents[0])
-            if parents[0] == expected_revision:
-                break
-        else:
-            raise ValueError('expected Space ancestor not reached within 31 successors')
-
-        def tree(sha):
-            raw = git('ls-tree', '-r', '-z', '--full-tree', sha)
-            entries = {}
-            for entry in raw.split(b'\0'):
-                if not entry:
-                    continue
-                metadata, path = entry.split(b'\t', 1)
-                if path in entries:
-                    raise ValueError('duplicate Space Git tree path')
-                entries[path] = metadata
-            return raw, entries
-        before_raw, before = tree(expected_revision)
-        after_raw, after = tree(successor)
+        chain = _space_ancestor_chain(git, expected_revision, successor)
+        before_raw, before = _space_tree(git, expected_revision)
+        after_raw, after = _space_tree(git, successor)
         changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
         if changed != {path.encode('utf8') for path in paths}:
             raise ValueError('Space successor changes paths outside the exact reviewed allowlist')
-        files = []
-        for path in sorted(paths):
-            key = path.encode('utf8')
-            if key not in after:
-                raise ValueError('reviewed Space file deletion is not allowed')
-            new_mode, new_type, new_blob = after[key].split()
-            old_mode, old_type, old_blob = before[key].split() if key in before else (None, None, None)
-            if (new_type != b'blob' or new_mode not in {b'100644', b'100755'}
-                    or (key in before and (old_mode != new_mode or old_type != b'blob'))
-                    or (key not in before and (not path.startswith('tests/') or new_mode != b'100644'))):
-                raise ValueError('reviewed Space files require unchanged mode; only regular 100644 tests may be added')
-            files.append({'path': path, 'before_blob': old_blob.decode('ascii') if old_blob else None,
-                          'after_blob': new_blob.decode('ascii'),
-                          'before_mode': old_mode.decode('ascii') if old_mode else None,
-                          'after_mode': new_mode.decode('ascii')})
+        files = [_reviewed_space_file(path, before, after) for path in sorted(paths)]
         return {'expected_revision': expected_revision, 'successor': successor, 'reviewed_test_path': test_path,
                 'chain': list(reversed(chain)), 'files': files,
                 'before_tree_sha256': hashlib.sha256(before_raw).hexdigest(),
                 'after_tree_sha256': hashlib.sha256(after_raw).hexdigest()}
 
 
-def reconcile(store, *, api, hub, get, operation_id: str,
-              reviewed_successor=None, reviewed_test_path=None, reviewed_paths=None, poll_runtime=False) -> dict:
-    """Observe one operation; the daily poller may defer on an exact-revision restart."""
-    current = tx.load(store)
-    pending = current.record['pending'] if current is not None else None
-    if (current is None or not isinstance(pending, dict) or pending.get('site') != 'space'
-            or pending.get('operation') not in {'apply', 'rollback'} or pending.get('operation_id') != operation_id):
-        raise ValueError('no exact pending Space operation')
-    tx.audit_history(store, current)
-    if store.read_pointer() != search_parent_bytes(current):
-        raise ValueError('search desired pointer changed before Space reconciliation')
+def _reconciliation_revision(api, pending, reviewed_successor, reviewed_test_path, reviewed_paths, poll_runtime):
     expected_revision = pending['expected_revision']
-    witness = None
-    if reviewed_successor is not None or reviewed_test_path is not None or reviewed_paths is not None:
-        if pending['operation'] != 'apply' or not pending.get('write_claim'):
-            raise ValueError('reviewed successor requires a consumed Space apply claim')
-        witness = verify_reviewed_successor(expected_revision=expected_revision,
-                                            successor=reviewed_successor, test_path=reviewed_test_path,
-                                            reviewed_paths=reviewed_paths)
-        expected_revision = reviewed_successor
-        if not poll_runtime:
-            deploy.runtime(api, expected_sha=expected_revision)
+    if reviewed_successor is None and reviewed_test_path is None and reviewed_paths is None:
+        return expected_revision, None
+    if pending['operation'] != 'apply' or not pending.get('write_claim'):
+        raise ValueError('reviewed successor requires a consumed Space apply claim')
+    witness = verify_reviewed_successor(expected_revision=expected_revision,
+                                        successor=reviewed_successor, test_path=reviewed_test_path,
+                                        reviewed_paths=reviewed_paths)
+    if not poll_runtime:
+        deploy.runtime(api, expected_sha=reviewed_successor)
+    return reviewed_successor, witness
 
-    def building():
-        return {'kind': 'search-space-observation', 'operation': operation_id, 'status': 'building',
-                'journal_advanced': False, 'external_writers_verified': False}
 
-    def running():
-        if not poll_runtime:
-            deploy.runtime(api, expected_sha=expected_revision)
-            return True
-        stage = runtime_stage(api, expected_sha=expected_revision)
-        if stage in WAIT_STAGES:
-            return False
-        if stage != 'RUNNING':
-            raise ValueError('Space runtime is unavailable: ' + str(stage))
+def _runtime_is_running(api, expected_revision, poll_runtime):
+    if not poll_runtime:
+        deploy.runtime(api, expected_sha=expected_revision)
         return True
+    stage = runtime_stage(api, expected_sha=expected_revision)
+    if stage in WAIT_STAGES:
+        return False
+    if stage != 'RUNNING':
+        raise ValueError('Space runtime is unavailable: ' + str(stage))
+    return True
 
+
+def _target_runtime_ready(api, expected_revision):
+    state = api.get_space_runtime(deploy.SPACE)
+    sha = _runtime_sha(state)
+    if state.stage == 'RUNNING_BUILDING' and sha in (None, expected_revision):
+        return False
+    if state.stage != 'RUNNING' or sha != expected_revision:
+        raise ValueError('Space runtime is unavailable or running an unexpected revision')
+    deploy.runtime(api, expected_sha=expected_revision)
+    return True
+
+
+def _reconciliation_config(api, current, pending, poll_runtime):
     configured, updated = deploy.variable(api)
     source = pending['config_before']['generation']
-    target = current.record['parent_pointer']['desired'] if pending['operation'] == 'rollback' else current.record['candidate']
+    target = _operation_target(current, pending)
     if configured not in {source, target}:
         raise ValueError('Space configuration is neither the source nor the requested target')
     if ((poll_runtime or configured == target or pending['operation'] == 'rollback')
             and deploy._timestamp(updated) < deploy._timestamp(pending['config_before']['updated_at'])):
         raise ValueError('Space configuration timestamp moved backwards')
-    if poll_runtime and not running():
-        return building()
-    if configured == source:
-        status = 'candidate-configured' if pending['operation'] == 'rollback' else 'parent-configured'
-        return {'kind': 'search-space-observation', 'operation': operation_id, 'status': status,
-                'journal_advanced': False, 'external_writers_verified': False}
-    if not poll_runtime:
-        state = api.get_space_runtime(deploy.SPACE)
-        sha = _runtime_sha(state)
-        if state.stage == 'RUNNING_BUILDING' and sha in (None, expected_revision):
-            return building()
-        if state.stage != 'RUNNING' or sha != expected_revision:
-            raise ValueError('Space runtime is unavailable or running an unexpected revision')
-        deploy.runtime(api, expected_sha=expected_revision)
+    return configured, updated, source, target
+
+
+def _read_loaded_receipt(store, current, *, api, hub, get, target, config):
     manifest = adoption.validate_generation(hub, target)
     actual = receipts.observe('space', target, manifest, get=get)
     if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('search desired pointer changed during Space reconciliation')
     configured_after, updated_after = deploy.variable(api)
-    if (configured_after, updated_after) != (configured, updated):
+    if (configured_after, updated_after) != config:
         raise ValueError('Space configuration changed during reconciliation')
-    if not running():
+    return actual
+
+
+def _space_observation(operation_id, status):
+    return {'kind': 'search-space-observation', 'operation': operation_id, 'status': status,
+            'journal_advanced': False, 'external_writers_verified': False}
+
+
+def reconcile(store, *, api, hub, get, operation_id: str,
+              reviewed_successor=None, reviewed_test_path=None, reviewed_paths=None, poll_runtime=False) -> dict:
+    """Observe one operation; the daily poller may defer on an exact-revision restart."""
+    current, pending = _pending_space_operation(store, operation_id)
+    tx.audit_history(store, current)
+    if store.read_pointer() != search_parent_bytes(current):
+        raise ValueError('search desired pointer changed before Space reconciliation')
+    expected_revision, witness = _reconciliation_revision(
+        api, pending, reviewed_successor, reviewed_test_path, reviewed_paths, poll_runtime,
+    )
+    configured, updated, source, target = _reconciliation_config(api, current, pending, poll_runtime)
+    if poll_runtime and not _runtime_is_running(api, expected_revision, poll_runtime):
+        return _space_observation(operation_id, 'building')
+    if configured == source:
+        status = 'candidate-configured' if pending['operation'] == 'rollback' else 'parent-configured'
+        return _space_observation(operation_id, status)
+    if not poll_runtime and not _target_runtime_ready(api, expected_revision):
+        return _space_observation(operation_id, 'building')
+    actual = _read_loaded_receipt(store, current, api=api, hub=hub, get=get, target=target,
+                                  config=(configured, updated))
+    if not _runtime_is_running(api, expected_revision, poll_runtime):
         # A rebuild during readback invalidates this receipt. Poll from scratch.
-        return building()
+        return _space_observation(operation_id, 'building')
     if witness is not None:
         evidence = json.loads(actual)
         evidence['details']['reviewed_space_successor'] = witness

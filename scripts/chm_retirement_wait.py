@@ -13,32 +13,67 @@ WORKFLOW = '.github/workflows/chm-epub-retirement.yml'
 REPOSITORY = 'anftm/pipeline'
 
 
-def waiting_producers(fence):
-    """Return live producers; admit a scheduler-stuck ghost only with no jobs/checks."""
+def _selected_producers(fence):
     selected = {}
     for status in ('in_progress', 'queued', 'pending', 'waiting', 'requested'):
         for page in fence.api(f'repos/{REPOSITORY}/actions/runs?status={status}&per_page=100'):
             for run in page['workflow_runs']:
                 if run.get('status') != 'completed' and producer_path(run.get('path', '')):
                     selected[run['id']] = run
+    return selected
+
+
+def _has_no_ghost_jobs_or_checks(jobs, checks):
+    if any(page.get('jobs') != [] or page.get('total_count') != 0 for page in jobs):
+        return False
+    if any(page.get('check_runs') != [] or page.get('total_count') != 0 for page in checks):
+        return False
+    return True
+
+
+def _ghost_before_matches_run(before, run):
+    if before.get('id') != run['id']:
+        return False
+    if before.get('status') not in {'queued', 'pending'}:
+        return False
+    if age_minutes(before.get('updated_at')) < 30:
+        return False
+    if type(before.get('run_attempt')) is not int or before['run_attempt'] < 1:
+        return False
+    return True
+
+
+def _ghost_observed_stable(before, after, run, jobs, checks):
+    if not jobs or not checks:
+        return False
+    if not _ghost_before_matches_run(before, run):
+        return False
+    identity = ('id', 'status', 'run_attempt', 'updated_at', 'check_suite_id')
+    if any(before.get(key) != after.get(key) for key in identity):
+        return False
+    if not _has_no_ghost_jobs_or_checks(jobs, checks):
+        return False
+    return True
+
+
+def _is_stable_unstarted_ghost(fence, run):
+    endpoint = f"repos/{REPOSITORY}/actions/runs/{run['id']}"
+    before = fence.single(endpoint)
+    jobs = fence.api(endpoint + '/jobs?filter=all&per_page=100')
+    checks = fence.api(f"repos/{REPOSITORY}/check-suites/{before['check_suite_id']}/check-runs?per_page=100")
+    after = fence.single(endpoint)
+    return _ghost_observed_stable(before, after, run, jobs, checks)
+
+
+def waiting_producers(fence):
+    """Return live producers; admit a scheduler-stuck ghost only with no jobs/checks."""
+    selected = _selected_producers(fence)
     waiting = []
     for run in selected.values():
         if run.get('status') not in {'queued', 'pending'} or age_minutes(run.get('updated_at')) < 30:
             waiting.append(run['id'])
             continue
-        endpoint = f"repos/{REPOSITORY}/actions/runs/{run['id']}"
-        before = fence.single(endpoint)
-        jobs = fence.api(endpoint + '/jobs?filter=all&per_page=100')
-        checks = fence.api(f"repos/{REPOSITORY}/check-suites/{before['check_suite_id']}/check-runs?per_page=100")
-        after = fence.single(endpoint)
-        identity = ('id', 'status', 'run_attempt', 'updated_at', 'check_suite_id')
-        if (not jobs or not checks or before.get('id') != run['id']
-                or before.get('status') not in {'queued', 'pending'}
-                or age_minutes(before.get('updated_at')) < 30
-                or type(before.get('run_attempt')) is not int or before['run_attempt'] < 1
-                or any(before.get(key) != after.get(key) for key in identity)
-                or any(page.get('jobs') != [] or page.get('total_count') != 0 for page in jobs)
-                or any(page.get('check_runs') != [] or page.get('total_count') != 0 for page in checks)):
+        if not _is_stable_unstarted_ghost(fence, run):
             waiting.append(run['id'])
     return sorted(waiting)
 

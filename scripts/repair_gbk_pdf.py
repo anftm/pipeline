@@ -45,7 +45,10 @@ def repairable_font(font) -> str | None:
     descriptor = font.get("/FontDescriptor")
     if descriptor is None or name not in FONT_NAMES:
         return None
-    descriptor = descriptor.get_object()
+    return _repairable_font_with_descriptor(font, name, descriptor.get_object())
+
+
+def _repairable_font_with_descriptor(font, name, descriptor) -> str | None:
     descriptor_name = font_name(descriptor.get("/FontName"))
     # The combined edition lost descriptor names and ToUnicode entirely.
     combined_placeholder = (font.get("/ToUnicode") is None
@@ -58,11 +61,19 @@ def repairable_font(font) -> str | None:
         return None
     if any(key in descriptor for key in ("/FontFile", "/FontFile2", "/FontFile3")):
         return None
-    widths = font.get("/Widths")
-    if (font.get("/FirstChar") != 0 or font.get("/LastChar") != 255
-            or widths is None or len(widths.get_object()) != 256
-            or any(width != 500 for width in widths.get_object())):
+    if not _has_gbk_widths(font):
         return None
+    return _gbk_name_for_cmap(font, name, descriptor_name, combined_placeholder, small_song_heading)
+
+
+def _has_gbk_widths(font) -> bool:
+    widths = font.get("/Widths")
+    return not (font.get("/FirstChar") != 0 or font.get("/LastChar") != 255
+                or widths is None or len(widths.get_object()) != 256
+                or any(width != 500 for width in widths.get_object()))
+
+
+def _gbk_name_for_cmap(font, name, descriptor_name, combined_placeholder, small_song_heading) -> str | None:
     unicode_map = font.get("/ToUnicode")
     if combined_placeholder or (unicode_map is None and
                                 (FONT_NAMES.get(descriptor_name) == FONT_NAMES[name] or small_song_heading)):

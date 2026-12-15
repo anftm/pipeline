@@ -56,81 +56,90 @@ def require_clear(store):
     except FileNotFoundError:
         current_raw = None
     if current_raw is not None:
-        try:
-            current = json.loads(current_raw)
-        except (TypeError, ValueError) as error:
-            raise RuntimeError('invalid maintenance journal blocks generic GC') from error
-        if (not isinstance(current, dict) or current.get('kind') != 'reader-maintenance-journal'
-                or current.get('version') != 1):
-            raise RuntimeError('invalid maintenance journal blocks generic GC')
-        if (current.get('maintenance_id') == ORIGINAL_MAINTENANCE
-                or current.get('callback_recovery_required')
-                or current.get('callback_mutation_started') and not current.get('callback_committed')):
-            raise RuntimeError('unfinished CHM callback or maintenance journal blocks generic GC')
+        _check_current_journal(current_raw)
+    _check_transaction_markers(store, current_raw)
+
+
+def _decode_journal(raw):
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError('invalid maintenance journal blocks generic GC') from error
+
+
+def _is_maintenance_journal(value):
+    return (isinstance(value, dict) and value.get('kind') == 'reader-maintenance-journal'
+            and value.get('version') == 1)
+
+
+def _check_current_journal(raw):
+    current = _decode_journal(raw)
+    if not _is_maintenance_journal(current):
+        raise RuntimeError('invalid maintenance journal blocks generic GC')
+    if (current.get('maintenance_id') == ORIGINAL_MAINTENANCE
+            or current.get('callback_recovery_required')
+            or current.get('callback_mutation_started') and not current.get('callback_committed')):
+        raise RuntimeError('unfinished CHM callback or maintenance journal blocks generic GC')
+
+
+def _assert_bucket_available(store):
+    try:
+        if callable(getattr(store, '_location', None)) and callable(getattr(store, '_client', None)):
+            namespace, bucket = store._location(shared.READER_ASSETS_BUCKET)
+            store._client(namespace).head_bucket(Bucket=bucket)
+        elif callable(getattr(getattr(store, 'api', None), 'bucket_info', None)):
+            info = store.api.bucket_info(shared.READER_ASSETS_BUCKET, token=store.token(shared.READER_ASSETS_BUCKET))
+            if getattr(info, 'id', None) != shared.READER_ASSETS_BUCKET:
+                raise ValueError('bucket identity differs')
+        else:
+            raise ValueError('bucket availability cannot be checked')
+    except Exception as error:
+        raise RuntimeError('CHM bucket availability is unverified') from error
+
+
+def _require_absent_retention_root(store, message):
+    try:
+        store.read_bytes(shared.READER_ASSETS_BUCKET, 'reader-index/chm-epub-withdrawal-retention.json')
+    except FileNotFoundError:
+        _assert_bucket_available(store)
+    else:
+        raise RuntimeError(message)
+
+
+def _check_empty_transaction_inventory(store, listing, before, current_raw):
+    # An empty LIST can reflect deletion or a stale snapshot. Until a reviewed
+    # release, preserve the original retention root and its chapter references.
+    _require_absent_retention_root(store, 'CHM retention root blocks generic GC pending reviewed release')
+    try:
+        window_raw = store.read_bytes(shared.READER_ASSETS_BUCKET, maintenance.DURABLE_JOURNAL)
+    except FileNotFoundError as error:
+        raise RuntimeError('missing maintenance journal blocks generic GC') from error
+    if window_raw != current_raw:
+        raise RuntimeError('CHM maintenance journal changed during GC guard')
+    window = _decode_journal(window_raw)
+    if (not _is_maintenance_journal(window) or window.get('maintenance_id') == ORIGINAL_MAINTENANCE
+            or (window.get('callback_mutation_started') and not window.get('callback_committed'))
+            or window.get('callback_recovery_required')):
+        raise RuntimeError('maintenance journal does not clear an unfinished CHM callback')
+    if (listing(shared.READER_ASSETS_BUCKET, (CHM_PREFIX,)) != before
+            or store.read_bytes(shared.READER_ASSETS_BUCKET, maintenance.DURABLE_JOURNAL) != window_raw):
+        raise RuntimeError('CHM maintenance inventory changed during GC guard')
+    _require_absent_retention_root(store, 'CHM retention root appeared during GC guard')
+    # Losing the original controls and retention root still leaves GC blocked.
+    raise RuntimeError('CHM transaction evidence is absent; generic GC remains blocked pending reviewed release')
+
+
+def _check_transaction_markers(store, current_raw):
     listing = getattr(store, 'list_files', None)
     if not callable(listing) or not callable(getattr(store, 'read_bytes', None)):
         raise RuntimeError('CHM maintenance guard cannot independently list and read its controls')
     before = listing(shared.READER_ASSETS_BUCKET, (CHM_PREFIX,))
     if not isinstance(before, set) or any(not isinstance(path, str) for path in before):
         raise RuntimeError('CHM maintenance guard received invalid inventory')
-    def assert_bucket_available():
-        try:
-            if callable(getattr(store, '_location', None)) and callable(getattr(store, '_client', None)):
-                namespace, bucket = store._location(shared.READER_ASSETS_BUCKET)
-                store._client(namespace).head_bucket(Bucket=bucket)
-            elif callable(getattr(getattr(store, 'api', None), 'bucket_info', None)):
-                info = store.api.bucket_info(shared.READER_ASSETS_BUCKET, token=store.token(shared.READER_ASSETS_BUCKET))
-                if getattr(info, 'id', None) != shared.READER_ASSETS_BUCKET:
-                    raise ValueError('bucket identity differs')
-            else:
-                raise ValueError('bucket availability cannot be checked')
-        except Exception as error:
-            raise RuntimeError('CHM bucket availability is unverified') from error
-
-    assert_bucket_available()
-    present = set(MARKERS) & before
-    if not present:
-        if before:
-            raise RuntimeError('unrecognized CHM transaction evidence blocks generic GC')
-        # An empty LIST alone is not proof of a fresh bucket. In particular,
-        # missing controls may reflect deletion or a stale snapshot. Until a
-        # separately reviewed release protocol exists, preserve the original
-        # retention root and its 940 chapter references as a blocking marker.
-        try:
-            store.read_bytes(shared.READER_ASSETS_BUCKET, 'reader-index/chm-epub-withdrawal-retention.json')
-        except FileNotFoundError:
-            assert_bucket_available()
-        else:
-            raise RuntimeError('CHM retention root blocks generic GC pending reviewed release')
-        try:
-            window_raw = store.read_bytes(shared.READER_ASSETS_BUCKET, maintenance.DURABLE_JOURNAL)
-        except FileNotFoundError as error:
-            raise RuntimeError('missing maintenance journal blocks generic GC') from error
-        if window_raw != current_raw:
-            raise RuntimeError('CHM maintenance journal changed during GC guard')
-        try:
-            window = json.loads(window_raw)
-        except (TypeError, ValueError) as error:
-            raise RuntimeError('invalid maintenance journal blocks generic GC') from error
-        if (not isinstance(window, dict) or window.get('kind') != 'reader-maintenance-journal'
-                or window.get('version') != 1 or window.get('maintenance_id') == ORIGINAL_MAINTENANCE
-                or (window.get('callback_mutation_started') and not window.get('callback_committed'))
-                or window.get('callback_recovery_required')):
-            raise RuntimeError('maintenance journal does not clear an unfinished CHM callback')
-        if (listing(shared.READER_ASSETS_BUCKET, (CHM_PREFIX,)) != before
-                or store.read_bytes(shared.READER_ASSETS_BUCKET, maintenance.DURABLE_JOURNAL) != window_raw):
-            raise RuntimeError('CHM maintenance inventory changed during GC guard')
-        try:
-            store.read_bytes(shared.READER_ASSETS_BUCKET, 'reader-index/chm-epub-withdrawal-retention.json')
-        except FileNotFoundError:
-            assert_bucket_available()
-        else:
-            raise RuntimeError('CHM retention root appeared during GC guard')
-        # Both original controls and the retention root could have been removed,
-        # while another window overwrote the mutable maintenance cursor. Never
-        # interpret this loss of evidence as permission to run generic GC.
-        raise RuntimeError('CHM transaction evidence is absent; generic GC remains blocked pending reviewed release')
+    _assert_bucket_available(store)
     # Even intact, terminal-looking markers cannot release this known window.
-    # Do not repeatedly read the original (potentially very large) plan here;
-    # diagnostics can verify its bytes separately without issuing GC writes.
-    raise RuntimeError('CHM transaction controls are present; generic GC remains blocked pending reviewed release')
+    if set(MARKERS) & before:
+        raise RuntimeError('CHM transaction controls are present; generic GC remains blocked pending reviewed release')
+    if before:
+        raise RuntimeError('unrecognized CHM transaction evidence blocks generic GC')
+    _check_empty_transaction_inventory(store, listing, before, current_raw)

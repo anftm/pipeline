@@ -137,23 +137,23 @@ def pull_file_changes(token, repo, number):
     return changes
 
 
-def merge_file_change(current, base, changed, label):
-    if base is None:
-        if changed is None:
-            fail(f"{label} does not contain a file change")
-        if current is not None and current != changed:
-            fail(f"{label} conflicts with an existing upstream file")
-        return changed
+def add_file_change(current, changed, label):
     if changed is None:
-        if current is None:
-            return None
-        if current != base:
-            fail(f"{label} cannot delete a modified upstream file")
-        return None
+        fail(f"{label} does not contain a file change")
+    if current is not None and current != changed:
+        fail(f"{label} conflicts with an existing upstream file")
+    return changed
+
+
+def delete_file_change(current, base, label):
     if current is None:
-        fail(f"{label} cannot modify a missing upstream file")
-    if current == base or current == changed:
-        return changed
+        return None
+    if current != base:
+        fail(f"{label} cannot delete a modified upstream file")
+    return None
+
+
+def merge_modified_file(current, base, changed, label):
     with tempfile.TemporaryDirectory() as directory:
         paths = [os.path.join(directory, name) for name in ("current", "base", "changed")]
         for path, content in zip(paths, (current, base, changed)):
@@ -171,6 +171,29 @@ def merge_file_change(current, base, changed, label):
     return process.stdout
 
 
+def merge_file_change(current, base, changed, label):
+    if base is None:
+        return add_file_change(current, changed, label)
+    if changed is None:
+        return delete_file_change(current, base, label)
+    if current is None:
+        fail(f"{label} cannot modify a missing upstream file")
+    if current == base or current == changed:
+        return changed
+    return merge_modified_file(current, base, changed, label)
+
+
+def validate_change_presence(repo, pull, path, status, base_sha, changed_sha):
+    if status == "added" and base_sha:
+        fail(f"{repo}#{pull['number']} reports existing file as added: {path}")
+    if status in {"modified", "removed"} and not base_sha:
+        fail(f"{repo}#{pull['number']} is missing base file: {path}")
+    if status in {"added", "modified"} and not changed_sha:
+        fail(f"{repo}#{pull['number']} is missing changed file: {path}")
+    if status == "removed" and changed_sha:
+        fail(f"{repo}#{pull['number']} reports existing file as removed: {path}")
+
+
 def source_change_contents(token, repo, pull, change):
     base_revision = (pull.get("base") or {}).get("sha")
     head_revision = (pull.get("head") or {}).get("sha")
@@ -180,14 +203,7 @@ def source_change_contents(token, repo, pull, change):
     base, base_sha = get_file(token, MIRROR_OWNER, repo, base_revision, path)
     changed, changed_sha = get_file(token, MIRROR_OWNER, repo, head_revision, path)
     status = change["status"]
-    if status == "added" and base_sha:
-        fail(f"{repo}#{pull['number']} reports existing file as added: {path}")
-    if status in {"modified", "removed"} and not base_sha:
-        fail(f"{repo}#{pull['number']} is missing base file: {path}")
-    if status in {"added", "modified"} and not changed_sha:
-        fail(f"{repo}#{pull['number']} is missing changed file: {path}")
-    if status == "removed" and changed_sha:
-        fail(f"{repo}#{pull['number']} reports existing file as removed: {path}")
+    validate_change_presence(repo, pull, path, status, base_sha, changed_sha)
     return (base if base_sha else None), (changed if changed_sha else None)
 
 
@@ -319,6 +335,18 @@ def claim_repository(claim):
     return match.group(1) if match else ""
 
 
+def legacy_claim_branch(pull, repository, number):
+    head = pull.get("head") or {}
+    branch = str(head.get("ref") or "")
+    if (
+        "<!-- proofreading-upstream-batch -->" not in str(pull.get("body") or "")
+        or (head.get("repo") or {}).get("full_name") != repository
+        or not branch.startswith("proofread-upstream-")
+    ):
+        fail(f"refusing to clean unrecognized legacy pull request {repository}#{number}")
+    return branch
+
+
 def cleanup_legacy_claim(token, claim):
     repository = claim_repository(claim)
     number = claim.get("upstream_number")
@@ -330,14 +358,7 @@ def cleanup_legacy_claim(token, claim):
         return False
     if status != 200 or not isinstance(pull, dict):
         fail(f"cannot inspect legacy proofreading pull request {repository}#{number}: HTTP {status}")
-    head = pull.get("head") or {}
-    branch = str(head.get("ref") or "")
-    if (
-        "<!-- proofreading-upstream-batch -->" not in str(pull.get("body") or "")
-        or (head.get("repo") or {}).get("full_name") != repository
-        or not branch.startswith("proofread-upstream-")
-    ):
-        fail(f"refusing to clean unrecognized legacy pull request {repository}#{number}")
+    branch = legacy_claim_branch(pull, repository, number)
     if pull.get("state") == "open":
         response_or_fail(token, "PATCH", f"{repo_path(owner, repo)}/pulls/{number}", (200,), {"state": "closed"})
     status, _data = api_request(token, "DELETE", ref_path(owner, repo, branch))
@@ -346,49 +367,61 @@ def cleanup_legacy_claim(token, claim):
     return True
 
 
+def group_claim(token, key, claim, state, cleaned_legacy):
+    source_repo = key.rsplit("#", 1)[0]
+    if claim_repository(claim) != f"{UPSTREAM_OWNER}/{source_repo}":
+        legacy = (claim_repository(claim), claim.get("upstream_number"))
+        if legacy not in cleaned_legacy:
+            cleanup_legacy_claim(token, claim)
+            cleaned_legacy.add(legacy)
+        state["claimed"].pop(key, None)
+        return None, True
+    number = claim.get("upstream_number")
+    if not number:
+        state["claimed"].pop(key, None)
+        return None, True
+    return (source_repo, number), False
+
+
+def remove_claimed_group(token, state, source_repo, keys, branch):
+    for key in keys:
+        state["claimed"].pop(key, None)
+    if branch.startswith("proofread-upstream-"):
+        delete_branch(token, MIRROR_OWNER, source_repo, branch)
+
+
+def refresh_claim_group(token, state, source_repo, number, keys):
+    status, data = api_request(token, "GET", f"{repo_path(UPSTREAM_OWNER, source_repo)}/pulls/{number}")
+    if status == 200 and data.get("merged"):
+        state["baseline"] = sorted(set(state["baseline"]) | set(keys))
+        state["published"] = sorted(set(state["published"]) | set(keys))
+        branch = str(state["claimed"].get(keys[0], {}).get("branch") or "") if keys else ""
+        remove_claimed_group(token, state, source_repo, keys, branch)
+        return True
+    if status == 200 and data.get("state") == "open":
+        return False
+    if status == 404 or (status == 200 and data.get("state") == "closed"):
+        branch = str(state["claimed"].get(keys[0], {}).get("branch") or "") if keys else ""
+        remove_claimed_group(token, state, source_repo, keys, branch)
+        return True
+    fail(f"cannot refresh upstream pull request {UPSTREAM_OWNER}/{source_repo}#{number}: HTTP {status}")
+
+
 def refresh_claims(token, state):
     state.setdefault("published", [])
     changed = False
     groups = {}
     cleaned_legacy = set()
     for key, claim in list(state["claimed"].items()):
-        source_repo = key.rsplit("#", 1)[0]
-        if claim_repository(claim) != f"{UPSTREAM_OWNER}/{source_repo}":
-            legacy = (claim_repository(claim), claim.get("upstream_number"))
-            if legacy not in cleaned_legacy:
-                cleanup_legacy_claim(token, claim)
-                cleaned_legacy.add(legacy)
-            state["claimed"].pop(key, None)
+        group, removed = group_claim(token, key, claim, state, cleaned_legacy)
+        if removed:
             changed = True
             continue
-        number = claim.get("upstream_number")
-        if not number:
-            state["claimed"].pop(key, None)
-            changed = True
-            continue
+        source_repo, number = group
         groups.setdefault((source_repo, number), []).append(key)
     for (source_repo, number), keys in groups.items():
-        status, data = api_request(token, "GET", f"{repo_path(UPSTREAM_OWNER, source_repo)}/pulls/{number}")
-        if status == 200 and data.get("merged"):
-            state["baseline"] = sorted(set(state["baseline"]) | set(keys))
-            state["published"] = sorted(set(state["published"]) | set(keys))
-            branch = str(state["claimed"].get(keys[0], {}).get("branch") or "") if keys else ""
-            for key in keys:
-                state["claimed"].pop(key, None)
-            if branch.startswith("proofread-upstream-"):
-                delete_branch(token, MIRROR_OWNER, source_repo, branch)
+        if refresh_claim_group(token, state, source_repo, number, keys):
             changed = True
-        elif status == 200 and data.get("state") == "open":
-            continue
-        elif status == 404 or (status == 200 and data.get("state") == "closed"):
-            branch = str(state["claimed"].get(keys[0], {}).get("branch") or "") if keys else ""
-            for key in keys:
-                state["claimed"].pop(key, None)
-            if branch.startswith("proofread-upstream-"):
-                delete_branch(token, MIRROR_OWNER, source_repo, branch)
-            changed = True
-        else:
-            fail(f"cannot refresh upstream pull request {UPSTREAM_OWNER}/{source_repo}#{number}: HTTP {status}")
     return changed
 
 
@@ -446,6 +479,17 @@ def tracker_path():
     return f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
 
 
+def tracker_issue_mentions(body, repo, pull):
+    match = PRS_RE.search(str(body or ""))
+    if not match:
+        return False
+    try:
+        marker = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return False
+    return any(str(item.get("repo")) == repo and item.get("number") == pull["number"] for item in marker)
+
+
 def tracker_issue_body(token, repo, pull):
     for page in range(1, 21):
         status, issues = api_request(
@@ -454,14 +498,7 @@ def tracker_issue_body(token, repo, pull):
         if status != 200 or not isinstance(issues, list):
             fail(f"cannot list tracker issues: HTTP {status}")
         for issue in issues:
-            match = PRS_RE.search(str(issue.get("body") or ""))
-            if not match:
-                continue
-            try:
-                marker = json.loads(match.group(1))
-            except json.JSONDecodeError:
-                continue
-            if any(str(item.get("repo")) == repo and item.get("number") == pull["number"] for item in marker):
+            if tracker_issue_mentions(issue.get("body"), repo, pull):
                 return issue.get("body") or ""
         if len(issues) < 100:
             return None
@@ -530,6 +567,70 @@ def post_batch_comments(token, owner, repo, number, sections):
             )
 
 
+def batch_branch(repo, base, pulls):
+    digest = hashlib.sha256(
+        ",".join(source_key(repo, pull["number"]) for pull in pulls).encode("utf-8")
+    ).hexdigest()[:10]
+    return f"proofread-upstream-{repo}-{base}-{digest}"
+
+
+def apply_pull_changes(token, repo, branch, pulls):
+    desired = {}
+    branch_files = {}
+    for source_pull_item in pulls:
+        for change in pull_file_changes(token, repo, source_pull_item["number"]):
+            source_path = str(change["filename"])
+            target_path = upstream_path(repo, source_path)
+            if not source_path or not target_path:
+                fail(f"{repo}#{source_pull_item['number']} has an invalid target path")
+            base_content, changed_content = source_change_contents(
+                token, repo, source_pull_item, change,
+            )
+            if target_path not in branch_files:
+                current, current_sha = get_file(token, MIRROR_OWNER, repo, branch, target_path)
+                branch_files[target_path] = (current if current_sha else None, current_sha)
+                desired[target_path] = current if current_sha else None
+            desired[target_path] = merge_file_change(
+                desired[target_path], base_content, changed_content,
+                f"{repo}#{source_pull_item['number']} {source_path}",
+            )
+    return desired, branch_files
+
+
+def sync_branch_files(token, repo, branch, desired, branch_files):
+    for target_path, content in sorted(desired.items()):
+        current, current_sha = branch_files[target_path]
+        if content is not None and content != current:
+            put_file(token, MIRROR_OWNER, repo, branch, target_path, content, current_sha, f"Publish proofreading to {target_path}")
+        elif content is None and current_sha:
+            delete_file(token, MIRROR_OWNER, repo, branch, target_path, current_sha, f"Revert proofreading from {target_path}")
+
+
+def publish_batch_pull(token, repo, base, branch, pulls):
+    desired, branch_files = apply_pull_changes(token, repo, branch, pulls)
+    sync_branch_files(token, repo, branch, desired, branch_files)
+    details = [pull_change_details(token, repo, pull) for pull in pulls]
+    body, overflow = split_batch_body(repo, base, pulls, details)
+    payload = {
+        "title": f"BHA proofreading batch: {repo}:{base}",
+        "head": f"{MIRROR_OWNER}:{branch}", "base": base, "body": body,
+    }
+    pull = response_or_fail(
+        token, "POST", f"{repo_path(UPSTREAM_OWNER, repo)}/pulls", (201,), payload,
+    )
+    if overflow:
+        post_batch_comments(token, UPSTREAM_OWNER, repo, pull.get("number"), overflow)
+    return pull
+
+
+def cleanup_batch_branch(token, repo, base, branch):
+    try:
+        if not open_upstream_pull(token, repo, branch, base):
+            delete_branch(token, MIRROR_OWNER, repo, branch)
+    except Exception:
+        pass
+
+
 def publish_group(token, repo, base, pulls):
     upstream_sha = branch_sha(token, UPSTREAM_OWNER, repo, base)
     mirror_sha = branch_sha(token, MIRROR_OWNER, repo, base)
@@ -537,10 +638,7 @@ def publish_group(token, repo, base, pulls):
         fail(f"upstream branch does not exist: {UPSTREAM_OWNER}/{repo}/{base}")
     if not mirror_sha:
         fail(f"mirror branch does not exist: {MIRROR_OWNER}/{repo}/{base}")
-    digest = hashlib.sha256(
-        ",".join(source_key(repo, pull["number"]) for pull in pulls).encode("utf-8")
-    ).hexdigest()[:10]
-    branch = f"proofread-upstream-{repo}-{base}-{digest}"
+    branch = batch_branch(repo, base, pulls)
     batch_sha = branch_sha(token, MIRROR_OWNER, repo, branch)
     if batch_sha is None:
         response_or_fail(
@@ -552,51 +650,57 @@ def publish_group(token, repo, base, pulls):
         return existing, branch
 
     try:
-        desired = {}
-        branch_files = {}
-        for source_pull_item in pulls:
-            for change in pull_file_changes(token, repo, source_pull_item["number"]):
-                source_path = str(change["filename"])
-                target_path = upstream_path(repo, source_path)
-                if not source_path or not target_path:
-                    fail(f"{repo}#{source_pull_item['number']} has an invalid target path")
-                base_content, changed_content = source_change_contents(
-                    token, repo, source_pull_item, change,
-                )
-                if target_path not in branch_files:
-                    current, current_sha = get_file(token, MIRROR_OWNER, repo, branch, target_path)
-                    branch_files[target_path] = (current if current_sha else None, current_sha)
-                    desired[target_path] = current if current_sha else None
-                desired[target_path] = merge_file_change(
-                    desired[target_path], base_content, changed_content,
-                    f"{repo}#{source_pull_item['number']} {source_path}",
-                )
-        for target_path, content in sorted(desired.items()):
-            current, current_sha = branch_files[target_path]
-            if content is not None and content != current:
-                put_file(token, MIRROR_OWNER, repo, branch, target_path, content, current_sha, f"Publish proofreading to {target_path}")
-            elif content is None and current_sha:
-                delete_file(token, MIRROR_OWNER, repo, branch, target_path, current_sha, f"Revert proofreading from {target_path}")
-
-        details = [pull_change_details(token, repo, pull) for pull in pulls]
-        body, overflow = split_batch_body(repo, base, pulls, details)
-        payload = {
-            "title": f"BHA proofreading batch: {repo}:{base}",
-            "head": f"{MIRROR_OWNER}:{branch}", "base": base, "body": body,
-        }
-        pull = response_or_fail(
-            token, "POST", f"{repo_path(UPSTREAM_OWNER, repo)}/pulls", (201,), payload,
-        )
-        if overflow:
-            post_batch_comments(token, UPSTREAM_OWNER, repo, pull.get("number"), overflow)
-        return pull, branch
+        return publish_batch_pull(token, repo, base, branch, pulls), branch
     except Exception:
-        try:
-            if not open_upstream_pull(token, repo, branch, base):
-                delete_branch(token, MIRROR_OWNER, repo, branch)
-        except Exception:
-            pass
+        cleanup_batch_branch(token, repo, base, branch)
         raise
+
+
+def bootstrap_state(pulls):
+    if os.environ.get("PROOFREAD_BOOTSTRAP", "false").lower() != "true":
+        fail("state is missing; run once with PROOFREAD_BOOTSTRAP=true to establish a baseline")
+    state = {
+        "version": 1,
+        "baseline": sorted(source_key(p["repo"], p["number"]) for p in pulls),
+        "published": [],
+        "claimed": {},
+    }
+    save_state(state)
+    print(json.dumps({"mode": "baseline", "count": len(pulls)}, ensure_ascii=False))
+    return state
+
+
+def candidate_pulls(token, pulls, state):
+    known = set(state["baseline"]) | set(state["claimed"])
+    published_or_claimed = set(state["published"]) | set(state["claimed"])
+    candidates = [p for p in pulls if source_key(p["repo"], p["number"]) not in known]
+    candidates, skipped = filter_reverted_candidates(token, candidates, published_or_claimed)
+    if skipped:
+        state["baseline"] = sorted(set(state["baseline"]) | set(skipped))
+    return candidates, skipped
+
+
+def mark_group_published(state, repo, group):
+    state["baseline"] = sorted(
+        set(state["baseline"]) | {source_key(repo, pull["number"]) for pull in group}
+    )
+    state["published"] = sorted(
+        set(state["published"]) | {source_key(repo, pull["number"]) for pull in group}
+    )
+
+
+def record_claimed_group(token, state, repo, group, upstream, branch):
+    marker = f"<!-- proofreading-upstream:{repo}#{upstream['number']} -->"
+    for pull in group:
+        pull_comment(token, repo, pull["number"], marker)
+        state["claimed"][source_key(repo, pull["number"])] = {
+            "upstream_repo": repo,
+            "upstream_repository": f"{UPSTREAM_OWNER}/{repo}",
+            "upstream_number": upstream["number"],
+            "upstream_url": upstream.get("html_url"),
+            "branch": branch,
+        }
+    return upstream.get("html_url")
 
 
 def main():
@@ -606,25 +710,11 @@ def main():
     pulls = current_pulls(token)
     state = load_state()
     if state is None:
-        if os.environ.get("PROOFREAD_BOOTSTRAP", "false").lower() != "true":
-            fail("state is missing; run once with PROOFREAD_BOOTSTRAP=true to establish a baseline")
-        state = {
-            "version": 1,
-            "baseline": sorted(source_key(p["repo"], p["number"]) for p in pulls),
-            "published": [],
-            "claimed": {},
-        }
-        save_state(state)
-        print(json.dumps({"mode": "baseline", "count": len(pulls)}, ensure_ascii=False))
+        bootstrap_state(pulls)
         return
 
     refresh_claims(token, state)
-    known = set(state["baseline"]) | set(state["claimed"])
-    published_or_claimed = set(state["published"]) | set(state["claimed"])
-    candidates = [p for p in pulls if source_key(p["repo"], p["number"]) not in known]
-    candidates, skipped = filter_reverted_candidates(token, candidates, published_or_claimed)
-    if skipped:
-        state["baseline"] = sorted(set(state["baseline"]) | set(skipped))
+    candidates, skipped = candidate_pulls(token, pulls, state)
     groups = {}
     for pull in candidates:
         groups.setdefault((pull["repo"], pull["base"]["ref"]), []).append(pull)
@@ -634,24 +724,9 @@ def main():
         try:
             upstream, branch = publish_group(token, repo, base, group)
             if upstream is None:
-                state["baseline"] = sorted(
-                    set(state["baseline"]) | {source_key(repo, pull["number"]) for pull in group}
-                )
-                state["published"] = sorted(
-                    set(state["published"]) | {source_key(repo, pull["number"]) for pull in group}
-                )
+                mark_group_published(state, repo, group)
                 continue
-            marker = f"<!-- proofreading-upstream:{repo}#{upstream['number']} -->"
-            for pull in group:
-                pull_comment(token, repo, pull["number"], marker)
-                state["claimed"][source_key(repo, pull["number"])] = {
-                    "upstream_repo": repo,
-                    "upstream_repository": f"{UPSTREAM_OWNER}/{repo}",
-                    "upstream_number": upstream["number"],
-                    "upstream_url": upstream.get("html_url"),
-                    "branch": branch,
-                }
-            published.append(upstream.get("html_url"))
+            published.append(record_claimed_group(token, state, repo, group, upstream, branch))
         except Exception as exc:
             failures.append(f"{repo}/{base}: {exc}")
     save_state(state)

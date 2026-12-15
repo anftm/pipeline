@@ -11,20 +11,17 @@ except ImportError:
 STATE = "reader-index/v3/retirement.json"
 
 
-def run(store, *, apply=False, now=None):
-    pointer, catalog = publication.current(store)
-    if not pointer:
-        return {"applied": apply, "retired": []}
-    history = json.loads(store.read_bytes(publication.ASSETS,
-        f"reader-index/v3/promotions/{pointer['generation']}.json"))
-    if history.get("acks") != {"hf": True, "pages": True}:
-        return {"applied": apply, "retired": [], "blocked": "consumer-acknowledgments"}
+def _load_state(store):
     try:
         state = json.loads(store.read_bytes(publication.ASSETS, STATE))
     except FileNotFoundError:
         state = {"version": 1, "kind": "reader-v3-retirement", "retired_paths": [], "resources": []}
     if state.get("kind") != "reader-v3-retirement" or state.get("version") != 1:
         raise ValueError("invalid retirement state")
+    return state
+
+
+def _pin_resources(state, pointer):
     resources = state.get("resources", [])
     if not isinstance(resources, list):
         raise ValueError("invalid retirement resources")
@@ -37,9 +34,10 @@ def run(store, *, apply=False, now=None):
             raise ValueError("conflicting retirement resource identity")
         if prior is None:
             pinned[key] = ref
-    retired = set(state["retired_paths"])
-    inputs = dict(state.get("retired_inputs", {}))
-    now = now or datetime.now(timezone.utc)
+    return pinned
+
+
+def _retire_promotions(store, pointer, retired, now):
     for path in sorted(store.list_files(publication.ASSETS, ("reader-index/v3/promotions/",))):
         if path == f"reader-index/v3/promotions/{pointer['generation']}.json" or path in retired:
             continue
@@ -54,6 +52,9 @@ def run(store, *, apply=False, now=None):
         if catalog_path == pointer["catalog"]["path"]:
             continue
         retired.update((path, catalog_path))
+
+
+def _retire_processing_handoffs(store, retired, catalog):
     released = []
     for path in sorted(store.list_files(publication.ASSETS, ("reader-index/processing/v3-",))):
         if path in retired:
@@ -72,6 +73,34 @@ def run(store, *, apply=False, now=None):
             continue
         released.append(path)
         retired.update((path, candidate_ref["path"]))
+    return released
+
+
+def _write_state(store, pointer, state):
+    publication.assert_writer(store)
+    if publication.current(store)[0] != pointer:
+        raise ValueError("retirement pointer changed")
+    raw = publication.encode(state)
+    store.put_bytes(publication.ASSETS, STATE, raw)
+    if store.read_bytes(publication.ASSETS, STATE) != raw:
+        raise ValueError("retirement journal readback failed")
+
+
+def run(store, *, apply=False, now=None):
+    pointer, catalog = publication.current(store)
+    if not pointer:
+        return {"applied": apply, "retired": []}
+    history = json.loads(store.read_bytes(publication.ASSETS,
+        f"reader-index/v3/promotions/{pointer['generation']}.json"))
+    if history.get("acks") != {"hf": True, "pages": True}:
+        return {"applied": apply, "retired": [], "blocked": "consumer-acknowledgments"}
+    state = _load_state(store)
+    pinned = _pin_resources(state, pointer)
+    retired = set(state["retired_paths"])
+    inputs = dict(state.get("retired_inputs", {}))
+    now = now or datetime.now(timezone.utc)
+    _retire_promotions(store, pointer, retired, now)
+    released = _retire_processing_handoffs(store, retired, catalog)
     # OCR production and its remote auditing are retired. Preserve existing
     # input retirement records exactly, but do not scan the OCR registry or add
     # more release roots during the ordinary v3 history maintenance schedule.
@@ -81,13 +110,7 @@ def run(store, *, apply=False, now=None):
                  resources=list(pinned.values()), replacement_acks=history["acks"], retired_inputs=inputs,
                  retired_input_roots=roots)
     if apply:
-        publication.assert_writer(store)
-        if publication.current(store)[0] != pointer:
-            raise ValueError("retirement pointer changed")
-        raw = publication.encode(state)
-        store.put_bytes(publication.ASSETS, STATE, raw)
-        if store.read_bytes(publication.ASSETS, STATE) != raw:
-            raise ValueError("retirement journal readback failed")
+        _write_state(store, pointer, state)
     return {"applied": apply, "retired": sorted(retired), "processing_handoffs": released,
             "released_input_objects": len(inputs), "released_input_roots": len(roots),
             "released_input_pages": sum(item["pages"] for item in roots.values()),

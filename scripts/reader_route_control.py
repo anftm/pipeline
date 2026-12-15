@@ -63,10 +63,39 @@ def prepare_base(catalog: dict, raw: bytes) -> tuple[bytes, dict]:
     return raw, ref
 
 
-def change(store, options: dict, expected_parent: str | None, *, action: str, apply=False) -> dict:
+def _source_key(options):
     if not isinstance(options, dict) or set(options) != {'repo', 'path'}:
         raise ValueError('provide only exact repo and path')
-    key = plan.source_key(options['repo'], options['path'])
+    return plan.source_key(options['repo'], options['path'])
+
+
+def _remove_route(key, keys, base, pinned, files):
+    if key not in keys and key not in base['f'] and key not in pinned['f'] and key not in files:
+        raise ValueError('source has no Reader route; nothing was changed')
+    removed_override = files.pop(key, None)
+    return sorted(set(keys) | {key}), removed_override
+
+
+def _restore_route(key, keys, base):
+    if key not in base['f']:
+        raise ValueError('canonical source route is unavailable; cannot restore')
+    return [item for item in keys if item != key]
+
+
+def _require_unchanged_roots(store, pointer, canonical):
+    if publication.current(store)[0] != pointer or store.read_bytes(publication.ASSETS, plan.SIDECAR) != canonical:
+        raise ValueError('Reader roots changed before route update')
+
+
+def _unchanged_route(store, pointer, canonical, *, action, key, apply):
+    _require_unchanged_roots(store, pointer, canonical)
+    return {'applied': apply, 'unchanged': True, 'action': action, 'source_key': key,
+            'previous_generation': pointer['generation'], 'generation': pointer['generation'],
+            'objects_deleted': False, 'search_record_removed': False}
+
+
+def change(store, options: dict, expected_parent: str | None, *, action: str, apply=False) -> dict:
+    key = _source_key(options)
     if action not in {'remove', 'restore'}:
         raise ValueError('invalid route action')
     if apply:
@@ -84,26 +113,22 @@ def change(store, options: dict, expected_parent: str | None, *, action: str, ap
     pinned = publication.pinned_base(store, catalog, {})
     files = copy.deepcopy(catalog['files'])
     if action == 'remove':
-        if key not in keys and key not in base['f'] and key not in pinned['f'] and key not in files:
-            raise ValueError('source has no Reader route; nothing was changed')
-        removed_override = files.pop(key, None)
-        keys = sorted(set(keys) | {key})
+        keys, removed_override = _remove_route(key, keys, base, pinned, files)
     else:
         if key not in keys:
             # After a successful pointer write, retry publication/verification
             # without creating a second generation or replacing a v3 override.
             if key not in pinned['f'] or key in files:
                 raise ValueError('source is not suppressed')
-            if publication.current(store)[0] != pointer or store.read_bytes(publication.ASSETS, plan.SIDECAR) != canonical:
-                raise ValueError('Reader roots changed before route update')
-            return {'applied': apply, 'unchanged': True, 'action': action, 'source_key': key,
-                    'previous_generation': pointer['generation'], 'generation': pointer['generation'],
-                    'objects_deleted': False, 'search_record_removed': False}
-        if key not in base['f']:
-            raise ValueError('canonical source route is unavailable; cannot restore')
+            return _unchanged_route(store, pointer, canonical, action=action, key=key, apply=apply)
         # Do not restore a stale v3 override. The current canonical route is used.
+        keys = _restore_route(key, keys, base)
         removed_override = None
-        keys = [item for item in keys if item != key]
+    return _publish_route_change(store, pointer, catalog, canonical, files, keys,
+                                 action=action, key=key, removed_override=removed_override, apply=apply)
+
+
+def _publish_route_change(store, pointer, catalog, canonical, files, keys, *, action, key, removed_override, apply):
     revised = {**catalog, 'files': files, FIELD: keys}
     packed, ref = prepare_base(revised, canonical)
     new_catalog = {'version': 3, 'kind': 'reader-reading-catalog', 'files': files,
@@ -111,18 +136,13 @@ def change(store, options: dict, expected_parent: str | None, *, action: str, ap
                    **({redirects.FIELD: catalog[redirects.FIELD]} if redirects.FIELD in catalog else {})}
     same = catalog.get('base_sidecar') == ref and catalog.get('files') == files and validated_sources(catalog) == keys
     if same:
-        if publication.current(store)[0] != pointer or store.read_bytes(publication.ASSETS, plan.SIDECAR) != canonical:
-            raise ValueError('Reader roots changed before route update')
-        return {'applied': apply, 'unchanged': True, 'action': action, 'source_key': key,
-                'previous_generation': pointer['generation'], 'generation': pointer['generation'],
-                'objects_deleted': False, 'search_record_removed': False}
+        return _unchanged_route(store, pointer, canonical, action=action, key=key, apply=apply)
     report = publication.commit_catalog(store, copy.deepcopy(new_catalog), pointer, apply=False)
     report.update(action=action, source_key=key, previous_generation=pointer['generation'],
                   removed_override=removed_override is not None, objects_deleted=False, search_record_removed=False)
     if not apply:
         return report
-    if publication.current(store)[0] != pointer or store.read_bytes(publication.ASSETS, plan.SIDECAR) != canonical:
-        raise ValueError('Reader roots changed before route update')
+    _require_unchanged_roots(store, pointer, canonical)
     publication.immutable_put(store, publication.ASSETS, ref['path'], packed)
     result = publication.commit_catalog(store, new_catalog, pointer, apply=True,
                                         restored_source=key if action == 'restore' else None)
@@ -134,11 +154,19 @@ def change(store, options: dict, expected_parent: str | None, *, action: str, ap
 def verify_consumers(store, client, options: dict, expected_generation: str, *, action='remove',
                      timeout_seconds=0, sleep_fn=time.sleep, clock=time.monotonic) -> dict:
     """Verify both deployed projections for the exact generation and route."""
-    if not isinstance(options, dict) or set(options) != {'repo', 'path'}:
-        raise ValueError('provide only exact repo and path')
-    key = plan.source_key(options['repo'], options['path'])
+    key = _source_key(options)
     if not re.fullmatch(r'[0-9a-f]{64}', expected_generation):
         raise ValueError('an exact generation is required')
+    pointer = _verify_expected_projection(store, key, expected_generation, action)
+    consumers = _observe_route_consumers(store, client, pointer, expected_generation, key, action,
+                                         timeout_seconds=timeout_seconds, sleep_fn=sleep_fn, clock=clock)
+    return {'version': 1, 'kind': 'reader-route-verification', 'source_key': key,
+            'generation': expected_generation, 'complete': True,
+            'status': 'verified-withdrawn' if action == 'remove' else 'verified-restored', 'consumers': consumers,
+            'objects_deleted': False, 'search_record_removed': False}
+
+
+def _verify_expected_projection(store, key, expected_generation, action):
     pointer, catalog = publication.current(store)
     if not pointer or pointer['generation'] != expected_generation:
         raise ValueError('v3 generation changed before verification')
@@ -155,6 +183,10 @@ def verify_consumers(store, client, options: dict, expected_generation: str, *, 
         raise ValueError('suppressed route remains in expected projection')
     if action == 'restore' and key not in projected:
         raise ValueError('restored route is absent from expected projection')
+    return pointer
+
+
+def _observe_route_consumers(store, client, pointer, expected_generation, key, action, *, timeout_seconds, sleep_fn, clock):
     import httpx
     pending, consumers, errors = {'hf', 'pages'}, {}, {}
     deadline = clock() + max(0, timeout_seconds)
@@ -180,7 +212,4 @@ def verify_consumers(store, client, options: dict, expected_generation: str, *, 
         sleep_fn(min(20, remaining))
     if publication.current(store)[0] != pointer:
         raise ValueError('v3 generation changed during verification')
-    return {'version': 1, 'kind': 'reader-route-verification', 'source_key': key,
-            'generation': expected_generation, 'complete': True,
-            'status': 'verified-withdrawn' if action == 'remove' else 'verified-restored', 'consumers': consumers,
-            'objects_deleted': False, 'search_record_removed': False}
+    return consumers

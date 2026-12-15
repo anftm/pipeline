@@ -43,12 +43,7 @@ def _path(root: Path, relative: str, limit: int) -> bytes:
     return local._bounded(path, limit)
 
 
-def _bundle(bundle: Path) -> tuple[bytes, dict, dict, bytes]:
-    """Read the exact flattened workflow artifact layout."""
-    if bundle.is_symlink() or not bundle.is_dir():
-        raise ValueError('CCRD candidate bundle must be an ordinary directory')
-    allowed = {'parent-pointer.json', 'stage-result.json', 'description.json', 'staging-plan.json', 'new-source.txt'}
-    allowed_dirs = {parent.as_posix() for name in allowed for parent in Path(name).parents if parent.as_posix() != '.'}
+def _scan_bundle(bundle: Path, allowed: set[str], allowed_dirs: set[str]) -> None:
     actual, total, count = set(), 0, 0
     for item in bundle.rglob('*'):
         count += 1
@@ -65,11 +60,19 @@ def _bundle(bundle: Path) -> tuple[bytes, dict, dict, bytes]:
                 raise ValueError('CCRD candidate bundle exceeds the size limit')
     if actual != allowed:
         raise ValueError('CCRD candidate bundle does not contain the exact approved files')
+
+
+def _load_bundle_documents(bundle: Path) -> tuple[bytes, dict, dict, dict, bytes]:
     parent_raw = _path(bundle, 'parent-pointer.json', local.assembly.MAX_PLAN)
     description = json.loads(_path(bundle, 'description.json', local.assembly.MAX_PLAN))
     plan = json.loads(_path(bundle, 'staging-plan.json', local.assembly.MAX_PLAN))
     receipt = json.loads(_path(bundle, 'stage-result.json', 64 * 1024))
     new_text = _path(bundle, 'new-source.txt', local.cw.MAX_TEXT_BYTES)
+    return parent_raw, description, plan, receipt, new_text
+
+
+def _validate_bundle_documents(parent_raw: bytes, description: dict, plan: dict, receipt: dict,
+                               new_text: bytes) -> None:
     if (not isinstance(description, dict) or not isinstance(plan, dict) or not isinstance(receipt, dict)
             or receipt != {'generation': plan.get('generation'), 'manifest_sha256': plan.get('manifest_sha256'),
                            'candidate_description_sha256': description.get('candidate_identity')}):
@@ -78,6 +81,17 @@ def _bundle(bundle: Path) -> tuple[bytes, dict, dict, bytes]:
         raise ValueError('CCRD staged artifact does not reproduce the exact generation plan')
     if local.assembly.preflight._text(new_text) != plan['identity']['new_text']:
         raise ValueError('CCRD staged source does not match generation plan')
+
+
+def _bundle(bundle: Path) -> tuple[bytes, dict, dict, bytes]:
+    """Read the exact flattened workflow artifact layout."""
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise ValueError('CCRD candidate bundle must be an ordinary directory')
+    allowed = {'parent-pointer.json', 'stage-result.json', 'description.json', 'staging-plan.json', 'new-source.txt'}
+    allowed_dirs = {parent.as_posix() for name in allowed for parent in Path(name).parents if parent.as_posix() != '.'}
+    _scan_bundle(bundle, allowed, allowed_dirs)
+    parent_raw, description, plan, receipt, new_text = _load_bundle_documents(bundle)
+    _validate_bundle_documents(parent_raw, description, plan, receipt, new_text)
     return parent_raw, description, plan, new_text
 
 

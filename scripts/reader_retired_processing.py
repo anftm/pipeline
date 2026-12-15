@@ -49,6 +49,14 @@ def load_receipt(raw, *, expected_sha256=RECEIPT_SHA256, expected_plan=PLAN_SHA2
 
 def _load_receipt(raw, expected_sha256, expected_plan, expected_scope):
     """Authenticate the complete transaction and exact verified batch set."""
+    value = _authenticate_receipt(raw, expected_sha256, expected_plan, expected_scope)
+    targets, batches, records = _receipt_collections(value)
+    pairs, unique, plan, verified = _receipt_deletion_data(targets, batches)
+    _validate_receipt_plan(value, batches, pairs, unique, plan, verified, expected_plan)
+    return _index_receipt_retirements(records, unique)
+
+
+def _authenticate_receipt(raw, expected_sha256, expected_plan, expected_scope):
     if _hash(raw) != expected_sha256:
         raise ValueError('historical processing receipt checksum mismatch')
     value = json.loads(raw)
@@ -56,11 +64,19 @@ def _load_receipt(raw, expected_sha256, expected_plan, expected_scope):
             or value.get('reader_only') is not True or value.get('scope') != expected_scope
             or value.get('plan_sha256') != expected_plan):
         raise ValueError('historical processing receipt is not a completed transaction')
+    return value
+
+
+def _receipt_collections(value):
     targets = value.get('targets')
     batches = value.get('batches')
     records = value.get('processing_retirements')
     if not isinstance(targets, list) or not isinstance(batches, list) or not isinstance(records, list):
         raise ValueError('historical processing receipt is incomplete')
+    return targets, batches, records
+
+
+def _receipt_deletion_data(targets, batches):
     try:
         if any(not isinstance(batch, dict) or not isinstance(batch.get('paths'), list) for batch in batches):
             raise ValueError('invalid historical deletion batch')
@@ -71,14 +87,21 @@ def _load_receipt(raw, expected_sha256, expected_plan, expected_scope):
         plan = sorted(pairs)
         verified = [(batch['bucket'], path) for batch in batches
                     if batch['status'] == 'verified-deleted' for path in batch['paths']]
+        return pairs, unique, plan, verified
     except (KeyError, TypeError):
         raise ValueError('malformed historical processing transaction') from None
+
+
+def _validate_receipt_plan(value, batches, pairs, unique, plan, verified, expected_plan):
     if (len(unique) != len(pairs) or len(verified) != len(set(verified))
             or set(verified) != unique or len(batches) != sum(b.get('status') == 'verified-deleted' for b in batches)
             or value.get('planned_objects') != len(unique)
             or value.get('confirmed_deleted_objects') != len(unique)
             or _hash(retirement.encode(plan)) != expected_plan):
         raise ValueError('historical processing deletion batches do not match the exact plan')
+
+
+def _index_receipt_retirements(records, unique):
     by_path = {}
     for row in records:
         if (not isinstance(row, dict) or row.get('bucket') != ASSETS
@@ -118,6 +141,38 @@ RECEIPT_REGISTRY = (
 )
 
 
+def _decode_compressed_receipt(raw, identity):
+    if (not _digest(identity.gzip_sha256)
+            or type(identity.uncompressed_size) is not int or identity.uncompressed_size < 0):
+        raise ValueError('invalid historical processing receipt gzip identity')
+    if _hash(raw) != identity.gzip_sha256:
+        raise ValueError('historical processing receipt compressed checksum mismatch')
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode='rb') as compressed:
+            raw = compressed.read(identity.uncompressed_size + 1)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError('invalid historical processing receipt gzip data') from exc
+    if len(raw) != identity.uncompressed_size:
+        raise ValueError('historical processing receipt uncompressed size mismatch')
+    return raw
+
+
+def _load_identity_receipt(raw, identity):
+    if identity.legacy:
+        return load_receipt(raw)
+    return _load_receipt(raw, identity.sha256, identity.plan_sha256, identity.scope)
+
+
+def _validate_direct_release_rows(rows):
+    for row in rows.values():
+        if (row.get('supersession') is not None
+                or row.get('operation') != 'reader-stream-upload'
+                or not re.fullmatch(r'[0-9a-f]{32}', str(row.get('generation', '')))
+                or not isinstance(row.get('run'), dict)
+                or not isinstance(row.get('released_at'), str)):
+            raise ValueError('completed processing receipt lacks direct release metadata')
+
+
 class VerifiedReceipt:
     """Keep each retired path bound to the transaction that authenticated it."""
 
@@ -126,28 +181,10 @@ class VerifiedReceipt:
             raise ValueError('unregistered historical processing receipt')
         self.identity = identity
         if identity.gzip_sha256 is not None or identity.uncompressed_size is not None:
-            if (not _digest(identity.gzip_sha256)
-                    or type(identity.uncompressed_size) is not int or identity.uncompressed_size < 0):
-                raise ValueError('invalid historical processing receipt gzip identity')
-            if _hash(raw) != identity.gzip_sha256:
-                raise ValueError('historical processing receipt compressed checksum mismatch')
-            try:
-                with gzip.GzipFile(fileobj=io.BytesIO(raw), mode='rb') as compressed:
-                    raw = compressed.read(identity.uncompressed_size + 1)
-            except (OSError, EOFError, zlib.error) as exc:
-                raise ValueError('invalid historical processing receipt gzip data') from exc
-            if len(raw) != identity.uncompressed_size:
-                raise ValueError('historical processing receipt uncompressed size mismatch')
-        self.rows = (load_receipt(raw) if identity.legacy else
-                     _load_receipt(raw, identity.sha256, identity.plan_sha256, identity.scope))
+            raw = _decode_compressed_receipt(raw, identity)
+        self.rows = _load_identity_receipt(raw, identity)
         if not identity.legacy:
-            for row in self.rows.values():
-                if (row.get('supersession') is not None
-                        or row.get('operation') != 'reader-stream-upload'
-                        or not re.fullmatch(r'[0-9a-f]{32}', str(row.get('generation', '')))
-                        or not isinstance(row.get('run'), dict)
-                        or not isinstance(row.get('released_at'), str)):
-                    raise ValueError('completed processing receipt lacks direct release metadata')
+            _validate_direct_release_rows(self.rows)
 
     def verify_owner(self, path, entry, accepted_sidecar, new_sidecar):
         row = self.rows[path]
@@ -186,25 +223,40 @@ def _route_covers(sidecar, entry, resources):
             raise ValueError('historical processing resource is not covered by the accepted route')
 
 
-def stream_identity(entry, archived_resources=None):
-    """Reproduce the stream producer's complete content-addressed owner key."""
-    if archived_resources is not None:
-        if (not isinstance(archived_resources, list) or not archived_resources
-                or any(not isinstance(item, dict) or item.get('bucket') != ASSETS for item in archived_resources)):
-            raise ValueError('historical stream resources are invalid')
-        roots = {item.get('root') for item in archived_resources}
-    else:
-        roots = {entry['root']} if entry.get('root') else set()
-        for field in ('object', 'manifest', 'fallback'):
-            if entry.get(field):
-                roots.add(str(PurePosixPath(entry[field]).parent))
+def _archived_stream_roots(archived_resources):
+    if (not isinstance(archived_resources, list) or not archived_resources
+            or any(not isinstance(item, dict) or item.get('bucket') != ASSETS for item in archived_resources)):
+        raise ValueError('historical stream resources are invalid')
+    return {item.get('root') for item in archived_resources}
+
+
+def _entry_stream_roots(entry):
+    roots = {entry['root']} if entry.get('root') else set()
+    for field in ('object', 'manifest', 'fallback'):
+        if entry.get(field):
+            roots.add(str(PurePosixPath(entry[field]).parent))
+    return roots
+
+
+def _prune_stream_roots(roots):
     if any(not isinstance(root, str) for root in roots):
         raise ValueError('historical stream identity has invalid roots')
-    roots = {root for root in roots if not any(root.startswith(other + '/') for other in roots if other != root)}
+    return {root for root in roots if not any(root.startswith(other + '/') for other in roots if other != root)}
+
+
+def _valid_stream_root(root):
+    return (isinstance(root, str) and '\\' not in root and '\0' not in root
+            and not any(part in {'', '.', '..'} for part in root.split('/'))
+            and lifecycle.valid_processing_root(ASSETS, root))
+
+
+def stream_identity(entry, archived_resources=None):
+    """Reproduce the stream producer's complete content-addressed owner key."""
+    roots = (_archived_stream_roots(archived_resources) if archived_resources is not None
+             else _entry_stream_roots(entry))
+    roots = _prune_stream_roots(roots)
     if (not roots or not isinstance(entry.get('key'), str)
-            or any(not isinstance(root, str) or '\\' in root or '\0' in root
-                   or any(part in {'', '.', '..'} for part in root.split('/'))
-                   or not lifecycle.valid_processing_root(ASSETS, root) for root in roots)):
+            or any(not _valid_stream_root(root) for root in roots)):
         raise ValueError('historical stream identity has no bounded resources')
     identity = _hash((entry['key'] + '\0' + '\0'.join(sorted(roots))).encode())[:32]
     return f'reader-index/processing/stream-upload-{identity}.json', roots
@@ -264,9 +316,7 @@ def verify_owner(path, entry, row, accepted_sidecar, new_sidecar):
     return evidence
 
 
-def validate_archived_record(path, row, record, raw):
-    """Validate immutable retired bytes before using them as a read-only proof."""
-    supersession = row.get('supersession')
+def _validate_supersession_identity(path, row, supersession):
     if (not isinstance(supersession, dict) or row.get('path') != path or row.get('bucket') != ASSETS
             or supersession.get('version') != 1 or supersession.get('kind') != 'reader-processing-supersession'
             or supersession.get('record_sha256') != row.get('sha256')
@@ -274,21 +324,45 @@ def validate_archived_record(path, row, record, raw):
             or supersession.get('replacement_generation') != OLD_BASE_GENERATION
             or supersession.get('sidecar_sha256') != OLD_BASE_DIGEST):
         raise ValueError('historical processing supersession identity mismatch')
+
+
+def _validate_consumer_receipts(supersession):
     for surface in ('hf', 'pages'):
         receipt = supersession.get('consumer_receipts', {}).get(surface, {})
         if (receipt.get('projection_verified') is not True or receipt.get('surface') != surface
                 or receipt.get('generation') != OLD_V3_GENERATION
                 or receipt.get('base_sidecar_sha256') != OLD_BASE_DIGEST):
             raise ValueError('historical processing lacks both consumer receipts')
+
+
+def _decode_archived_original(supersession):
     try:
-        original = base64.b64decode(supersession['original_record_base64'], validate=True)
+        return base64.b64decode(supersession['original_record_base64'], validate=True)
     except (KeyError, TypeError, ValueError):
         raise ValueError('historical processing original bytes are invalid') from None
-    if (raw != original or _hash(raw) != row['sha256'] or record.get('version') != 1
+
+
+def _validate_archived_original_bytes(row, raw, original):
+    if raw != original or _hash(raw) != row['sha256']:
+        raise ValueError('historical processing original record identity mismatch')
+
+
+def _validate_archived_original_fields(row, record, supersession):
+    if (record.get('version') != 1
             or record.get('kind') != 'reader-processing-roots' or record.get('status') != 'released'
             or record.get('release_policy') != 'explicit-publisher-handoff'
             or record.get('generation') != row.get('generation') or record.get('operation') != row.get('operation')
             or record.get('run') != row.get('run') or record.get('released_at') != row.get('released_at')
             or record.get('resources') != supersession.get('resources')):
         raise ValueError('historical processing original record identity mismatch')
+
+
+def validate_archived_record(path, row, record, raw):
+    """Validate immutable retired bytes before using them as a read-only proof."""
+    supersession = row.get('supersession')
+    _validate_supersession_identity(path, row, supersession)
+    _validate_consumer_receipts(supersession)
+    original = _decode_archived_original(supersession)
+    _validate_archived_original_bytes(row, raw, original)
+    _validate_archived_original_fields(row, record, supersession)
     return record

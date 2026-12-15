@@ -77,20 +77,19 @@ def require_complete_graph_stability(store, traversal):
     return True
 
 
-def select_history(store, current_raw, existing):
-    current = guard.current_state(current_raw)
-    if existing is not None:
-        marker = guard.parse(existing, 'CHM GC release marker')
-        digest = marker.get('maintenance_sha256')
-        import re
-        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise ValueError('existing GC release marker history is invalid')
-        raw = store.read_bytes(guard.ASSETS, maintenance.DURABLE_HISTORY_PREFIX + digest + '.json')
-        if guard.sha(raw) != digest:
-            raise ValueError('existing GC release history differs')
-        return raw, guard.restored_state(raw)
-    if current['maintenance_id'] == guard.preflight.OWNER:
-        return current_raw, guard.restored_state(current_raw)
+def _existing_history(store, existing):
+    marker = guard.parse(existing, 'CHM GC release marker')
+    digest = marker.get('maintenance_sha256')
+    import re
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('existing GC release marker history is invalid')
+    raw = store.read_bytes(guard.ASSETS, maintenance.DURABLE_HISTORY_PREFIX + digest + '.json')
+    if guard.sha(raw) != digest:
+        raise ValueError('existing GC release history differs')
+    return raw, guard.restored_state(raw)
+
+
+def _history_matches(store):
     history_paths = store.list_files(guard.ASSETS, (maintenance.DURABLE_HISTORY_PREFIX,))
     matches = []
     for candidate in sorted(history_paths):
@@ -102,6 +101,16 @@ def select_history(store, current_raw, existing):
         if candidate != maintenance.DURABLE_HISTORY_PREFIX + guard.sha(data) + '.json':
             raise ValueError('restored CHM history is not content-addressed')
         matches.append((data, value))
+    return matches
+
+
+def select_history(store, current_raw, existing):
+    current = guard.current_state(current_raw)
+    if existing is not None:
+        return _existing_history(store, existing)
+    if current['maintenance_id'] == guard.preflight.OWNER:
+        return current_raw, guard.restored_state(current_raw)
+    matches = _history_matches(store)
     if not matches or len({item[1]['terminal_handoff']['sha256'] for item in matches}) != 1:
         raise ValueError('restored CHM maintenance archive is missing or ambiguous')
     # Restoring can archive multiple byte-distinct terminal snapshots, such as
@@ -109,17 +118,30 @@ def select_history(store, current_raw, existing):
     return min(matches, key=lambda item: guard.sha(item[0]))
 
 
+def _graph_complete(traversal, proof):
+    if set(traversal.files) != set(graph.BUCKETS):
+        return False
+    if proof.get('graph_complete') is not True:
+        return False
+    if proof.get('blockers') != [] or proof.get('ambiguous_paths') != [] or proof.get('missing') != []:
+        return False
+    return set(proof.get('buckets', {})) == set(graph.BUCKETS)
+
+
+def _target_is_live(traversal, bucket, path):
+    if path in traversal.files[bucket] or (bucket, path) in traversal.references:
+        return True
+    return any(bucket == owner and (path == root or path.startswith(root + '/'))
+               for owner, root in traversal.trees)
+
+
 def validate_graph(traversal, proof, rows):
-    if (set(traversal.files) != set(graph.BUCKETS) or proof.get('graph_complete') is not True
-            or proof.get('blockers') != [] or proof.get('ambiguous_paths') != [] or proof.get('missing') != []
-            or set(proof.get('buckets', {})) != set(graph.BUCKETS)):
+    if not _graph_complete(traversal, proof):
         raise ValueError('fresh four-bucket GC reference graph is not complete')
     targets = {(row['bucket'], row['path']) for row in rows}
     if len(rows) != 972 or len(targets) != 972:
         raise ValueError('CHM GC graph target scope differs')
-    if any(path in traversal.files[bucket] or (bucket, path) in traversal.references
-           or any(bucket == owner and (path == root or path.startswith(root + '/'))
-                  for owner, root in traversal.trees) for bucket, path in targets):
+    if any(_target_is_live(traversal, bucket, path) for bucket, path in targets):
         raise ValueError('CHM target exists or remains protected by a live reference')
 
 
@@ -131,23 +153,31 @@ def require_gc_window(raw, expected_id):
     return state
 
 
+def _verify_retention_root(raw, resources, ref, traversal):
+    if (guard.sha(raw) != guard.preflight.RETENTION_SHA or not isinstance(resources, list) or not resources
+            or ref in traversal.retired_roots or ref not in traversal.references
+            or traversal.root_hashes.get(ref) != guard.preflight.RETENTION_SHA
+            or traversal.loaded_digests.get(ref) != guard.preflight.RETENTION_SHA):
+        raise ValueError('original CHM chapter retention is not an active graph root')
+
+
+def _verify_retained_manifest(item, direct, traversal):
+    if (not isinstance(item, dict) or not isinstance(item.get('bucket'), str)
+            or not isinstance(item.get('path'), str) or (item['bucket'], item['path']) not in direct
+            or (item['bucket'], item['path']) not in traversal.references):
+        raise ValueError('CHM retained chapter manifest is not protected by the graph')
+
+
 def verify_retention_graph(store, traversal):
     """The exact CHM chapter protection must actually be a live graph root."""
     ref = guard.ASSETS, guard.preflight.RETENTION
     raw = store.read_bytes(*ref)
     value = guard.parse(raw, 'CHM chapter retention')
     resources = value.get('resources')
-    if (guard.sha(raw) != guard.preflight.RETENTION_SHA or not isinstance(resources, list) or not resources
-            or ref in traversal.retired_roots or ref not in traversal.references
-            or traversal.root_hashes.get(ref) != guard.preflight.RETENTION_SHA
-            or traversal.loaded_digests.get(ref) != guard.preflight.RETENTION_SHA):
-        raise ValueError('original CHM chapter retention is not an active graph root')
+    _verify_retention_root(raw, resources, ref, traversal)
     direct = traversal.direct.get(ref, set())
     for item in resources:
-        if (not isinstance(item, dict) or not isinstance(item.get('bucket'), str)
-                or not isinstance(item.get('path'), str) or (item['bucket'], item['path']) not in direct
-                or (item['bucket'], item['path']) not in traversal.references):
-            raise ValueError('CHM retained chapter manifest is not protected by the graph')
+        _verify_retained_manifest(item, direct, traversal)
 
 
 def publish(store, writer, fence, traversal, proof, catalog, consumer, rows, *, window_id, client):
@@ -237,23 +267,58 @@ def main(window):
     print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
-def isolated_main():
-    """Start a new, recoverable maintenance window around the publication."""
+def _require_isolated_environment():
     if (os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('GITHUB_REPOSITORY') != 'anftm/pipeline'
             or os.environ.get('GITHUB_WORKFLOW_REF') != WORKFLOW_REF or not os.environ.get('GITHUB_RUN_ID', '').isdigit()
             or os.environ.get('READER_GC_DURABLE_MAINTENANCE') != 'true'
             or not os.environ.get('GC_PRODUCER_TOKENS_JSON')):
         raise RuntimeError('CHM GC publication requires durable central maintenance and write credentials')
+
+
+def _read_existing_marker(store):
+    try:
+        return store.read_bytes(guard.ASSETS, guard.PREFIX + 'gc-release.json')
+    except FileNotFoundError:
+        return None
+
+
+def _producer_workflows(repo, current):
+    if not isinstance(current, dict) or not isinstance(current.get('workflows'), list):
+        raise RuntimeError('GC release producer inventory is incomplete: ' + repo)
+    by_path = {entry.get('path'): entry for entry in current['workflows']}
+    if len(by_path) != len(current['workflows']):
+        raise RuntimeError('GC release producer workflow inventory is ambiguous: ' + repo)
+    return by_path
+
+
+def _verify_retired_producers(repo, before, current, by_path):
+    retired = [item['path'] for item in before['workflows'] if item.get('retired_from_restore')]
+    if any(path not in by_path or by_path[path].get('state') == 'active' for path in retired):
+        raise RuntimeError('retired CHM-window producer is active or unverified: ' + repo)
+    if (before.get('retired_execution_remains_disabled')
+            and current.get('permission', {}).get('enabled') is not False):
+        raise RuntimeError('retired CHM-window Actions policy is active or unverified: ' + repo)
+
+
+def _verify_producer_scope(store, inventory):
+    expected = guard.filter_restore_scope(guard.parse(
+        store.read_bytes(guard.ASSETS, guard.PREFIX + 'original-maintenance.json'), 'original CHM maintenance'))
+    for repo, before in expected['repositories'].items():
+        current = inventory.get(repo)
+        by_path = _producer_workflows(repo, current)
+        _verify_retired_producers(repo, before, current, by_path)
+
+
+def isolated_main():
+    """Start a new, recoverable maintenance window around the publication."""
+    _require_isolated_environment()
     # Never let a new window's automatic recovery restore the interrupted CHM
     # callback. Check its archived terminal bridge before maintenance.run()
     # can change any workflow state or replace the durable cursor.
     store = guard.preflight.ReadOnlyStore()
     guard.assert_bucket_available(store)
     current_raw = store.read_bytes(guard.ASSETS, maintenance.DURABLE_JOURNAL)
-    try:
-        existing = store.read_bytes(guard.ASSETS, guard.PREFIX + 'gc-release.json')
-    except FileNotFoundError:
-        existing = None
+    existing = _read_existing_marker(store)
     raw, state = select_history(store, current_raw, existing)
     candidate = model.encode({'kind': 'chm-gc-release', 'version': 1,
                               'maintenance_sha256': guard.sha(raw),
@@ -263,21 +328,7 @@ def isolated_main():
     # Read-only credential/scope preflight before recovery or producer changes.
     # No writer in a formerly active terminal snapshot may be silently restored.
     inventory = maintenance.preflight()
-    expected = guard.filter_restore_scope(guard.parse(
-        store.read_bytes(guard.ASSETS, guard.PREFIX + 'original-maintenance.json'), 'original CHM maintenance'))
-    for repo, before in expected['repositories'].items():
-        current = inventory.get(repo)
-        if not isinstance(current, dict) or not isinstance(current.get('workflows'), list):
-            raise RuntimeError('GC release producer inventory is incomplete: ' + repo)
-        by_path = {entry.get('path'): entry for entry in current['workflows']}
-        if len(by_path) != len(current['workflows']):
-            raise RuntimeError('GC release producer workflow inventory is ambiguous: ' + repo)
-        retired = [item['path'] for item in before['workflows'] if item.get('retired_from_restore')]
-        if any(path not in by_path or by_path[path].get('state') == 'active' for path in retired):
-            raise RuntimeError('retired CHM-window producer is active or unverified: ' + repo)
-        if (before.get('retired_execution_remains_disabled')
-                and current.get('permission', {}).get('enabled') is not False):
-            raise RuntimeError('retired CHM-window Actions policy is active or unverified: ' + repo)
+    _verify_producer_scope(store, inventory)
     if store.read_bytes(guard.ASSETS, maintenance.DURABLE_JOURNAL) != current_raw:
         raise RuntimeError('maintenance changed before isolated GC release')
     maintenance.run(Path('output/chm-gc-release/maintenance.json'),

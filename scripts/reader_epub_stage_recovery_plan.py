@@ -31,42 +31,68 @@ except ImportError:
     from reader_bucket_store import HubBucketStore
 
 
-def inspect(store,operation,*,hub,api,fs,client,reader):
+def _load_write_intent(store, operation):
     current=journal.load(store,operation)
     if current is None or current.record['state']!='write-intent':
         raise ValueError('EPUB stage has no unresolved write intent')
-    plan=current.intent['plan'];preview=current.intent['preview']
+    return current
+
+
+def _plan_inspection(plan):
     if plan.get('selection_mode')=='explicit-source-keys-v1':
-        inspect_plan=planning.inspect_explicit;selection={'source_keys':tuple(row['key'] for row in plan['sources'])}
-    else:
-        inspect_plan=planning.inspect_one if plan['max_attempts']==1 else planning.inspect
-        selection={'offset':plan['selection_offset']} if 'selection_offset' in plan else {}
+        return planning.inspect_explicit,{'source_keys':tuple(row['key'] for row in plan['sources'])}
+    inspect_plan=planning.inspect_one if plan['max_attempts']==1 else planning.inspect
+    selection={'offset':plan['selection_offset']} if 'selection_offset' in plan else {}
+    return inspect_plan,selection
+
+
+def _verify_plan(plan, inspect_plan, selection, *, hub, api, fs, client, operation, message):
     if inspect_plan(hub=hub,api=api,fs=fs,client=client,shard=plan['shard'],operation=operation,**selection)!=plan:
-        raise ValueError('EPUB source or Reader state changed before recovery inventory')
-    actions=preview['actions'];protect_rows=[]
+        raise ValueError(message)
+
+
+def _protection_rows(actions, current, operation, plan, reader):
+    protect_rows=[]
     for action in actions:
         expected=search_snapshot.canonical(protection.make_record(operation,plan['plan_sha256'],action['root'],current.intent['created_at']))
         try:raw=reader.protection(action['protection_path'])
         except FileNotFoundError:raw=None
-        if raw is not None and raw!=expected:raise ValueError('EPUB protection conflicts with durable intent')
+        if raw is not None and raw!=expected:
+            raise ValueError('EPUB protection conflicts with durable intent')
         protect_rows.append({'path':action['protection_path'],'state':'missing' if raw is None else 'verified'})
+    return protect_rows
+
+
+def _collect_files(actions):
     files=[(action,item) for action in actions for item in action['files']]
     if len(files)>readonly.MAX_FILES or sum(item['bytes'] for _,item in files)>readonly.MAX_TOTAL:
         raise ValueError('EPUB recovery inventory exceeds bounds')
-    def one(pair):
-        action,item=pair;expected={'sha256':item['sha256'],'bytes':item['bytes']}
-        try:actual=reader.object_identity(action['root'],item['path'],expected)
-        except FileNotFoundError:actual=None
-        if actual is not None and actual!=expected:raise ValueError('EPUB object conflicts with durable intent')
-        return {'path':item['remote'],'sha256':item['sha256'],'bytes':item['bytes'],
-                'state':'missing' if actual is None else 'verified'}
+    return files
+
+
+def _object_row(reader, pair):
+    action,item=pair
+    expected={'sha256':item['sha256'],'bytes':item['bytes']}
+    try:actual=reader.object_identity(action['root'],item['path'],expected)
+    except FileNotFoundError:actual=None
+    if actual is not None and actual!=expected:
+        raise ValueError('EPUB object conflicts with durable intent')
+    return {'path':item['remote'],'sha256':item['sha256'],'bytes':item['bytes'],
+            'state':'missing' if actual is None else 'verified'}
+
+
+def _object_rows(reader, files):
     with ThreadPoolExecutor(max_workers=readonly.WORKERS) as pool:
-        object_rows=list(pool.map(one,files))
-    if inspect_plan(hub=hub,api=api,fs=fs,client=client,shard=plan['shard'],operation=operation,**selection)!=plan:
-        raise ValueError('EPUB source or Reader state changed during recovery inventory')
+        return list(pool.map(lambda pair:_object_row(reader,pair),files))
+
+
+def _verify_active_journal(store, operation, current):
     active=journal.load(store,operation)
     if active is None or active.head_raw!=current.head_raw or active.etag!=current.etag:
         raise ValueError('EPUB staging journal changed during recovery inventory')
+
+
+def _recovery_result(operation, current, plan, preview, protect_rows, object_rows):
     result={'version':1,'kind':'reader-epub-stage-recovery-plan','operation':operation,
             'journal_head_sha256':hashlib.sha256(current.head_raw).hexdigest(),
             'journal_etag_sha256':hashlib.sha256(current.etag.encode()).hexdigest(),
@@ -78,6 +104,21 @@ def inspect(store,operation,*,hub,api,fs,client,reader):
     result['recovery_plan_sha256']=hashlib.sha256(search_snapshot.canonical(result)).hexdigest()
     return result
 
+
+def inspect(store,operation,*,hub,api,fs,client,reader):
+    current=_load_write_intent(store,operation)
+    plan=current.intent['plan'];preview=current.intent['preview']
+    inspect_plan,selection=_plan_inspection(plan)
+    _verify_plan(plan,inspect_plan,selection,hub=hub,api=api,fs=fs,client=client,operation=operation,
+                 message='EPUB source or Reader state changed before recovery inventory')
+    actions=preview['actions']
+    protect_rows=_protection_rows(actions,current,operation,plan,reader)
+    files=_collect_files(actions)
+    object_rows=_object_rows(reader,files)
+    _verify_plan(plan,inspect_plan,selection,hub=hub,api=api,fs=fs,client=client,operation=operation,
+                 message='EPUB source or Reader state changed during recovery inventory')
+    _verify_active_journal(store,operation,current)
+    return _recovery_result(operation,current,plan,preview,protect_rows,object_rows)
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)

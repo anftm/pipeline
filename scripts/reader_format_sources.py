@@ -25,9 +25,7 @@ def _identities(records):
             for key, record in records.items()}
 
 
-def prepare(*, extension, generation, search_data, revisions, output, hub, api, fs, client,
-            profile_proof=None, include_profile_upgrades=True):
-    """Inspect once, validate the full fetch, and write a new compact subset."""
+def _validate_inputs(extension, generation, search_data, revisions, output):
     if extension not in backlog.EXTENSIONS:
         raise ValueError('requires one supported Reader extension')
     if not isinstance(generation, str) or not backlog.SHA.fullmatch(generation):
@@ -36,6 +34,39 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
     if (output.exists() or output.is_symlink()
             or output.resolve() in {search_data.resolve(), revisions.resolve()}):
         raise ValueError('filtered output must be a new distinct path')
+    return search_data, revisions, output
+
+
+def _select_actionable_records(records, details, extension):
+    selected = []
+    for key, record in records.items():
+        if record['extension'] != extension:
+            continue
+        row = details['rows'].get(key)
+        if (not row or row.get('state') not in {'not_mapped', 'content_changed', 'profile_outdated'}
+                or row.get('recorded_failure') or row.get('pending_shard_checkpoint')):
+            continue
+        if row.get('key') != key or row.get('source_revision') != record['revision']:
+            raise ValueError('classified source differs from pinned record')
+        # Ordinary unchanged files remain excluded. A reviewed old chapter
+        # profile is a separate reason to rebuild, not a source-content change.
+        selected.append(record)
+    return selected
+
+
+def _validate_pinned_identities(api, selected):
+    requests = {(record['repo'], record['revision'], record['path']) for record in selected}
+    metadata = backlog._metadata(api, requests)
+    for request in requests:
+        value = metadata.get(request)
+        if value is None or not (backlog._lfs_identity(value) or backlog._blob_identity(value)):
+            raise ValueError('selected source lacks exact pinned file identity: ' + request[2])
+
+
+def prepare(*, extension, generation, search_data, revisions, output, hub, api, fs, client,
+            profile_proof=None, include_profile_upgrades=True):
+    """Inspect once, validate the full fetch, and write a new compact subset."""
+    search_data, revisions, output = _validate_inputs(extension, generation, search_data, revisions, output)
     payload = backlog.search_generation._read_json_file(search_data)
     source_revisions = backlog.search_generation._read_json_file(revisions)
     records = backlog.source_records(payload, source_revisions)
@@ -50,26 +81,8 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
     if _identities(records) != _identities(details['records']):
         raise ValueError('fetched corpus differs from complete published source inventory')
 
-    selected = []
-    for key, record in records.items():
-        if record['extension'] != extension:
-            continue
-        row = details['rows'].get(key)
-        if (not row or row.get('state') not in {'not_mapped', 'content_changed', 'profile_outdated'}
-                or row.get('recorded_failure') or row.get('pending_shard_checkpoint')):
-            continue
-        if row.get('key') != key or row.get('source_revision') != record['revision']:
-            raise ValueError('classified source differs from pinned record')
-        # Ordinary unchanged files remain excluded. A reviewed old chapter
-        # profile is a separate reason to rebuild, not a source-content change.
-        selected.append(record)
-
-    requests = {(record['repo'], record['revision'], record['path']) for record in selected}
-    metadata = backlog._metadata(api, requests)
-    for request in requests:
-        value = metadata.get(request)
-        if value is None or not (backlog._lfs_identity(value) or backlog._blob_identity(value)):
-            raise ValueError('selected source lacks exact pinned file identity: ' + request[2])
+    selected = _select_actionable_records(records, details, extension)
+    _validate_pinned_identities(api, selected)
 
     selected_keys = {record['key'] for record in selected}
     # Preserve dictionaries and row order; never re-encode/split away repositories

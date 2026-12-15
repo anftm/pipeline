@@ -39,26 +39,57 @@ def _precondition_conflict(error: BaseException) -> bool:
     return status in {409, 412} or str(code) in {"409", "412", "PreconditionFailed", "ConditionalRequestConflict"}
 
 
-def probe(store, hub, probe_id: str) -> dict:
-    """Verify a caller-supplied random probe ID; reject all non-probe paths."""
+def _probe_key(probe_id: str) -> str:
     if not isinstance(probe_id, str) or len(probe_id) != 32 or any(c not in "0123456789abcdef" for c in probe_id):
         raise ValueError("probe ID must be 32 lowercase hex characters")
-    key = PREFIX + probe_id + ".json"
+    return PREFIX + probe_id + ".json"
+
+
+def _probe_target(store):
     namespace, name = store._location(BUCKET)
     if namespace != "vomebook" or name != "search-data-v1":
         raise ValueError("unexpected bucket mapping")
-    client = store._client(namespace)
-    initial = json.dumps({"kind": "search-bucket-conditional-probe", "id": probe_id, "step": 1},
-                         sort_keys=True, separators=(",", ":")).encode()
-    updated = json.dumps({"kind": "search-bucket-conditional-probe", "id": probe_id, "step": 2},
-                         sort_keys=True, separators=(",", ":")).encode()
-    print(json.dumps({"kind": "search-bucket-probe", "probe_key": key, "phase": "before-write"}), flush=True)
+    return name, store._client(namespace)
+
+
+def _require_absent(store, key: str) -> None:
     try:
         store.read_bytes(BUCKET, key)
     except S3NotFound:
         pass
     else:
         raise RuntimeError("random probe key already exists; refusing to overwrite")
+
+
+def _require_rejected(client, message: str, **put) -> None:
+    try:
+        client.put_object(**put)
+    except Exception as error:
+        if not _precondition_conflict(error):
+            raise
+    else:
+        raise ValueError(message)
+
+
+def _require_deleted(store, key: str) -> bool:
+    try:
+        store.read_bytes(BUCKET, key)
+    except S3NotFound:
+        return True
+    else:
+        raise ValueError("probe still exists after conditional deletion")
+
+
+def probe(store, hub, probe_id: str) -> dict:
+    """Verify a caller-supplied random probe ID; reject all non-probe paths."""
+    key = _probe_key(probe_id)
+    name, client = _probe_target(store)
+    initial = json.dumps({"kind": "search-bucket-conditional-probe", "id": probe_id, "step": 1},
+                         sort_keys=True, separators=(",", ":")).encode()
+    updated = json.dumps({"kind": "search-bucket-conditional-probe", "id": probe_id, "step": 2},
+                         sort_keys=True, separators=(",", ":")).encode()
+    print(json.dumps({"kind": "search-bucket-probe", "probe_key": key, "phase": "before-write"}), flush=True)
+    _require_absent(store, key)
     # No retry: a lost response may hide a successful write. The key is emitted
     # before any mutation, and a later operator can inspect that precise key.
     client.put_object(Bucket=name, Key=key, Body=initial, ContentType="application/json", IfNoneMatch="*")
@@ -66,13 +97,8 @@ def probe(store, hub, probe_id: str) -> dict:
     first = strong_etag(store.read_etags.get((BUCKET, key)))
     if raw != initial:
         raise ValueError("S3 create did not read back the expected bytes")
-    try:
-        client.put_object(Bucket=name, Key=key, Body=updated, ContentType="application/json", IfNoneMatch="*")
-    except Exception as error:
-        if not _precondition_conflict(error):
-            raise
-    else:
-        raise ValueError("duplicate conditional create unexpectedly succeeded")
+    _require_rejected(client, "duplicate conditional create unexpectedly succeeded",
+                      Bucket=name, Key=key, Body=updated, ContentType="application/json", IfNoneMatch="*")
     if hub.read_bytes(BUCKET, key) != initial:
         raise ValueError("Hub and S3 reads disagree on the probe")
     client.put_object(Bucket=name, Key=key, Body=updated, ContentType="application/json", IfMatch=first)
@@ -80,22 +106,12 @@ def probe(store, hub, probe_id: str) -> dict:
     latest = strong_etag(store.read_etags.get((BUCKET, key)))
     if raw != updated or hub.read_bytes(BUCKET, key) != updated:
         raise ValueError("updated probe bytes differ between Hub and S3")
-    try:
-        client.put_object(Bucket=name, Key=key, Body=initial, ContentType="application/json", IfMatch=first)
-    except Exception as error:
-        if not _precondition_conflict(error):
-            raise
-    else:
-        raise ValueError("stale conditional update unexpectedly succeeded")
+    _require_rejected(client, "stale conditional update unexpectedly succeeded",
+                      Bucket=name, Key=key, Body=initial, ContentType="application/json", IfMatch=first)
     # Exact key and freshly observed ETag only. A failure is unknown; never
     # convert it to success or retry deletion without reading exact state.
     client.delete_object(Bucket=name, Key=key, IfMatch=latest)
-    try:
-        store.read_bytes(BUCKET, key)
-    except S3NotFound:
-        deleted = True
-    else:
-        raise ValueError("probe still exists after conditional deletion")
+    deleted = _require_deleted(store, key)
     return {"version": 1, "kind": "search-bucket-compatibility-probe", "bucket": BUCKET,
             "probe_key": key, "if_none_match_verified": True, "if_match_verified": True,
             "stale_match_rejected": True, "hub_s3_reads_match": True, "conditional_delete_verified": deleted,

@@ -58,6 +58,42 @@ def shard_for(key: str, count: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big") % count
 
 
+def _extension_selected(extension: str, wanted_extension: str) -> bool:
+    if extension not in MEDIA_EXTENSIONS:
+        return False
+    return wanted_extension == "all" or extension == wanted_extension
+
+
+def _record_contract(record: dict, extension: str):
+    return bucket_conversion_contract(
+        str(record.get("Repo") or ""), relative_path(record), extension,
+        int(record.get("Size") or 0),
+    )
+
+
+def _contract_matches(contract, kind: str, extension: str) -> bool:
+    if not contract or contract[1] != kind:
+        return kind == "swf" and extension == "swf"
+    return True
+
+
+def _media_entry(record: dict, revisions: dict, kind: str, wanted_extension: str) -> dict | None:
+    extension = str(record.get("Extension") or "").lower().lstrip(".")
+    if not _extension_selected(extension, wanted_extension):
+        return None
+    contract = _record_contract(record, extension)
+    if not _contract_matches(contract, kind, extension):
+        return None
+    repo = str(record.get("Repo") or "")
+    revision = str(revisions.get(repo) or "")
+    if not (repo and revision):
+        return None
+    return {
+        "repo": repo, "path": relative_path(record), "extension": extension,
+        "revision": revision, "source_bytes": int(record.get("Size") or 0),
+    }
+
+
 def select_records(path: Path, revisions: dict, kind: str, extension: str = "all") -> list[dict]:
     if extension != "all" and extension not in MEDIA_EXTENSIONS:
         raise ValueError(f"unsupported media extension: {extension}")
@@ -65,23 +101,9 @@ def select_records(path: Path, revisions: dict, kind: str, extension: str = "all
     records = decode_search_payload(json.loads(path.read_text(encoding="utf-8")))
     selected = []
     for record in records:
-        extension = str(record.get("Extension") or "").lower().lstrip(".")
-        if extension not in MEDIA_EXTENSIONS or (wanted_extension != "all" and extension != wanted_extension):
-            continue
-        contract = bucket_conversion_contract(
-            str(record.get("Repo") or ""), relative_path(record), extension,
-            int(record.get("Size") or 0),
-        )
-        if not contract or contract[1] != kind:
-            if not (kind == "swf" and extension == "swf"):
-                continue
-        repo = str(record.get("Repo") or "")
-        revision = str(revisions.get(repo) or "")
-        if repo and revision:
-            selected.append({
-                "repo": repo, "path": relative_path(record), "extension": extension,
-                "revision": revision, "source_bytes": int(record.get("Size") or 0),
-            })
+        entry = _media_entry(record, revisions, kind, wanted_extension)
+        if entry is not None:
+            selected.append(entry)
     selected.sort(key=lambda item: (item["extension"], item["repo"], item["path"]))
     return selected
 
@@ -126,21 +148,24 @@ def build_one(item: dict, work: Path, bucket: str) -> tuple[dict, dict[str, str]
     return entry, {remote_path: str(target)}
 
 
-def main() -> int:
-    args = parse_args()
+def _validate_args(args: argparse.Namespace) -> None:
     if args.limit < 0 or args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid limit or shard")
-    token = os.environ.get("HF_TOKEN")
-    revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
-    root = f"media/{args.kind}"
-    index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
-    previous = existing_index(args.bucket, token, root, index_name)
-    canonical = existing_index(args.bucket, token, root, "index.json")
+
+
+def _shard_index(bucket: str, token: str | None, root: str, index_name: str,
+                 shard_count: int, shard_index: int) -> dict:
+    previous = existing_index(bucket, token, root, index_name)
+    canonical = existing_index(bucket, token, root, "index.json")
     # Historical shards contained complete canonical copies; retain only this
     # shard's keys and let the canonical newer checkpoint win on conflicts.
     previous = merge_indexes(previous, canonical.get("files", []), canonical.get("failures", []), "media-stream-index")
-    previous = {**previous, **{field: [e for e in previous.get(field, [])
-                  if shard_for(e["key"], args.shard_count) == args.shard_index] for field in ("files", "failures")}}
+    return {**previous, **{field: [e for e in previous.get(field, [])
+                if shard_for(e["key"], shard_count) == shard_index] for field in ("files", "failures")}}
+
+
+def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
+                   token: str | None) -> tuple[list[dict], set]:
     completed = completed_revisions(previous, args.retry_failures)
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,
                                                  getattr(args, "extension", "all"))
@@ -150,12 +175,11 @@ def main() -> int:
     unchanged = unchanged_sources(candidates, reuse, token)
     selected = [item for item in candidates if f"{item['repo']}\0{item['path']}" not in unchanged
                 and completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
-    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
-    if args.limit:
-        selected = selected[:args.limit]
-    if not selected:
-        print(f"no pending {args.kind} media sources")
-        return 0
+    return selected, unchanged
+
+
+def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: dict,
+                      root: str, index_name: str, token: str | None) -> int:
     converted, failed = 0, 0
     with tempfile.TemporaryDirectory(prefix=f"reader-{args.kind}-") as directory:
         work = Path(directory)
@@ -177,6 +201,25 @@ def main() -> int:
                                           apply=args.apply, kind="media-stream-index")
             print(f"checkpoint={root}/{index_name} converted={converted} failures={failed}", flush=True)
             shutil.rmtree(checkpoint_work)
+    return failed
+
+
+def main() -> int:
+    args = parse_args()
+    _validate_args(args)
+    token = os.environ.get("HF_TOKEN")
+    revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    root = f"media/{args.kind}"
+    index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
+    previous = _shard_index(args.bucket, token, root, index_name, args.shard_count, args.shard_index)
+    selected, unchanged = _pending_items(args, revisions, previous, token)
+    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
+    if args.limit:
+        selected = selected[:args.limit]
+    if not selected:
+        print(f"no pending {args.kind} media sources")
+        return 0
+    failed = _publish_selected(args, selected, previous, root, index_name, token)
     return 1 if args.strict and failed else 0
 
 

@@ -30,35 +30,44 @@ class DocumentLinks(HTMLParser):
             self.links.append(attributes["href"])
 
 
-def inspect_documents(documents, members):
+def _parse_documents(documents):
     parsed = {}
     for path, text in documents.items():
         parser = DocumentLinks()
         parser.feed(text)
         parsed[path] = parser
+    return parsed
+
+
+def _inspect_link(path, href, members, parsed):
+    try:
+        url = urlsplit(href)
+    except ValueError:
+        return None, {"source": path, "href": href, "reason": "invalid_url"}
+    if url.scheme or url.netloc:
+        return "external", None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(path), unquote(url.path))) if url.path else path
+    fragment = unquote(url.fragment)
+    if target not in members:
+        return None, {"source": path, "href": href, "target": target,
+                      "fragment": fragment, "reason": "missing_document"}
+    if target in parsed and fragment and fragment not in parsed[target].anchors:
+        return None, {"source": path, "href": href, "target": target,
+                      "fragment": fragment, "reason": "missing_anchor"}
+    return ("valid_internal" if target in parsed else "attachment"), None
+
+
+def inspect_documents(documents, members):
+    parsed = _parse_documents(documents)
     counts = Counter()
     problems = []
     for path, document in parsed.items():
         for href in document.links:
-            try:
-                url = urlsplit(href)
-            except ValueError:
-                problems.append({"source": path, "href": href, "reason": "invalid_url"})
-                continue
-            if url.scheme or url.netloc:
-                counts["external"] += 1
-                continue
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), unquote(url.path))) if url.path else path
-            fragment = unquote(url.fragment)
-            if target not in members:
-                reason = "missing_document"
-            elif target in parsed and fragment and fragment not in parsed[target].anchors:
-                reason = "missing_anchor"
-            else:
-                counts["valid_internal" if target in parsed else "attachment"] += 1
-                continue
-            problems.append({"source": path, "href": href, "target": target,
-                             "fragment": fragment, "reason": reason})
+            kind, problem = _inspect_link(path, href, members, parsed)
+            if kind is not None:
+                counts[kind] += 1
+            if problem is not None:
+                problems.append(problem)
     counts.update(problem["reason"] for problem in problems)
     return {"documents": len(documents), "counts": dict(counts), "problems": problems}
 

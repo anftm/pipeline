@@ -21,14 +21,7 @@ except ImportError:
     import bha_reindex_plan as planning
 
 
-def inspect(store, token: str, *, read_status=delivery._raw_status) -> dict:
-    """Read exact journal before and after the remote status observation."""
-    if not token:
-        raise ValueError('existing BHA status credential is required')
-    before = journal.load(store)
-    if before is not None:
-        journal.audit(store, before)
-    status = read_status(token)
+def _read_status(status):
     if not isinstance(status, dict) or not isinstance(status.get('index_status'), str):
         raise ValueError('BHA administrative status is incomplete')
     switch = status.get('switch_pending')
@@ -45,17 +38,37 @@ def inspect(store, token: str, *, read_status=delivery._raw_status) -> dict:
     job_state = job.get('state') if job else None
     if job_state is not None and job_state not in {'accepted', 'running', 'succeeded', 'failed'}:
         raise ValueError('BHA administrative job state is unknown')
+    return switch, revisions, job, job_state
+
+
+def _same_journal(before, after) -> bool:
+    return not ((before is None) != (after is None) or before is not None and (
+            before.head_raw != after.head_raw or before.etag != after.etag))
+
+
+def _job_matches(record, job) -> bool:
+    return bool(record and record['job_id'] is not None and job
+                and job.get('job_id') == record['job_id'] and job.get('mode') == record['mode']
+                and job.get('target_archive_revisions') == record['archive_revisions']
+                and job.get('changed_archives') == record['changed_archives'])
+
+
+def inspect(store, token: str, *, read_status=delivery._raw_status) -> dict:
+    """Read exact journal before and after the remote status observation."""
+    if not token:
+        raise ValueError('existing BHA status credential is required')
+    before = journal.load(store)
+    if before is not None:
+        journal.audit(store, before)
+    status = read_status(token)
+    switch, revisions, job, job_state = _read_status(status)
     after = journal.load(store)
-    if (before is None) != (after is None) or before is not None and (
-            before.head_raw != after.head_raw or before.etag != after.etag):
+    if not _same_journal(before, after):
         raise ValueError('BHA journal changed during inspection')
     if after is not None:
         journal.audit(store, after)
     record = after.record if after else None
-    exact_job = bool(record and record['job_id'] is not None and job
-                     and job.get('job_id') == record['job_id'] and job.get('mode') == record['mode']
-                     and job.get('target_archive_revisions') == record['archive_revisions']
-                     and job.get('changed_archives') == record['changed_archives'])
+    exact_job = _job_matches(record, job)
     return {'version': 1, 'kind': 'bha-reindex-readonly-inspection',
             'journal': ({'state': record['state'], 'operation': record['operation'],
                          'sequence': record['sequence'], 'mode': record['mode'],

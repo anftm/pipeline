@@ -103,6 +103,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _retry_after_header(headers):
+    retry_after = headers.get("Retry-After") if headers else None
+    if not retry_after:
+        return None
+    try:
+        return int(float(retry_after))
+    except (OverflowError, TypeError, ValueError):
+        try:
+            retry_at = email.utils.parsedate_to_datetime(retry_after)
+            return int(retry_at.timestamp() - time.time())
+        except (OverflowError, TypeError, ValueError):
+            return None
+
+
+def _http_retry_delay(error, attempt):
+    delay = _retry_after_header(error.headers)
+    if delay is None:
+        try:
+            body = error.read(8192).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        match = re.search(r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s+seconds\b", body, re.IGNORECASE)
+        delay = int(float(match.group(1))) if match else SOURCE_RETRY_DELAYS[attempt]
+    return max(1, min(SOURCE_RETRY_AFTER_CAP_SECONDS, delay))
+
+
 def download(url: str, target: Path, token: str | None) -> None:
     for attempt in range(len(SOURCE_RETRY_DELAYS) + 1):
         request = urllib.request.Request(url)
@@ -117,26 +143,7 @@ def download(url: str, target: Path, token: str | None) -> None:
         except urllib.error.HTTPError as error:
             if error.code not in SOURCE_TRANSIENT_HTTP_CODES or attempt >= len(SOURCE_RETRY_DELAYS):
                 raise
-            retry_after = error.headers.get("Retry-After") if error.headers else None
-            delay = None
-            if retry_after:
-                try:
-                    delay = int(float(retry_after))
-                except (OverflowError, TypeError, ValueError):
-                    try:
-                        retry_at = email.utils.parsedate_to_datetime(retry_after)
-                        delay = int(retry_at.timestamp() - time.time())
-                    except (OverflowError, TypeError, ValueError):
-                        pass
-            if delay is None:
-                try:
-                    body = error.read(8192).decode("utf-8", "replace")
-                except Exception:
-                    body = ""
-                match = re.search(r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s+seconds\b",
-                                  body, re.IGNORECASE)
-                delay = int(float(match.group(1))) if match else SOURCE_RETRY_DELAYS[attempt]
-            delay = max(1, min(SOURCE_RETRY_AFTER_CAP_SECONDS, delay))
+            delay = _http_retry_delay(error, attempt)
             print(f"transient CHM source download ({error.code}); retrying in {delay}s "
                   f"(attempt {attempt + 1}/{len(SOURCE_RETRY_DELAYS)})", flush=True)
             time.sleep(delay)
@@ -170,6 +177,23 @@ def merge_index_entries(previous: dict, entries: list[dict]) -> dict[str, dict]:
     return merged
 
 
+def _existing_chm_fallback_identity(old):
+    path = old['fallback']
+    if (not isinstance(path, str)
+            or not re.fullmatch(r'native/ebook/chm/[0-9a-f]{64}/document\.epub', path)
+            or old.get('object') not in (None, path)):
+        raise ValueError('invalid existing CHM fallback; preserve the previous checkpoint')
+    # Legacy names addressed by the old source SHA need that SHA after a revision changes.
+    legacy_source = old.get('fallback_source_sha256')
+    address = path.split('/')[-2]
+    if legacy_source is None and address == old.get('source_sha256'):
+        legacy_source = old['source_sha256']
+    if legacy_source is not None and (not isinstance(legacy_source, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', legacy_source) or legacy_source != address):
+        raise ValueError('invalid preserved CHM fallback source identity')
+    return path, legacy_source
+
+
 def preserve_existing_chm_fallback(previous: dict, entry: dict) -> dict:
     """Keep an already indexed compatibility reference without uploading it.
 
@@ -184,25 +208,9 @@ def preserve_existing_chm_fallback(previous: dict, entry: dict) -> dict:
     if not prior or not prior[0].get('fallback'):
         return entry
     old = prior[0]
-    path = old['fallback']
-    if (not isinstance(path, str)
-            or not re.fullmatch(r'native/ebook/chm/[0-9a-f]{64}/document\.epub', path)
-            or old.get('object') not in (None, path)):
-        raise ValueError('invalid existing CHM fallback; preserve the previous checkpoint')
-    # Some legacy names are addressed by the *old source* SHA. After a source
-    # revision changes, the current source SHA alone is no longer enough to
-    # interpret that preserved historical convention.
-    legacy_source = old.get('fallback_source_sha256')
-    address = path.split('/')[-2]
-    if legacy_source is None and address == old.get('source_sha256'):
-        legacy_source = old['source_sha256']
-    if legacy_source is not None and (not isinstance(legacy_source, str)
-            or not re.fullmatch(r'[0-9a-f]{64}', legacy_source) or legacy_source != address):
-        raise ValueError('invalid preserved CHM fallback source identity')
+    path, legacy_source = _existing_chm_fallback_identity(old)
     result = {**entry, 'fallback': path}
-    if 'object' in old:
-        result['object'] = old['object']
-    for field in ('fallback_sha256', 'fallback_bytes'):
+    for field in ('object', 'fallback_sha256', 'fallback_bytes'):
         if field in old:
             result[field] = old[field]
     if legacy_source is not None:
@@ -379,6 +387,25 @@ def write_styled_legacy_office_html(raw: bytes, output: Path, title: str) -> Non
     output.write_text(document, encoding="utf-8")
 
 
+def _normalize_office_docx(source, extension, work, large_legacy_doc):
+    if extension == "docx" and zipfile.is_zipfile(source):
+        return source
+    output = work / "normalized-docx"
+    output.mkdir(parents=True, exist_ok=True)
+    run_libreoffice(
+        ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", str(output), str(source)],
+        work / "libreoffice-profile",
+        timeout_seconds=(OFFICE_LARGE_DOC_TIMEOUT_SECONDS if large_legacy_doc else None),
+    )
+    return converted_output(output, "docx")
+
+
+def _office_epub_timeout(source, extension, html_doc):
+    large_legacy_doc = extension == "doc" and not html_doc and source.stat().st_size >= OFFICE_LARGE_DOC_BYTES
+    return large_legacy_doc, (OFFICE_LARGE_DOC_TIMEOUT_SECONDS if large_legacy_doc
+                              else OFFICE_COMMAND_TIMEOUT_SECONDS)
+
+
 def office_to_epub(source: Path, extension: str, work: Path, password: str = "",
                    legacy_html: bytes | None = None, title: str = "") -> Path:
     """Normalize office input once, then emit bounded-flow EPUB chapters.
@@ -392,11 +419,7 @@ def office_to_epub(source: Path, extension: str, work: Path, password: str = "",
     source = decrypt_office_source(source, extension, password, work)
     epub = work / "document.epub"
     html_doc = extension == "doc" and looks_like_html(source)
-    large_legacy_doc = (
-        extension == "doc" and not html_doc and source.stat().st_size >= OFFICE_LARGE_DOC_BYTES
-    )
-    timeout_seconds = (OFFICE_LARGE_DOC_TIMEOUT_SECONDS if large_legacy_doc
-                       else OFFICE_COMMAND_TIMEOUT_SECONDS)
+    large_legacy_doc, timeout_seconds = _office_epub_timeout(source, extension, html_doc)
 
     def convert_to_epub(input_path: Path) -> None:
         subprocess.run(
@@ -424,16 +447,7 @@ def office_to_epub(source: Path, extension: str, work: Path, password: str = "",
         return epub
 
     try:
-        normalized = source
-        if extension != "docx" or not zipfile.is_zipfile(source):
-            output = work / "normalized-docx"
-            output.mkdir(parents=True, exist_ok=True)
-            run_libreoffice(
-                ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", str(output), str(source)],
-                work / "libreoffice-profile",
-                timeout_seconds=(OFFICE_LARGE_DOC_TIMEOUT_SECONDS if large_legacy_doc else None),
-            )
-            normalized = converted_output(output, "docx")
+        normalized = _normalize_office_docx(source, extension, work, large_legacy_doc)
         convert_to_epub(normalized)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError,
             RuntimeError) as primary_error:
@@ -469,20 +483,28 @@ def validate_office_gzip_search_index(path: Path) -> int:
     return expanded_bytes
 
 
+def _validate_office_bundle_search_index(manifest, bundle):
+    search_path = (manifest.get("search_index") or {}).get("path")
+    if search_path != "epub-search-index.json.gz":
+        raise ValueError("office bundle has an unexpected search-index path")
+    validate_office_gzip_search_index(bundle / search_path)
+
+
+def _office_chapter_bytes(chapter):
+    return int(chapter.get("bytes") or 0)
+
+
 def validate_office_chapter_budget(manifest: dict, bundle: Path | None = None) -> None:
     chapters = manifest.get("chapters", [])
     search_index_bytes = int((manifest.get("search_index") or {}).get("bytes") or 0)
     if (not isinstance(chapters, list) or len(chapters) > OFFICE_MAX_CHAPTERS
-            or sum(int(chapter.get("bytes") or 0) for chapter in chapters) > OFFICE_MAX_TOTAL_CHAPTER_BYTES
+            or sum(_office_chapter_bytes(chapter) for chapter in chapters) > OFFICE_MAX_TOTAL_CHAPTER_BYTES
             or search_index_bytes > OFFICE_MAX_SEARCH_INDEX_BYTES):
         raise ValueError("office chapter stream exceeds the Reader manifest/search budget")
-    if any(int(chapter.get("bytes") or 0) > OFFICE_MAX_CHAPTER_BYTES for chapter in chapters):
+    if any(_office_chapter_bytes(chapter) > OFFICE_MAX_CHAPTER_BYTES for chapter in chapters):
         raise ValueError("office chapter exceeds the bounded browser chapter limit")
     if bundle is not None:
-        search_path = (manifest.get("search_index") or {}).get("path")
-        if search_path != "epub-search-index.json.gz":
-            raise ValueError("office bundle has an unexpected search-index path")
-        validate_office_gzip_search_index(bundle / search_path)
+        _validate_office_bundle_search_index(manifest, bundle)
 
 
 def select_records(path: Path, revisions: dict, max_bytes: int, extension_filter: str) -> list[dict]:
@@ -501,6 +523,74 @@ def select_records(path: Path, revisions: dict, max_bytes: int, extension_filter
     return selected
 
 
+def _build_office_bundle(item, extension, source, source_digest, work, bundle, token, bucket):
+    legacy_html = None
+    if extension == "doc":
+        try:
+            legacy_html = read_bytes(f"documents/office/doc/{source_digest}/document.html", token, bucket)
+            print(f"using legacy native DOC fallback for {item['repo']}/{item['path']}")
+        except FileNotFoundError:
+            pass
+    chapter_source = office_to_epub(
+        source, extension, work, source_password(item["repo"], item["path"]),
+        legacy_html=legacy_html, title=Path(item["path"]).stem)
+    manifest = build_bundle(chapter_source, bundle)
+    validate_office_chapter_budget(manifest, bundle)
+    return manifest
+
+
+def _write_chm_manifest(bundle, manifest):
+    (bundle / 'chapter-manifest.json').write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+
+
+def _copy_converted_chm_bundle(converted, converted_root, source_digest, bundle):
+    if converted.get('source_sha256') != source_digest:
+        raise ValueError('CHM converter downloaded bytes different from the pinned input')
+    if not converted.get("chapter_manifest") or converted.get("chapter_bundle_error"):
+        raise RuntimeError(converted.get("chapter_bundle_error") or "CHM chapter stream was not produced")
+    source_chapter_dir = converted_root / Path(converted["chapter_manifest"]).parent
+    shutil.copytree(source_chapter_dir, bundle)
+    manifest = json.loads((bundle / "chapter-manifest.json").read_text(encoding="utf-8"))
+    # Older converter manifests may name a native fallback absent from the bundle.
+    if 'fallback' in manifest:
+        manifest = {key: value for key, value in manifest.items() if key != 'fallback'}
+        _write_chm_manifest(bundle, manifest)
+    return manifest
+
+
+def _build_chm_bundle(item, extension, source, source_digest, work, bundle):
+    contract = bucket_conversion_contract(item["repo"], item["path"], extension, item["source_bytes"])
+    if contract is None:
+        raise ValueError("no CHM conversion contract")
+    profile, mode, output_name = contract
+    converted_root = work / "converted"
+    try:
+        converted = convert_item({
+            "key": f"{item['repo']}\0{item['path']}", "repo": item["repo"], "path": item["path"],
+            "extension": extension, "source_revision": item["revision"], "source_url": source_url(
+                item["repo"], item["revision"], item["path"]), "source_bytes": item["source_bytes"],
+            "profile": profile, "reader_mode": mode, "output_name": output_name,
+        }, converted_root)
+        manifest = _copy_converted_chm_bundle(converted, converted_root, source_digest, bundle)
+    except Exception as primary_error:
+        # Recover static pages when Calibre cannot convert the source container.
+        recovered = work / "recovered.epub"
+        try:
+            recover_chm(source, recovered, Path(item["path"]).stem)
+            manifest = build_bundle(recovered, bundle, preserve_toc_targets=True)
+            print(f"CHM recovery fallback succeeded: {item['repo']}/{item['path']}")
+        except Exception as recovery_error:
+            raise RuntimeError(
+                f"CHM conversion failed ({type(primary_error).__name__}: {primary_error}); "
+                f"recovery failed ({type(recovery_error).__name__}: {recovery_error})"
+            ) from recovery_error
+    # A profile upgrade produces a new immutable route even for identical chapters.
+    manifest = {**manifest, 'conversion_profile': chapter_profile(extension)}
+    _write_chm_manifest(bundle, manifest)
+    return manifest
+
+
 def build_one(item: dict, work: Path, token: str | None, bucket: str) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     extension = item["extension"]
@@ -508,81 +598,20 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str) -> tuple[d
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
     source_bytes = source.read_bytes()
     source_digest = hashlib.sha256(source_bytes).hexdigest()
+    bundle = work / "bundle"
+    root_extension = extension
     if extension in OFFICE_EXTENSIONS:
-        legacy_html = None
-        if extension == "doc":
-            try:
-                legacy_html = read_bytes(
-                    f"documents/office/doc/{source_digest}/document.html", token, bucket)
-                print(f"using legacy native DOC fallback for {item['repo']}/{item['path']}")
-            except FileNotFoundError:
-                pass
-        chapter_source = office_to_epub(
-            source, extension, work, source_password(item["repo"], item["path"]),
-            legacy_html=legacy_html, title=Path(item["path"]).stem)
-        bundle = work / "bundle"
-        manifest = build_bundle(chapter_source, bundle)
-        validate_office_chapter_budget(manifest, bundle)
+        manifest = _build_office_bundle(item, extension, source, source_digest, work, bundle, token, bucket)
         root_extension = "epub"
     elif extension == "chm":
-        contract = bucket_conversion_contract(item["repo"], item["path"], extension, item["source_bytes"])
-        if contract is None:
-            raise ValueError("no CHM conversion contract")
-        profile, mode, output_name = contract
-        converted_root = work / "converted"
-        try:
-            converted = convert_item({
-                "key": f"{item['repo']}\0{item['path']}", "repo": item["repo"], "path": item["path"],
-                "extension": extension, "source_revision": item["revision"], "source_url": source_url(
-                    item["repo"], item["revision"], item["path"]), "source_bytes": item["source_bytes"],
-                "profile": profile, "reader_mode": mode, "output_name": output_name,
-            }, converted_root)
-            if converted.get('source_sha256') != source_digest:
-                raise ValueError('CHM converter downloaded bytes different from the pinned input')
-            if not converted.get("chapter_manifest") or converted.get("chapter_bundle_error"):
-                raise RuntimeError(converted.get("chapter_bundle_error") or "CHM chapter stream was not produced")
-            source_chapter_dir = converted_root / Path(converted["chapter_manifest"]).parent
-            bundle = work / "bundle"
-            shutil.copytree(source_chapter_dir, bundle)
-            manifest = json.loads((bundle / "chapter-manifest.json").read_text(encoding="utf-8"))
-            # Old converter variants can embed a native fallback in the
-            # manifest; a chapter-only bundle must not advertise an absent file.
-            if 'fallback' in manifest:
-                manifest = {key: value for key, value in manifest.items() if key != 'fallback'}
-                (bundle / 'chapter-manifest.json').write_text(
-                    json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n', encoding='utf-8')
-        except Exception as primary_error:
-            # Calibre and its CHM navigation repair are not reliable for every
-            # legacy container. Recover static pages directly, then feed the
-            # repaired EPUB through the same chapter-stream builder.
-            recovered = work / "recovered.epub"
-            try:
-                recover_chm(source, recovered, Path(item["path"]).stem)
-                bundle = work / "bundle"
-                manifest = build_bundle(recovered, bundle, preserve_toc_targets=True)
-                print(f"CHM recovery fallback succeeded: {item['repo']}/{item['path']}")
-            except Exception as recovery_error:
-                raise RuntimeError(
-                    f"CHM conversion failed ({type(primary_error).__name__}: {primary_error}); "
-                    f"recovery failed ({type(recovery_error).__name__}: {recovery_error})"
-                ) from recovery_error
-        root_extension = extension
+        manifest = _build_chm_bundle(item, extension, source, source_digest, work, bundle)
     else:
         chapter_source = source
         if extension != "epub":
             chapter_source = work / "chapter-source.epub"
             subprocess.run(["ebook-convert", str(source), str(chapter_source), "--flow-size", "0"],
                            check=True, timeout=600)
-        bundle = work / "bundle"
         manifest = build_bundle(chapter_source, bundle)
-        root_extension = extension
-    if extension == "chm":
-        # Bind the conversion profile to the immutable chapter manifest. A
-        # successful profile upgrade must produce a new live route even when
-        # the rendered chapters happen to be byte-for-byte identical.
-        manifest = {**manifest, 'conversion_profile': chapter_profile(extension)}
-        (bundle / 'chapter-manifest.json').write_text(
-            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n', encoding='utf-8')
     version = bundle_version(bundle)
     root = f"chapters/ebook/{root_extension}/{source_digest}/{version}"
     # The conversion EPUB is a local input to the chapter builder, not a
@@ -603,21 +632,16 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str) -> tuple[d
     }, uploads
 
 
-def main() -> int:
-    args = parse_args()
+def _validate_work_limits(args):
     if args.limit < 0 or args.max_source_bytes < 0:
         raise ValueError("limit and max-source-bytes must be non-negative")
     if not 1 <= args.workers <= 4:
         raise ValueError("workers must be between 1 and 4")
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid shard")
-    token = os.environ.get("HF_TOKEN")
-    extension = args.extension.lower().lstrip(".")
-    if extension not in SUPPORTED_EXTENSIONS:
-        raise ValueError(f"unsupported ebook extension: {extension}")
-    revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
-    root_prefix = OFFICE_ROOT if extension in OFFICE_EXTENSIONS else f"chapters/ebook/{extension}"
-    index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
+
+
+def _previous_index(args, token, extension, root_prefix, index_name):
     previous = existing_index(args.bucket, token, root_prefix, index_name)
     if args.shard_count > 1:
         canonical = existing_index(args.bucket, token, root_prefix)
@@ -631,39 +655,33 @@ def main() -> int:
                     if str(e.get("source_extension") or Path(e["key"].split("\0")[-1]).suffix.lstrip(".")).lower() == extension
                     and shard_for(e["key"], args.shard_count) == args.shard_index]
                     for field in ("files", "failures")}}
-    if args.failed_only and not args.retry_failures:
-        raise ValueError("--failed-only requires --retry-failures")
-    expected_profile = chapter_profile(extension)
-    profile_keys = {}
-    if args.chm_profile_proof is not None:
-        if (extension != 'chm' or args.shard_count != 1 or not args.apply or not args.strict
-                or args.retry_failures or args.failed_only):
-            raise ValueError('profile proof requires a strict, non-retry CHM apply')
-        proof = json.loads(args.chm_profile_proof.read_text(encoding='utf-8'))
-        profile_keys = proof['profile_keys']
-        if not isinstance(profile_keys, dict) or any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
-                                                    for sha in profile_keys.values()):
-            raise ValueError('invalid CHM profile proof')
-        prior = {e['key']: e for e in previous['files']}
-        if any(not chm_profile_upgrade(prior.get(key, {}).get('profile'))
-               or prior[key].get('source_sha256') != sha
-               or prior[key].get('fallback') or prior[key].get('object') for key, sha in profile_keys.items()):
-            raise ValueError('CHM canonical profile proof changed before conversion')
-    records = [item for item in select_records(args.search_data, revisions, args.max_source_bytes, extension)
-               if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
-    selected, plan = pending_chapter_sources(records, previous, extension, token,
-        retry_failures=args.retry_failures, failed_only=args.failed_only)
-    if args.limit:
-        selected = selected[:args.limit]
-    if args.plan_only:
-        print(json.dumps({"kind": "epub-chapter-plan", "extension": extension,
-                          "profile": expected_profile, **plan, "selected": len(selected)}, ensure_ascii=False), flush=True)
-        return 0
-    if not selected:
-        if args.chm_profile_proof is not None:
-            raise ValueError('guarded CHM apply selected no work; refusing follow-up publication')
-        print("no pending chapter sources")
-        return 0
+    return previous
+
+
+def _verify_prior_chm_profiles(previous, profile_keys):
+    prior = {entry['key']: entry for entry in previous['files']}
+    if any(not chm_profile_upgrade(prior.get(key, {}).get('profile'))
+           or prior[key].get('source_sha256') != sha
+           or prior[key].get('fallback') or prior[key].get('object') for key, sha in profile_keys.items()):
+        raise ValueError('CHM canonical profile proof changed before conversion')
+
+
+def _chm_profile_keys(args, extension, previous):
+    if args.chm_profile_proof is None:
+        return {}
+    if (extension != 'chm' or args.shard_count != 1 or not args.apply or not args.strict
+            or args.retry_failures or args.failed_only):
+        raise ValueError('profile proof requires a strict, non-retry CHM apply')
+    proof = json.loads(args.chm_profile_proof.read_text(encoding='utf-8'))
+    profile_keys = proof['profile_keys']
+    if not isinstance(profile_keys, dict) or any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
+                                                for sha in profile_keys.values()):
+        raise ValueError('invalid CHM profile proof')
+    _verify_prior_chm_profiles(previous, profile_keys)
+    return profile_keys
+
+
+def _publish_selected(args, selected, previous, extension, expected_profile, profile_keys, token, index_path):
     converted, failed = 0, 0
     with tempfile.TemporaryDirectory(prefix="reader-epub-") as directory:
         root = Path(directory)
@@ -704,12 +722,52 @@ def main() -> int:
                         converted += 1
             checkpoint_work = root / f"checkpoint-{start}"
             checkpoint_work.mkdir()
-            previous = publish_checkpoint(args.bucket, f"{root_prefix}/{index_name}", previous,
+            previous = publish_checkpoint(args.bucket, index_path, previous,
                                           entries, failures, uploads, checkpoint_work, token,
                                           apply=args.apply, kind="ebook-chapter-stream-index")
-            print(f"checkpoint={root_prefix}/{index_name} converted={converted} failures={failed}", flush=True)
+            print(f"checkpoint={index_path} converted={converted} failures={failed}", flush=True)
             for index, _ in pairs:
                 shutil.rmtree(root / str(index), ignore_errors=True)
+    return failed
+
+
+def _plan_selected_sources(args, revisions, extension, previous, token):
+    records = [item for item in select_records(args.search_data, revisions, args.max_source_bytes, extension)
+               if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
+    selected, plan = pending_chapter_sources(records, previous, extension, token,
+        retry_failures=args.retry_failures, failed_only=args.failed_only)
+    if args.limit:
+        selected = selected[:args.limit]
+    return selected, plan
+
+
+def main() -> int:
+    args = parse_args()
+    _validate_work_limits(args)
+    token = os.environ.get("HF_TOKEN")
+    extension = args.extension.lower().lstrip(".")
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise ValueError(f"unsupported ebook extension: {extension}")
+    revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    root_prefix = OFFICE_ROOT if extension in OFFICE_EXTENSIONS else f"chapters/ebook/{extension}"
+    index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
+    previous = _previous_index(args, token, extension, root_prefix, index_name)
+    if args.failed_only and not args.retry_failures:
+        raise ValueError("--failed-only requires --retry-failures")
+    expected_profile = chapter_profile(extension)
+    profile_keys = _chm_profile_keys(args, extension, previous)
+    selected, plan = _plan_selected_sources(args, revisions, extension, previous, token)
+    if args.plan_only:
+        print(json.dumps({"kind": "epub-chapter-plan", "extension": extension,
+                          "profile": expected_profile, **plan, "selected": len(selected)}, ensure_ascii=False), flush=True)
+        return 0
+    if not selected:
+        if args.chm_profile_proof is not None:
+            raise ValueError('guarded CHM apply selected no work; refusing follow-up publication')
+        print("no pending chapter sources")
+        return 0
+    failed = _publish_selected(args, selected, previous, extension, expected_profile,
+                               profile_keys, token, f"{root_prefix}/{index_name}")
     return 1 if args.strict and failed else 0
 
 

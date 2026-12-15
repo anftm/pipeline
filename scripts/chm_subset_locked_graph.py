@@ -38,8 +38,7 @@ IDENTITY = {'classification_sha256': preflight.CLASSIFICATION_SHA,
 ROOT_SHA = 'd1856b5418e7cf0d241eebf3556c0dfb91eab265bd3058ca963e015f7f6c2ef9'
 
 
-def build(store, fence, client, rows, classification_raw, *, deadline_minutes=320):
-    """Observe a fixed synthetic root in a fresh four-bucket graph, without writes."""
+def _select_locked_rows(rows, classification_raw, deadline_minutes):
     if (type(deadline_minutes) is not int or not 1 <= deadline_minutes <= 320
             or preflight.digest(classification_raw) != preflight.CLASSIFICATION_SHA):
         raise ValueError('invalid locked graph duration or classification bytes')
@@ -50,6 +49,10 @@ def build(store, fence, client, rows, classification_raw, *, deadline_minutes=32
     withheld = sorted((indexed[item['path']] for item in classification['targets']
                        if item['category'] in {'needs-independent-review', 'withheld-oversize'}),
                       key=lambda row: row['path'])
+    return selected, withheld
+
+
+def _verify_locked_inputs(store, rows, selected, withheld):
     progress_raw, maintenance_raw, retention_raw, progress = preflight._identity(store)
     partition = preflight.subset.verify_exact_partition(rows, progress['batches'], selected, withheld)
     if (partition['old_receipts'], partition['selected'], partition['withheld']) != (600, 352, 20):
@@ -60,10 +63,35 @@ def build(store, fence, client, rows, classification_raw, *, deadline_minutes=32
     candidate = isolated.build(withheld, IDENTITY)
     if candidate['objects'] != 20 or candidate['sha256'] != ROOT_SHA:
         raise ValueError('locked graph fixed synthetic protection differs')
-    fence_before = fence.check()
+    return progress_raw, maintenance_raw, retention_raw, progress, partition, plan, updates
+
+
+def _verify_live_controls(store, plan, updates):
     preflight.safety.verify_live_chm_controls(store, plan)
     preflight.safety.verify_live_processing_controls(store, updates)
     preflight.safety.verify_retired_rollback_aliases(store, plan)
+
+
+def _verify_projection_stable(sites_before, sites_after):
+    for site in ('hf', 'pages'):
+        for field in ('surface', 'generation', 'catalog_sha256'):
+            if sites_before[site].get(field) != sites_after[site].get(field):
+                raise ValueError('Reader projection changed during locked graph: ' + site)
+
+
+def _capture_locked_proof(traversal, report, progress, rows, selected, withheld, candidate):
+    expected_absent = {(batch['bucket'], path) for batch in progress['batches'] for path in batch['paths']}
+    return overlay.capture(traversal, report, rows, selected, withheld,
+                           candidate=candidate, expected_absent=expected_absent)
+
+
+def build(store, fence, client, rows, classification_raw, *, deadline_minutes=320):
+    """Observe a fixed synthetic root in a fresh four-bucket graph, without writes."""
+    selected, withheld = _select_locked_rows(rows, classification_raw, deadline_minutes)
+    (progress_raw, maintenance_raw, retention_raw, progress, partition,
+     plan, updates) = _verify_locked_inputs(store, rows, selected, withheld)
+    fence_before = fence.check()
+    _verify_live_controls(store, plan, updates)
     sites_before = preflight.safety.observe_planned_projection(store, client, plan)
     # Underlying reader is used only by an adapter with read/list/digest methods.
     # No graph operation receives its put or delete methods.
@@ -71,16 +99,11 @@ def build(store, fence, client, rows, classification_raw, *, deadline_minutes=32
     traversal = graph.ReferenceGraph(view, workers=8, max_rounds=40,
                                      deadline=time.monotonic() + deadline_minutes * 60)
     report = traversal.build()
-    expected_absent = {(batch['bucket'], path) for batch in progress['batches'] for path in batch['paths']}
-    proof = overlay.capture(traversal, report, rows, selected, withheld,
-                            candidate=candidate, expected_absent=expected_absent)
+    proof = _capture_locked_proof(traversal, report, progress, rows, selected, withheld, candidate)
     fence.check()
     collector.verify_roots(view, traversal)
     sites_after = preflight.safety.observe_planned_projection(store, client, plan)
-    for site in ('hf', 'pages'):
-        for field in ('surface', 'generation', 'catalog_sha256'):
-            if sites_before[site].get(field) != sites_after[site].get(field):
-                raise ValueError('Reader projection changed during locked graph: ' + site)
+    _verify_projection_stable(sites_before, sites_after)
     collector.verify_roots(view, traversal)
     fence_after = fence.check()
     proof['root_recheck_complete'] = True

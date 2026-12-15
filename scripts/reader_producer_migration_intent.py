@@ -22,12 +22,7 @@ PREFIX = 'reader-index/gc/producer-scope-transition/v2/'
 HEX = re.compile(r'[0-9a-f]{64}')
 
 
-def plan(candidate, receipt_raws, writer_inventory_raw, *, now=None):
-    """Return content-addressed write intents, never publish them.
-
-    `writer_inventory_raw` is retained solely as an opaque, nonsecret audit
-    identity. Its existence does not mean any credential is revoked.
-    """
+def _load_writer_inventory(writer_inventory_raw):
     if not isinstance(writer_inventory_raw, bytes) or not writer_inventory_raw or len(writer_inventory_raw) > 128 * 1024:
         raise ValueError('invalid source-writer inventory bytes')
     try:
@@ -40,8 +35,12 @@ def plan(candidate, receipt_raws, writer_inventory_raw, *, now=None):
             or set(inventory) != {'version', 'kind', 'repositories', 'external_writer_isolation_verified', 'gc_authorized'}
             or not isinstance(inventory.get('repositories'), list)):
         raise ValueError('source-writer inventory claims unsafe authorization')
+    return inventory
+
+
+def _writer_inventory_rows(repositories):
     rows = {}
-    for entry in inventory['repositories']:
+    for entry in repositories:
         if (not isinstance(entry, dict) or set(entry) != {'repository', 'repository_id', 'secrets'}
                 or not isinstance(entry.get('repository'), str) or entry['repository'] in rows
                 or not isinstance(entry.get('secrets'), list)
@@ -50,6 +49,17 @@ def plan(candidate, receipt_raws, writer_inventory_raw, *, now=None):
             raise ValueError('source-writer inventory rows differ')
         rows[entry['repository']] = {'repository_id': entry['repository_id'],
                                      'secret_names': [item['name'] for item in entry['secrets']]}
+    return rows
+
+
+def plan(candidate, receipt_raws, writer_inventory_raw, *, now=None):
+    """Return content-addressed write intents, never publish them.
+
+    `writer_inventory_raw` is retained solely as an opaque, nonsecret audit
+    identity. Its existence does not mean any credential is revoked.
+    """
+    inventory = _load_writer_inventory(writer_inventory_raw)
+    rows = _writer_inventory_rows(inventory['repositories'])
     if writers.build_inventory(rows) != inventory:
         raise ValueError('source-writer inventory identity differs')
     check = state.verify_candidate_receipts(candidate, receipt_raws, now=now)

@@ -71,6 +71,24 @@ def catalog_acknowledged(store, identity):
     return True, "workflow-receipt"
 
 
+def _verify_ccrd_withdrawal(store, bucket, pointer, pointer_raw, status):
+    try:
+        receipt_raw = store.read_bytes(bucket, 'control/ocr-consumer.json')
+    except FileNotFoundError as error:
+        raise ValueError('CCRD OCR withdrawal receipt is missing') from error
+    receipt = json.loads(receipt_raw)
+    graph.ccrd_lifecycle.references(receipt, 'control/ocr-consumer.json')
+    if (receipt.get('status') != 'consumer-withdrawn'
+            or receipt.get('previous_generation') != pointer['generation']
+            or receipt.get('pointer_sha256') != hashlib.sha256(pointer_raw).hexdigest()
+            or receipt.get('resources') != []
+            or not {'CCRD', 'CW', 'RMRB', 'PLA'} <= set(status.get('loaded_sources', []))
+            or (status.get('bucket') or {}).get('generation') != receipt.get('base_generation')):
+        raise ValueError('CCRD OCR withdrawal receipt is stale or incomplete')
+    if store.read_bytes(bucket, 'control/ocr-consumer.json') != receipt_raw:
+        raise RuntimeError('CCRD OCR consumer receipt changed during acceptance')
+
+
 def observe_ccrd_projection(store, client):
     """Reader-only deletion still requires the actual fourth-domain consumer.
 
@@ -100,23 +118,8 @@ def observe_ccrd_projection(store, client):
     if status.get('ready') is not True or not {'CCRD', 'CW'} <= set(status.get('loaded_sources', [])):
         raise ValueError('CCRD consumer is not ready with its base sources')
     withdrawn = status.get('ocr_release') is None
-    receipt = None
     if withdrawn:
-        try:
-            receipt_raw = store.read_bytes(bucket, 'control/ocr-consumer.json')
-        except FileNotFoundError as error:
-            raise ValueError('CCRD OCR withdrawal receipt is missing') from error
-        receipt = json.loads(receipt_raw)
-        graph.ccrd_lifecycle.references(receipt, 'control/ocr-consumer.json')
-        if (receipt.get('status') != 'consumer-withdrawn'
-                or receipt.get('previous_generation') != pointer['generation']
-                or receipt.get('pointer_sha256') != hashlib.sha256(raw).hexdigest()
-                or receipt.get('resources') != []
-                or not {'CCRD', 'CW', 'RMRB', 'PLA'} <= set(status.get('loaded_sources', []))
-                or (status.get('bucket') or {}).get('generation') != receipt.get('base_generation')):
-            raise ValueError('CCRD OCR withdrawal receipt is stale or incomplete')
-        if store.read_bytes(bucket, 'control/ocr-consumer.json') != receipt_raw:
-            raise RuntimeError('CCRD OCR consumer receipt changed during acceptance')
+        _verify_ccrd_withdrawal(store, bucket, pointer, raw, status)
     elif status.get('ocr_release') != pointer['generation']:
         # `ocr_release` is set only after the Space pinned the exact OCR
         # activation; the source list names logical OCR repositories, not a
@@ -160,6 +163,22 @@ def catalog_identity(store):
     return {**payload, "digest": digest}
 
 
+def _observe_reader_projection(store, client, surface, url, base, expected, pointer):
+    response = client.get(url, headers={"Cache-Control": "no-cache"})
+    response.raise_for_status()
+    projection = graph.decode(response.content)
+    if projection.get("v") != 1 or projection.get("f") != expected.get("f"):
+        raise ValueError(f"{surface} has not deployed the current complete sidecar")
+    if pointer:
+        receipt = observe_consumer(store, surface, client)
+    else:
+        receipt = {"checked_url": url, "checked_at": lifecycle.now_iso(), "projection_verified": True}
+    receipt = {**receipt, "base_sidecar_sha256": hashlib.sha256(
+        json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        "deployed_projection_sha256": hashlib.sha256(response.content).hexdigest()}
+    return projection, receipt
+
+
 def observe_projections(store, client):
     base_raw = store.read_bytes(ASSETS, SIDECAR)
     base = graph.decode(base_raw)
@@ -171,18 +190,8 @@ def observe_projections(store, client):
     receipts, refs = {}, {}
     for surface, url in (("hf", "https://voiceofml-search.hf.space/api/reader-assets"),
                          ("pages", "https://vomebook.github.io/search/data/reader_assets.json.gz")):
-        response = client.get(url, headers={"Cache-Control": "no-cache"})
-        response.raise_for_status()
-        projection = graph.decode(response.content)
-        if projection.get("v") != 1 or projection.get("f") != expected.get("f"):
-            raise ValueError(f"{surface} has not deployed the current complete sidecar")
-        if pointer:
-            receipt = observe_consumer(store, surface, client)
-        else:
-            receipt = {"checked_url": url, "checked_at": lifecycle.now_iso(), "projection_verified": True}
-        receipts[surface] = {**receipt, "base_sidecar_sha256": hashlib.sha256(
-            json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-            "deployed_projection_sha256": hashlib.sha256(response.content).hexdigest()}
+        projection, receipts[surface] = _observe_reader_projection(
+            store, client, surface, url, base, expected, pointer)
         for ref in lifecycle.sidecar_references(projection):
             refs[(ref["bucket"], ref["path"])] = ref
     ccrd = observe_ccrd_projection(store, client)
@@ -256,18 +265,7 @@ def retired_snapshots(catalog):
     return result
 
 
-def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=None, chm_guard=None):
-    """Retire catalog-owned snapshots; this never authorizes content-bundle deletion."""
-    if apply:
-        reader_gc_chm_window.require_clear(store)
-    expected_catalog = store.read_bytes(ASSETS, CATALOG)
-    if apply and graph.decode(expected_catalog) != catalog:
-        raise RuntimeError("catalog changed before snapshot collection")
-    targets = retired_snapshots(catalog)
-    reference_graph = graph.ReferenceGraph(store)
-    scanned = reference_graph.build()
-    if not scanned['graph_complete']:
-        raise RuntimeError('reference graph is incomplete; snapshot deletion is blocked')
+def _retired_snapshot_inventory(store, catalog, reference_graph, targets):
     targets = {path for path in targets if (ASSETS, path) not in reference_graph.references}
     current_id = catalog["current"]["generation"]
     current_snapshot = catalog["generations"][current_id].get("snapshot")
@@ -286,20 +284,10 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
             raise ValueError("retired snapshot checksum mismatch")
         present.append(path)
         sizes[path] = len(raw)
-    current_raw = store.read_bytes(ASSETS, current_snapshot["path"])
-    if (len(current_raw) != current_snapshot["bytes"]
-            or hashlib.sha256(current_raw).hexdigest() != current_snapshot["sha256"]):
-        raise ValueError("current snapshot checksum mismatch")
-    result = {"scope": "retired-catalog-snapshots", "planned_objects": len(present),
-               "confirmed_deleted_objects": 0, "confirmed_deleted_bytes": 0,
-              "deleted_bytes_complete": True, "applied": apply, "batches": [], 'complete': False}
-    if not apply or not present:
-        result['complete'] = bool(apply)
-        return result
-    fence.check()
-    verify_roots(store, reference_graph)
-    if store.read_bytes(ASSETS, CATALOG) != expected_catalog:
-        raise RuntimeError("catalog changed before snapshot deletion")
+    return present, sizes, current_snapshot
+
+
+def _submit_retired_snapshot_batch(store, present, result, checkpoint, chm_guard):
     batch = {"bucket": ASSETS, "paths": present, "status": "submitted"}
     result["batches"].append(batch)
     if checkpoint:
@@ -311,8 +299,10 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
     batch["status"] = "accepted"
     if checkpoint:
         checkpoint(result)
-    fence.check()
-    verify_roots(store, reference_graph)
+    return batch
+
+
+def _verify_snapshot_deletion(store, present, current_snapshot, current_raw, expected_catalog):
     for path in present:
         try:
             store.read_bytes(ASSETS, path)
@@ -323,6 +313,39 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
         raise RuntimeError("current snapshot changed during retirement")
     if store.read_bytes(ASSETS, CATALOG) != expected_catalog:
         raise RuntimeError("catalog changed during snapshot retirement")
+
+
+def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=None, chm_guard=None):
+    """Retire catalog-owned snapshots; this never authorizes content-bundle deletion."""
+    if apply:
+        reader_gc_chm_window.require_clear(store)
+    expected_catalog = store.read_bytes(ASSETS, CATALOG)
+    if apply and graph.decode(expected_catalog) != catalog:
+        raise RuntimeError("catalog changed before snapshot collection")
+    targets = retired_snapshots(catalog)
+    reference_graph = graph.ReferenceGraph(store)
+    scanned = reference_graph.build()
+    if not scanned['graph_complete']:
+        raise RuntimeError('reference graph is incomplete; snapshot deletion is blocked')
+    present, sizes, current_snapshot = _retired_snapshot_inventory(store, catalog, reference_graph, targets)
+    current_raw = store.read_bytes(ASSETS, current_snapshot["path"])
+    if (len(current_raw) != current_snapshot["bytes"]
+            or hashlib.sha256(current_raw).hexdigest() != current_snapshot["sha256"]):
+        raise ValueError("current snapshot checksum mismatch")
+    result = {"scope": "retired-catalog-snapshots", "planned_objects": len(present),
+              "confirmed_deleted_objects": 0, "confirmed_deleted_bytes": 0,
+              "deleted_bytes_complete": True, "applied": apply, "batches": [], 'complete': False}
+    if not apply or not present:
+        result['complete'] = bool(apply)
+        return result
+    fence.check()
+    verify_roots(store, reference_graph)
+    if store.read_bytes(ASSETS, CATALOG) != expected_catalog:
+        raise RuntimeError("catalog changed before snapshot deletion")
+    batch = _submit_retired_snapshot_batch(store, present, result, checkpoint, chm_guard)
+    fence.check()
+    verify_roots(store, reference_graph)
+    _verify_snapshot_deletion(store, present, current_snapshot, current_raw, expected_catalog)
     batch["status"] = "verified-deleted"
     result.update(confirmed_deleted_objects=len(present), confirmed_deleted_bytes=sum(sizes.values()), complete=True)
     if checkpoint:
@@ -415,75 +438,66 @@ def scheduled_candidates(reference_graph, report, retirement_roots):
             and (ASSETS, path) not in reference_graph.retired_roots}
 
 
-def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, limit=0,
-             batch_size=500, apply=False, checkpoint=None, reader_only=True,
-             workers=1, resume=None, retirement_roots=None, chm_guard=None,
-             scheduled=False, target_modified=None):
-    if not report["graph_complete"]:
-        raise RuntimeError("reference graph is incomplete; no object deletion is authorized")
-    if set(reference_graph.files) != set(graph.BUCKETS):
-        raise RuntimeError("Reader deletion requires the complete four-bucket reference closure")
-    if apply:
-        reader_gc_chm_window.require_clear(store)
-    # Persist observations even when this window has a small deletion budget.
-    if scheduled and (grace_days != 1 or limit < 0 or retirement_roots is None
-                      or resume is not None or not reader_only or target_modified is None):
+def _restrict_to_retirement_roots(reference_graph, eligible, snapshots, retirement_roots):
+    if retirement_roots is None:
+        return eligible
+    return {ref for ref in eligible if retirement.within(*ref, retirement_roots)
+            or reference_graph.input_retired(ref) or ref in reference_graph.retired_roots
+            or ref[0] == ASSETS and ref[1] in snapshots}
+
+
+def _manual_retention(prior_state, reference_graph, report, catalog, grace_days, retirement_roots):
+    state, retention = graph.plan_retention(prior_state, report, grace_days, 0)
+    eligible = {tuple(key.split(':', 1)) for key in retention['past_grace_paths']}
+    snapshots = retired_snapshots(catalog)
+    eligible.update((ASSETS, path) for path in snapshots if path in reference_graph.files.get(ASSETS, set())
+                    and (ASSETS, path) not in reference_graph.references)
+    # reader_only is retained for saved-plan compatibility. Archive/BHA and
+    # CCRD stay outside the Reader deletion scope.
+    excluded = {ref for ref in eligible if ref[0] not in graph.READER_BUCKETS}
+    eligible -= excluded
+    eligible = _restrict_to_retirement_roots(reference_graph, eligible, snapshots, retirement_roots)
+    return state, eligible, snapshots, len(excluded)
+
+
+def _select_targets(reference_graph, eligible, limit, resume, reader_only):
+    selected = sorted(eligible)[:limit] if limit else sorted(eligible)
+    if not resume:
+        return selected
+    if resume.get('scope') == graph.SCHEDULED_SCOPE:
+        raise ValueError('scheduled plans are audit-only and cannot be resumed')
+    validate_resume_ownership(resume)
+    previous = sorted((entry['bucket'], entry['path']) for entry in resume['targets'])
+    if (resume.get('plan_sha256') != hashlib.sha256(encode(previous)).hexdigest()
+            or resume.get('reader_only') != reader_only):
+        raise ValueError('saved collection plan identity mismatch')
+    if any(ref[1] in reference_graph.files.get(ref[0], set()) and ref not in eligible for ref in previous):
+        raise RuntimeError('a saved deletion target is no longer eligible')
+    return previous
+
+
+def _check_scheduled_request(*, grace_days, limit, retirement_roots, resume, reader_only, target_modified):
+    if (grace_days != 1 or limit < 0 or retirement_roots is None
+            or resume is not None or not reader_only or target_modified is None):
         raise ValueError('scheduled collection requires 24h grace, receipt-backed retired assets, '
                          'current object metadata and no resume')
-    prior_state = graph.read_gc_state(store)
-    snapshots = set()
-    excluded = set()
-    if scheduled:
-        candidates = scheduled_candidates(reference_graph, report, retirement_roots)
-        state, eligible = graph.plan_scheduled_retention(prior_state, report, candidates)
-        observation_summary = {'candidates': len(candidates), 'past_grace': len(eligible),
-                               'persisted': False, 'recreated': 0}
-    else:
-        state, retention = graph.plan_retention(prior_state, report, grace_days, 0)
-        eligible = {tuple(key.split(":", 1)) for key in retention["past_grace_paths"]}
-        snapshots = retired_snapshots(catalog)
-        eligible.update((ASSETS, path) for path in snapshots if path in reference_graph.files.get(ASSETS, set())
-                        and (ASSETS, path) not in reference_graph.references)
-        # reader_only is retained for saved-plan compatibility, never as permission
-        # to collect Archive/BHA or CCRD objects observed by the reference graph.
-        excluded = {ref for ref in eligible if ref[0] not in graph.READER_BUCKETS}
-        eligible -= excluded
-        if retirement_roots is not None:
-            eligible = {ref for ref in eligible if retirement.within(*ref, retirement_roots)
-                        or reference_graph.input_retired(ref) or ref in reference_graph.retired_roots
-                        or ref[0] == ASSETS and ref[1] in snapshots}
-    selected = sorted(eligible)[:limit] if limit else sorted(eligible)
-    if resume:
-        if resume.get('scope') == graph.SCHEDULED_SCOPE:
-            raise ValueError('scheduled plans are audit-only and cannot be resumed')
-        validate_resume_ownership(resume)
-        previous = sorted((entry['bucket'], entry['path']) for entry in resume['targets'])
-        if (resume.get('plan_sha256') != hashlib.sha256(encode(previous)).hexdigest()
-                or resume.get('reader_only') != reader_only):
-            raise ValueError('saved collection plan identity mismatch')
-        if any(ref[1] in reference_graph.files.get(ref[0], set()) and ref not in eligible for ref in previous):
-            raise RuntimeError('a saved deletion target is no longer eligible')
-        selected = previous
-    if not 1 <= workers <= 8 or not 1 <= batch_size <= 1000:
-        raise ValueError('invalid deletion worker or batch limit')
-    if scheduled:
-        # Check every selected target, with bounded read concurrency. A path
-        # reuploaded since first_seen_at starts a new 24h observation.
-        def inspect(ref):
-            modified = target_modified(*ref)
-            if not isinstance(modified, datetime) or modified.utcoffset() is None:
-                raise RuntimeError('scheduled target lacks a verified modification time')
-            return ref, modified
 
-        checked = {}
-        for (bucket, path), modified in lifecycle.ordered_reads(inspect, selected, workers=workers):
-            key = f'{bucket}:{path}'
-            if modified > datetime.fromisoformat(state['orphans'][key]['first_seen_at']):
-                state['orphans'][key]['first_seen_at'] = datetime.now(timezone.utc).isoformat()
-                observation_summary['recreated'] += 1
-            else:
-                checked[bucket, path] = modified
-        selected = list(checked)
+
+def _observe_scheduled_targets(inspect, selected, state, observations, workers):
+    # Reuploads since first_seen_at begin a fresh 24h observation.
+    checked = {}
+    for (bucket, path), modified in lifecycle.ordered_reads(inspect, selected, workers=workers):
+        key = f'{bucket}:{path}'
+        if modified > datetime.fromisoformat(state['orphans'][key]['first_seen_at']):
+            state['orphans'][key]['first_seen_at'] = datetime.now(timezone.utc).isoformat()
+            observations['recreated'] += 1
+        else:
+            checked[bucket, path] = modified
+    return checked
+
+
+def _collection_result(store, report, selected, excluded, *, resume, apply, reader_only,
+                       scheduled, retirement_roots):
     sizes = getattr(store, 'object_sizes', {})
     target_sizes = {f'{bucket}:{path}': sizes.get((bucket, path)) for bucket, path in selected}
     if resume:
@@ -493,7 +507,7 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
     result = {"planned_objects": len(selected), "confirmed_deleted_objects": 0,
               "confirmed_deleted_bytes": 0, "deleted_bytes_complete": True,
               "batches": [], "applied": apply, "reader_only": reader_only,
-              "excluded_other_bucket_candidates": len(excluded),
+              "excluded_other_bucket_candidates": excluded,
                "targets": [{"bucket": bucket, "path": path} for bucket, path in selected],
                "target_sizes": target_sizes,
                "processing_retirements": [entry for entry in report.get('processing_retirements', [])
@@ -502,26 +516,12 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
                 "scope": graph.SCHEDULED_SCOPE if scheduled else (
                     'retired-assets' if retirement_roots is not None else 'unreferenced'),
                 "complete": False}
-    if scheduled:
-        result['observations'] = observation_summary
-        if not apply:
-            result['candidate_sample'] = sorted(candidates)[:min(limit or 100, 100)]
     if resume:
         result['batches'] = [dict(entry) for entry in resume.get('batches', [])]
-    if not apply and not scheduled:
-        return result
-    fence.check()
-    verify_roots(store, reference_graph)
-    if scheduled:
-        # Verify the dry-run evidence too. An apply's retention observation
-        # can authorize deletion in a later window even with no batch now.
-        verify_graph_documents(store, reference_graph)
-    reader_gc_chm_window.require_clear(store)
-    if not apply:
-        return result
-    store.put_json(ASSETS, 'reader-index/reader_gc_state.json', state)
-    if scheduled:
-        observation_summary['persisted'] = True
+    return result
+
+
+def _track_retention_root(store, reference_graph):
     # This collector owns the state mutation; include its new digest in the
     # root barrier instead of rejecting our own retention checkpoint.
     state_ref = (ASSETS, 'reader-index/reader_gc_state.json')
@@ -530,6 +530,38 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
     reference_graph.references.add(state_ref)
     reference_graph.root_hashes[state_ref] = snapshot_digest(store, *state_ref)
     reference_graph.fingerprints[state_ref] = ('sha256', reference_graph.root_hashes[state_ref])
+
+
+def _validate_deletion_batch(reference_graph, bucket, batch, snapshots):
+    if any((bucket, p) in reference_graph.references for p in batch):
+        raise RuntimeError('referenced object entered deletion batch')
+    if any(not p.startswith(graph.managed_prefixes(bucket)) and not (
+            bucket == ASSETS and (p in snapshots or (bucket, p) in reference_graph.retired_roots))
+            for p in batch):
+        raise RuntimeError('unmanaged object entered deletion batch')
+
+
+def _verify_bucket_deletion(store, reference_graph, bucket, paths, target_sizes, result, state):
+    remaining = store.list_files(bucket, ('',))
+    retained = {p for b, p in reference_graph.references if b == bucket
+                and p in reference_graph.files[bucket]}
+    if not retained.issubset(remaining):
+        raise RuntimeError('a retained object disappeared during collection')
+    if set(paths) & remaining:
+        raise RuntimeError('bucket deletion readback still contains planned objects')
+    result['confirmed_deleted_objects'] += len(paths)
+    result['confirmed_deleted_bytes'] += sum(target_sizes.get(f'{bucket}:{p}') or 0 for p in paths)
+    result['deleted_bytes_complete'] &= all(target_sizes.get(f'{bucket}:{p}') is not None for p in paths)
+    for record in result['batches']:
+        if record['bucket'] == bucket:
+            record['status'] = 'verified-deleted'
+    for path in paths:
+        state['orphans'].pop(f'{bucket}:{path}', None)
+
+
+def _delete_targets(store, fence, reference_graph, selected, snapshots, state, result, *,
+                    scheduled, inspect, checked, chm_guard, checkpoint, batch_size, workers):
+    target_sizes = result['target_sizes']
     if checkpoint:
         # Persist the exact planned targets before the first delete request.
         checkpoint(result)
@@ -553,13 +585,7 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
         barrier()
         existing_records = {(entry['bucket'], tuple(entry['paths'])): entry for entry in result['batches']}
         def delete_batch(batch):
-            if any((bucket, p) in reference_graph.references for p in batch):
-                raise RuntimeError("referenced object entered deletion batch")
-            if any(not p.startswith(graph.managed_prefixes(bucket)) and not (
-                    bucket == ASSETS and (p in snapshots
-                                          or (bucket, p) in reference_graph.retired_roots))
-                    for p in batch):
-                raise RuntimeError("unmanaged object entered deletion batch")
+            _validate_deletion_batch(reference_graph, bucket, batch, snapshots)
             with lock:
                 if time.monotonic() - last_barrier[0] >= 60:
                     barrier()
@@ -591,34 +617,93 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
         for _ in lifecycle.ordered_reads(delete_batch, batches, workers=workers):
             pass
         barrier()
-        remaining = store.list_files(bucket, ("",))
-        retained = {p for b, p in reference_graph.references if b == bucket
-                    and p in reference_graph.files[bucket]}
-        if not retained.issubset(remaining):
-            raise RuntimeError("a retained object disappeared during collection")
-        if set(paths) & remaining:
-            raise RuntimeError("bucket deletion readback still contains planned objects")
-        result["confirmed_deleted_objects"] += len(paths)
-        result["confirmed_deleted_bytes"] += sum(target_sizes.get(f'{bucket}:{p}') or 0 for p in paths)
-        result["deleted_bytes_complete"] &= all(target_sizes.get(f'{bucket}:{p}') is not None for p in paths)
-        for record in result["batches"]:
-            if record["bucket"] == bucket:
-                record["status"] = "verified-deleted"
-        for path in paths:
-            state["orphans"].pop(f"{bucket}:{path}", None)
-        if checkpoint:
-            checkpoint(result)
+        _verify_bucket_deletion(store, reference_graph, bucket, paths, target_sizes, result, state)
+        save()
         print(f"{bucket}: verified deletion of {len(paths)} objects", flush=True)
     reader_gc_chm_window.require_clear(store)
     store.put_json(ASSETS, "reader-index/reader_gc_state.json", state)
     result['complete'] = True
-    if checkpoint:
-        checkpoint(result)
+    save()
     return result
 
 
-def main():
-    import httpx
+def _apply_collection(store, fence, reference_graph, selected, snapshots, state, result, *,
+                      apply, scheduled, inspect, checked, chm_guard, checkpoint, batch_size, workers):
+    if not apply and not scheduled:
+        return result
+    fence.check()
+    verify_roots(store, reference_graph)
+    if scheduled:
+        # Verify the dry-run evidence too. An apply's retention observation
+        # can authorize deletion in a later window even with no batch now.
+        verify_graph_documents(store, reference_graph)
+    reader_gc_chm_window.require_clear(store)
+    if not apply:
+        return result
+    store.put_json(ASSETS, 'reader-index/reader_gc_state.json', state)
+    if scheduled:
+        result['observations']['persisted'] = True
+    _track_retention_root(store, reference_graph)
+    return _delete_targets(store, fence, reference_graph, selected, snapshots, state, result,
+                           scheduled=scheduled, inspect=inspect, checked=checked, chm_guard=chm_guard,
+                           checkpoint=checkpoint, batch_size=batch_size, workers=workers)
+
+
+def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, limit=0,
+             batch_size=500, apply=False, checkpoint=None, reader_only=True,
+             workers=1, resume=None, retirement_roots=None, chm_guard=None,
+             scheduled=False, target_modified=None):
+    if not report['graph_complete']:
+        raise RuntimeError('reference graph is incomplete; no object deletion is authorized')
+    if set(reference_graph.files) != set(graph.BUCKETS):
+        raise RuntimeError('Reader deletion requires the complete four-bucket reference closure')
+    if apply:
+        reader_gc_chm_window.require_clear(store)
+    if scheduled:
+        _check_scheduled_request(grace_days=grace_days, limit=limit, retirement_roots=retirement_roots,
+                                 resume=resume, reader_only=reader_only, target_modified=target_modified)
+    prior_state = graph.read_gc_state(store)
+    if scheduled:
+        candidates = scheduled_candidates(reference_graph, report, retirement_roots)
+        state, eligible = graph.plan_scheduled_retention(prior_state, report, candidates)
+        observations = {'candidates': len(candidates), 'past_grace': len(eligible),
+                        'persisted': False, 'recreated': 0}
+        snapshots, excluded = set(), 0
+    else:
+        state, eligible, snapshots, excluded = _manual_retention(
+            prior_state, reference_graph, report, catalog, grace_days, retirement_roots)
+    selected = _select_targets(reference_graph, eligible, limit, resume, reader_only)
+    if not 1 <= workers <= 8 or not 1 <= batch_size <= 1000:
+        raise ValueError('invalid deletion worker or batch limit')
+
+    def inspect(ref):
+        modified = target_modified(*ref)
+        if not isinstance(modified, datetime) or modified.utcoffset() is None:
+            raise RuntimeError('scheduled target lacks a verified modification time')
+        return ref, modified
+
+    checked = None
+    if scheduled:
+        checked = _observe_scheduled_targets(inspect, selected, state, observations, workers)
+        selected = list(checked)
+    result = _collection_result(store, report, selected, excluded, resume=resume, apply=apply,
+                                reader_only=reader_only, scheduled=scheduled, retirement_roots=retirement_roots)
+    if scheduled:
+        result['observations'] = observations
+        if not apply:
+            result['candidate_sample'] = sorted(candidates)[:min(limit or 100, 100)]
+    return _apply_collection(store, fence, reference_graph, selected, snapshots, state, result,
+                             apply=apply, scheduled=scheduled, inspect=inspect, checked=checked, chm_guard=chm_guard,
+                             checkpoint=checkpoint, batch_size=batch_size, workers=workers)
+
+
+def _check_scheduled_cli(parser, args):
+    if (args.grace_days != 1 or args.storage != 's3' or args.retired_assets_only
+            or args.retired_snapshots_only or args.auto_resume or args.resume_run):
+        parser.error('scheduled collection requires --grace-days 1, S3 and no other scope or resume')
+
+
+def _parse_collect_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--grace-days", type=int, default=0)
@@ -634,29 +719,161 @@ def main():
     parser.add_argument('--auto-resume', action='store_true')
     parser.add_argument('--scheduled-retired-assets', action='store_true')
     args = parser.parse_args()
-    scheduled = args.scheduled_retired_assets
     if (args.grace_days < 0 or args.limit < 0 or not 1 <= args.workers <= 8
             or args.resume_run and not re.fullmatch(r'[1-9][0-9]*', args.resume_run)):
         parser.error("grace and limit must be non-negative")
-    if scheduled and (args.grace_days != 1 or args.storage != 's3' or args.retired_assets_only
-                      or args.retired_snapshots_only or args.auto_resume or args.resume_run):
-        parser.error('scheduled collection requires --grace-days 1, S3 and no other scope or resume')
-    if args.apply:
-        assert_collector_context()
-    if args.storage == "s3":
+    if args.scheduled_retired_assets:
+        _check_scheduled_cli(parser, args)
+    return args
+
+
+def _collection_store(storage):
+    if storage == 's3':
         try:
             from .reader_gc_store import CollectionStore
         except ImportError:
             from reader_gc_store import CollectionStore
-        store = CollectionStore()
+        return CollectionStore()
+    return HubBucketStore()
+
+
+def _wait_for_consumer_projections(store, httpx):
+    deadline = time.monotonic() + 1200
+    with httpx.Client(timeout=120, follow_redirects=True) as client:
+        while True:
+            try:
+                identity, consumers = observe_projections(store, client)
+                break
+            except (ValueError, httpx.HTTPError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('current consumer projection acceptance timed out') from None
+                time.sleep(20)
+    return identity, consumers
+
+
+def _prepare_collection_catalog(store, fence, args, report, save, httpx):
+    report['producer_fence'] = fence.check()
+    identity, consumers = _wait_for_consumer_projections(store, httpx)
+    fence.check()
+    if args.apply:
+        reader_gc_chm_window.require_clear(store)
+    if args.scheduled_retired_assets:
+        # The graph still streams all extant rollback references in this lane.
+        report['catalog'] = {**identity, 'retirement_enabled': False}
+        catalog = {}
     else:
-        store = HubBucketStore()
+        catalog_raw, report['catalog'] = retire_catalog(store, identity, consumers, args.grace_days, apply=args.apply)
+        catalog = graph.decode(catalog_raw)
+    save()
+    return identity, consumers, catalog
+
+
+def _collection_summary(result):
+    return {k: v for k, v in result.items() if k != 'batches'}
+
+
+def _collect_snapshot_report(store, fence, catalog, *, apply, checkpoint, report):
+    report['collection'] = collect_retired_snapshots(store, fence, catalog,
+        apply=apply, checkpoint=checkpoint if apply else None)
+    report['complete'] = True
+    print(json.dumps(_collection_summary(report['collection'])), flush=True)
+
+
+def _processing_supersessions(store, fence, catalog, consumers, scheduled):
+    if scheduled:
+        return {}
+    try:
+        from . import reader_processing_history
+    except ImportError:
+        import reader_processing_history
+    fence.check()
+    return reader_processing_history.reconcile(store, catalog, consumers)
+
+
+def _write_supersession_audit(store, run, records):
+    # Save exact original records and consumer proof before collecting history.
+    audit = encode({'version': 1, 'kind': 'reader-processing-supersessions', 'records': records})
+    audit_path = f'reader-index/gc/{run}/processing-supersessions-{hashlib.sha256(audit).hexdigest()}.json'
+    reader_gc_chm_window.require_clear(store)
+    store.put_bytes(ASSETS, audit_path, audit)
+    if store.read_bytes(ASSETS, audit_path) != audit:
+        raise RuntimeError('processing supersession audit readback mismatch')
+
+
+def _scan_collection_graph(store, fence, args, report, catalog, consumers, identity, run, save, progress):
+    scheduled = args.scheduled_retired_assets
+    supersessions = _processing_supersessions(store, fence, catalog, consumers, scheduled)
+    report['processing_supersessions'] = [{'bucket': bucket, 'path': path, **value}
+        for (bucket, path), value in sorted(supersessions.items())]
+    save()
+    if args.apply and supersessions:
+        _write_supersession_audit(store, run, report['processing_supersessions'])
+    reference_graph = graph.ReferenceGraph(store, progress=progress, processing_supersessions=supersessions,
+        generation_grace_days=graph.KEEP_CATALOG_HISTORY if scheduled else args.grace_days,
+        consumer_resources=consumers['resources'] if scheduled else ())
+    scanned = reference_graph.build()
+    report['graph'] = scanned
+    save()
+    progress('deletion-preflight', graph_complete=scanned['graph_complete'], blockers=len(scanned['blockers']))
+    if scheduled and reference_graph.root_hashes.get(graph.CATALOG_REF) != identity['digest']:
+        raise RuntimeError('catalog changed after consumer acceptance')
+    return reference_graph, scanned
+
+
+def _load_resume_plan(store, args, scope):
+    resume = None
+    if args.auto_resume and not args.resume_run:
+        saved, resume = retirement.pending_plan(store)
+        if saved:
+            args.resume_run = saved['run_id']
+            scope = saved['scope']
+            args.retired_assets_only = scope == 'retired-assets'
+    if args.resume_run and resume is None:
+        resume = json.loads(store.read_bytes(ASSETS, f'reader-index/gc/{args.resume_run}/collection.json'))
+        if args.auto_resume and resume.get('complete'):
+            resume = None
+    return scope, resume
+
+
+def _revalidate_resume_plan(args, reference_graph, report, resume):
+    if not resume:
+        return resume
+    validate_resume_ownership(resume)
+    if args.auto_resume:
+        changed = [r for r in resume['targets'] if (r['bucket'], r['path']) in reference_graph.references]
+        if changed:
+            # Current ownership takes precedence over a saved delete plan.
+            report['superseded_plan'] = {'run_id': args.resume_run, 'plan_sha256': resume['plan_sha256'],
+                                         'reason': 'targets-referenced-again', 'retained': changed}
+            return None
+    return resume
+
+
+def _collect_scanned_targets(store, fence, reference_graph, scanned, catalog, args, report, resume, checkpoint):
+    scheduled = args.scheduled_retired_assets
+    hints = retirement.load(store) if scheduled or args.retired_assets_only else None
+    report['retirement_receipts'] = len(hints or {})
+    resume = _revalidate_resume_plan(args, reference_graph, report, resume)
+    return collect(store, fence, reference_graph, scanned, catalog,
+        grace_days=args.grace_days, limit=args.limit, apply=args.apply,
+        checkpoint=checkpoint if args.apply else None, reader_only=args.reader_only,
+        workers=args.workers, resume=resume, scheduled=scheduled,
+        target_modified=(lambda bucket, path: s3_target_modified(store, bucket, path)) if scheduled else None,
+        retirement_roots=retirement.targets(hints) if hints is not None else None)
+
+
+def main():
+    import httpx
+    args = _parse_collect_args()
+    if args.apply:
+        assert_collector_context()
+    store = _collection_store(args.storage)
     if args.apply:
         reader_gc_chm_window.require_clear(store)
     fence = GitHubProducerFence()
     report = {"version": 1, "mode": "collect" if args.apply else "plan", "grace_days": args.grace_days,
               "started_at": lifecycle.now_iso(), "complete": False}
-    if scheduled:
+    if args.scheduled_retired_assets:
         report.update(scope=graph.SCHEDULED_SCOPE, limit=args.limit, grace_hours=24,
                       resume_enabled=False, catalog_retirement_enabled=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -686,98 +903,18 @@ def main():
             last_progress = time.monotonic()
     store.inventory_progress = lambda bucket, count: progress("inventory-progress", bucket=bucket, objects=count)
     try:
-        report["producer_fence"] = fence.check()
-        deadline = time.monotonic() + 1200
-        with httpx.Client(timeout=120, follow_redirects=True) as client:
-            while True:
-                try:
-                    identity, consumers = observe_projections(store, client)
-                    break
-                except (ValueError, httpx.HTTPError):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("current consumer projection acceptance timed out") from None
-                    time.sleep(20)
-        fence.check()
-        if args.apply:
-            reader_gc_chm_window.require_clear(store)
-        if scheduled:
-            # Don't compact the base catalog or rewrite acknowledgment state
-            # for this lane. The graph streams all extant rollback refs below.
-            report['catalog'] = {**identity, 'retirement_enabled': False}
-            catalog, supersessions = {}, {}
-        else:
-            catalog_raw, report["catalog"] = retire_catalog(
-                store, identity, consumers, args.grace_days, apply=args.apply)
-            catalog = graph.decode(catalog_raw)
-        save()
+        identity, consumers, catalog = _prepare_collection_catalog(store, fence, args, report, save, httpx)
         if args.retired_snapshots_only:
-            report["collection"] = collect_retired_snapshots(store, fence, catalog,
-                apply=args.apply, checkpoint=checkpoint if args.apply else None)
-            report["complete"] = True
-            print(json.dumps({k: v for k, v in report["collection"].items() if k != "batches"}), flush=True)
+            _collect_snapshot_report(store, fence, catalog, apply=args.apply, checkpoint=checkpoint, report=report)
             return
-        if not scheduled:
-            try:
-                from . import reader_processing_history
-            except ImportError:
-                import reader_processing_history
-            fence.check()
-            supersessions = reader_processing_history.reconcile(store, catalog, consumers)
-        report['processing_supersessions'] = [{'bucket': bucket, 'path': path, **value}
-            for (bucket, path), value in sorted(supersessions.items())]
-        save()
-        if args.apply and supersessions:
-            # Save original generation, exact record bytes and current consumer
-            # proof before collecting any historical upload record or content.
-            audit = encode({'version': 1, 'kind': 'reader-processing-supersessions',
-                            'records': report['processing_supersessions']})
-            audit_path = f'reader-index/gc/{run}/processing-supersessions-{hashlib.sha256(audit).hexdigest()}.json'
-            reader_gc_chm_window.require_clear(store)
-            store.put_bytes(ASSETS, audit_path, audit)
-            if store.read_bytes(ASSETS, audit_path) != audit:
-                raise RuntimeError('processing supersession audit readback mismatch')
-        reference_graph = graph.ReferenceGraph(store, progress=progress, processing_supersessions=supersessions,
-            generation_grace_days=graph.KEEP_CATALOG_HISTORY if scheduled else args.grace_days,
-            consumer_resources=consumers['resources'] if scheduled else ())
-        scanned = reference_graph.build()
-        report["graph"] = scanned
-        save()
-        progress("deletion-preflight", graph_complete=scanned["graph_complete"],
-                 blockers=len(scanned["blockers"]))
-        if scheduled and reference_graph.root_hashes.get(graph.CATALOG_REF) != identity['digest']:
-            raise RuntimeError('catalog changed after consumer acceptance')
-        resume = None
-        if args.auto_resume and not args.resume_run:
-            saved, resume = retirement.pending_plan(store)
-            if saved:
-                args.resume_run = saved['run_id']
-                scope = saved['scope']
-                args.retired_assets_only = scope == 'retired-assets'
-        if args.resume_run and resume is None:
-            resume = json.loads(store.read_bytes(ASSETS, f'reader-index/gc/{args.resume_run}/collection.json'))
-            if args.auto_resume and resume.get('complete'):
-                resume = None
-        hints = retirement.load(store) if scheduled or args.retired_assets_only else None
-        report['retirement_receipts'] = len(hints or {})
-        if resume:
-            validate_resume_ownership(resume)
-        if resume and args.auto_resume:
-            changed = [r for r in resume['targets'] if (r['bucket'], r['path']) in reference_graph.references]
-            if changed:
-                # Current ownership wins. Keep the old audit, invalidate its
-                # deletion authority and plan the remaining eligible objects.
-                report['superseded_plan'] = {'run_id': args.resume_run, 'plan_sha256': resume['plan_sha256'],
-                                             'reason': 'targets-referenced-again', 'retained': changed}
-                resume = None
-        report["collection"] = collect(store, fence, reference_graph, scanned, catalog,
-            grace_days=args.grace_days, limit=args.limit, apply=args.apply,
-            checkpoint=checkpoint if args.apply else None, reader_only=args.reader_only,
-            workers=args.workers, resume=resume, scheduled=scheduled,
-            target_modified=(lambda bucket, path: s3_target_modified(store, bucket, path)) if scheduled else None,
-            retirement_roots=retirement.targets(hints) if hints is not None else None)
-        report["complete"] = True
-        print(json.dumps({"catalog": report["catalog"], "collection": {
-            k: v for k, v in report["collection"].items() if k != "batches"}}), flush=True)
+        reference_graph, scanned = _scan_collection_graph(
+            store, fence, args, report, catalog, consumers, identity, run, save, progress)
+        scope, resume = _load_resume_plan(store, args, scope)
+        report['collection'] = _collect_scanned_targets(
+            store, fence, reference_graph, scanned, catalog, args, report, resume, checkpoint)
+        report['complete'] = True
+        print(json.dumps({'catalog': report['catalog'],
+                          'collection': _collection_summary(report['collection'])}), flush=True)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
         raise

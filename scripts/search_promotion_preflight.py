@@ -34,6 +34,49 @@ except ImportError:
 REV = re.compile(r'[0-9a-f]{40}\Z')
 
 
+def _check_parent_observation(expected_parent: dict, parent: dict) -> None:
+    if expected_parent['generation'] != parent['desired'] or expected_parent['transition'] != parent['transition']:
+        raise ValueError('search desired pointer changed during parent observation')
+
+
+def _captured_manifest(hub, candidate: str, manifest: dict) -> bytes:
+    captured_manifest = hub.read_bytes(BUCKET, f'generations/{candidate}/manifest.json')
+    if not isinstance(captured_manifest, bytes) or json.loads(captured_manifest) != manifest:
+        raise ValueError('candidate manifest changed during object verification')
+    return captured_manifest
+
+
+def _valid_source_revision(value) -> bool:
+    return isinstance(value, str) and REV.fullmatch(value) is not None
+
+
+def _validate_source_revisions(manifest: dict) -> dict:
+    revisions = manifest.get('source_revisions')
+    if (not isinstance(revisions, dict) or set(revisions) != set(fetch.REPOS)
+            or not all(_valid_source_revision(value) for value in revisions.values())):
+        raise ValueError('candidate source revisions are incomplete or malformed')
+    return revisions
+
+
+def _observe_parent_defaults(parent: dict, *, session, hf_api) -> tuple[dict, dict]:
+    pages_default = json.loads(defaults.observe_pages(parent['desired'], session=session))
+    space_default = json.loads(defaults.observe_space(parent['desired'], api=hf_api))
+    return pages_default, space_default
+
+
+def _verify_readback(hub, candidate: str, pointer_raw: bytes, captured_manifest: bytes) -> None:
+    if hub.read_bytes(BUCKET, 'published/current.json') != pointer_raw:
+        raise ValueError('search pointer changed during preflight')
+    if hub.read_bytes(BUCKET, f'generations/{candidate}/manifest.json') != captured_manifest:
+        raise ValueError('candidate manifest changed during preflight')
+
+
+def _verify_defaults(parent: dict, pages_default: dict, space_default: dict, *, session, hf_api) -> None:
+    if (json.loads(defaults.observe_pages(parent['desired'], session=session))['generation'] != pages_default['generation']
+            or json.loads(defaults.observe_space(parent['desired'], api=hf_api))['generation'] != space_default['generation']):
+        raise ValueError('search consumer defaults changed during preflight')
+
+
 def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get, revision=fetch.get_repo_sha,
             allow_current: bool = False) -> dict:
     pointer_raw = hub.read_bytes(BUCKET, 'published/current.json')
@@ -42,35 +85,23 @@ def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get, revi
     if already_current and not allow_current:
         raise ValueError('search candidate is already the desired generation')
     expected_parent = daily.inspect_published(get=get)
-    if expected_parent['generation'] != parent['desired'] or expected_parent['transition'] != parent['transition']:
-        raise ValueError('search desired pointer changed during parent observation')
+    _check_parent_observation(expected_parent, parent)
     manifest = adoption.validate_generation(hub, candidate)
-    captured_manifest = hub.read_bytes(BUCKET, f'generations/{candidate}/manifest.json')
-    if not isinstance(captured_manifest, bytes) or json.loads(captured_manifest) != manifest:
-        raise ValueError('candidate manifest changed during object verification')
-    revisions = manifest.get('source_revisions')
-    if (not isinstance(revisions, dict) or set(revisions) != set(fetch.REPOS)
-            or any(not isinstance(value, str) or not REV.fullmatch(value) for value in revisions.values())):
-        raise ValueError('candidate source revisions are incomplete or malformed')
+    captured_manifest = _captured_manifest(hub, candidate, manifest)
+    revisions = _validate_source_revisions(manifest)
     token = os.environ.get('HF_TOKEN', '')
     before = {repo: revision(repo, token) for repo in fetch.REPOS}
     if before != revisions:
         raise ValueError('search source revisions differ from candidate')
-    pages_default = json.loads(defaults.observe_pages(parent['desired'], session=session))
-    space_default = json.loads(defaults.observe_space(parent['desired'], api=hf_api))
+    pages_default, space_default = _observe_parent_defaults(parent, session=session, hf_api=hf_api)
     after = {repo: revision(repo, token) for repo in fetch.REPOS}
     if after != before:
         raise ValueError('search source revisions changed during inspection')
-    if hub.read_bytes(BUCKET, 'published/current.json') != pointer_raw:
-        raise ValueError('search pointer changed during preflight')
-    if hub.read_bytes(BUCKET, f'generations/{candidate}/manifest.json') != captured_manifest:
-        raise ValueError('candidate manifest changed during preflight')
+    _verify_readback(hub, candidate, pointer_raw, captured_manifest)
     final_parent = daily.inspect_published(get=get)
     if final_parent != expected_parent:
         raise ValueError('search consumer evidence changed during preflight')
-    if (json.loads(defaults.observe_pages(parent['desired'], session=session))['generation'] != pages_default['generation']
-            or json.loads(defaults.observe_space(parent['desired'], api=hf_api))['generation'] != space_default['generation']):
-        raise ValueError('search consumer defaults changed during preflight')
+    _verify_defaults(parent, pages_default, space_default, session=session, hf_api=hf_api)
     return {'version': 1, 'kind': 'search-promotion-readonly-preflight',
             'parent': parent['desired'], 'parent_transition': parent['transition'], 'candidate': candidate,
             'candidate_already_current': already_current,

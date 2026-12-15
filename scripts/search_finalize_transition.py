@@ -210,7 +210,7 @@ def finish_rollback(store, *, session, api, hub, get, prepared_head=None) -> tx.
                               prepared_head=prepared_head)
 
 
-def main(argv=None) -> int:
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=('mark', 'publish', 'reconcile-pointer', 'space-default',
                                                           'pages-default-prepare', 'pages-default-apply',
@@ -219,7 +219,10 @@ def main(argv=None) -> int:
     parser.add_argument('--expected-revision', default=''); parser.add_argument('--operation', default='')
     parser.add_argument('--prepared-head', default='')
     parser.add_argument('--known-writers-coordinated', action='store_true')
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _validate_args(parser, args):
     if args.mode == 'abort-prepared':
         if len(args.prepared_head) != 64 or any(c not in '0123456789abcdef' for c in args.prepared_head):
             parser.error('abort-prepared requires an exact lowercase SHA-256 journal record')
@@ -227,6 +230,9 @@ def main(argv=None) -> int:
             parser.error('abort-prepared requires writer coordination and accepts no site operation inputs')
     elif args.prepared_head or args.known_writers_coordinated:
         parser.error('prepared abort arguments are only valid for abort-prepared')
+
+
+def _runtime():
     import requests
     from huggingface_hub import HfApi
     token = os.environ.get('PAGES_TOKEN', '')
@@ -236,28 +242,49 @@ def main(argv=None) -> int:
                                                            'User-Agent': 'pipeline-search-finalize/1.0'})
     api = HfApi(token=os.environ.get('HF_TOKEN')); hub = HubBucketStore(); store = tx.S3TransitionStore()
     common = {'hub': hub, 'api': api, 'session': session, 'get': bounded_get, 'revision': fetch.get_repo_sha}
-    op = args.operation; now = datetime.now(UTC).isoformat(timespec='seconds').replace('+00:00', 'Z')
-    if args.mode == 'mark': current = mark_publishing(store, **common)
-    elif args.mode == 'publish': current = publish(store, S3SearchPointerStore(), **common)
-    elif args.mode == 'reconcile-pointer': current = reconcile_pointer(store, **common)
-    elif args.mode == 'space-default':
+    return hub, api, session, store, common
+
+
+def _dispatch(args, store, common, *, session, api, hub, now):
+    op = args.operation
+    if args.mode == 'mark':
+        return mark_publishing(store, **common), op
+    if args.mode == 'publish':
+        return publish(store, S3SearchPointerStore(), **common), op
+    if args.mode == 'reconcile-pointer':
+        return reconcile_pointer(store, **common), op
+    if args.mode == 'space-default':
         op = secrets.token_hex(16); print(json.dumps({'kind': 'search-default-intent-start', 'operation': op}), flush=True)
-        current = observe_space_default(store, **common, expected_revision=args.expected_revision, operation=op, created_at=now)
-    elif args.mode == 'pages-default-prepare':
+        return observe_space_default(store, **common, expected_revision=args.expected_revision,
+                                     operation=op, created_at=now), op
+    if args.mode == 'pages-default-prepare':
         op = secrets.token_hex(16); print(json.dumps({'kind': 'search-default-intent-start', 'operation': op}), flush=True)
-        current = start_pages_default(store, session=session, expected_revision=args.expected_revision, operation=op, created_at=now)
-    elif args.mode == 'pages-default-apply':
-        print(json.dumps(set_pages_default(store, **common, operation=op), sort_keys=True)); return 0
-    elif args.mode == 'pages-default-reconcile': current = reconcile_pages_default(store, **common, operation=op)
-    elif args.mode in {'rollback-finish', 'abort-prepared'}:
-        current = finish_rollback(store, session=session, api=api, hub=hub, get=bounded_get,
-                                  prepared_head=args.prepared_head or None)
-    elif args.mode == 'abort-unpublished':
-        current = tx.abort_publishing(store, _current(store, 'publishing'))
-    else: current = finish(store, **common)
-    print(json.dumps({'kind': 'search-finalization-step', 'mode': args.mode, 'operation': op,
-                      'state': current.record['state'], 'sequence': current.record['sequence'],
-                      'external_writers_verified': False}, sort_keys=True), flush=True)
+        return start_pages_default(store, session=session, expected_revision=args.expected_revision,
+                                   operation=op, created_at=now), op
+    if args.mode == 'pages-default-apply':
+        print(json.dumps(set_pages_default(store, **common, operation=op), sort_keys=True))
+        return None, op
+    if args.mode == 'pages-default-reconcile':
+        return reconcile_pages_default(store, **common, operation=op), op
+    if args.mode in {'rollback-finish', 'abort-prepared'}:
+        return finish_rollback(store, session=session, api=api, hub=hub, get=bounded_get,
+                               prepared_head=args.prepared_head or None), op
+    if args.mode == 'abort-unpublished':
+        return tx.abort_publishing(store, _current(store, 'publishing')), op
+    return finish(store, **common), op
+
+
+def main(argv=None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    _validate_args(parser, args)
+    hub, api, session, store, common = _runtime()
+    now = datetime.now(UTC).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    current, op = _dispatch(args, store, common, session=session, api=api, hub=hub, now=now)
+    if current is not None:
+        print(json.dumps({'kind': 'search-finalization-step', 'mode': args.mode, 'operation': op,
+                          'state': current.record['state'], 'sequence': current.record['sequence'],
+                          'external_writers_verified': False}, sort_keys=True), flush=True)
     return 0
 
 

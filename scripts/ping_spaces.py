@@ -48,6 +48,20 @@ def ccrd_ready(payload: object) -> bool:
     return isinstance(payload, dict) and payload.get("ready") is True
 
 
+def _retryable_status(status: int) -> bool:
+    return status == 429 or 500 <= status < 600
+
+
+def _health_result(space: SpaceCheck, payload: object) -> tuple[bool, bool, str]:
+    if space.name == "CCRD Search":
+        if not ccrd_ready(payload):
+            return False, True, "HTTP 200; CCRD loader is not ready"
+        return True, False, "HTTP 200; CCRD ready"
+    if not bha_ready(payload):
+        return False, True, "HTTP 200; BHA search is not ready"
+    return True, False, "HTTP 200; BHA ok=true, index_ready=true, index_status=ready, es=true"
+
+
 def probe(space: SpaceCheck, timeout: float) -> tuple[bool, bool, str]:
     """Return (healthy, retryable, diagnostic), without credentials or mutations."""
     request = Request(space.url, headers={
@@ -59,14 +73,14 @@ def probe(space: SpaceCheck, timeout: float) -> tuple[bool, bool, str]:
         with urlopen(request, timeout=timeout) as response:
             status = response.status
             if status != 200:
-                return False, status == 429 or 500 <= status < 600, f"HTTP {status}"
+                return False, _retryable_status(status), f"HTTP {status}"
             if not space.bha_health:
                 return True, False, "HTTP 200"
             body = response.read(MAX_HEALTH_BYTES + 1)
     except HTTPError as error:
         status = error.code
         error.close()
-        return False, status == 429 or 500 <= status < 600, f"HTTP {status}"
+        return False, _retryable_status(status), f"HTTP {status}"
     except (URLError, OSError, HTTPException) as error:
         return False, True, f"request failed ({type(error).__name__})"
 
@@ -76,13 +90,7 @@ def probe(space: SpaceCheck, timeout: float) -> tuple[bool, bool, str]:
         payload = json.loads(body)
     except (ValueError, UnicodeError):
         return False, True, "HTTP 200; invalid BHA health JSON"
-    if space.name == "CCRD Search":
-        if not ccrd_ready(payload):
-            return False, True, "HTTP 200; CCRD loader is not ready"
-        return True, False, "HTTP 200; CCRD ready"
-    if not bha_ready(payload):
-        return False, True, "HTTP 200; BHA search is not ready"
-    return True, False, "HTTP 200; BHA ok=true, index_ready=true, index_status=ready, es=true"
+    return _health_result(space, payload)
 
 
 def check_space(space: SpaceCheck) -> bool:

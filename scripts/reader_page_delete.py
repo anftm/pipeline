@@ -54,12 +54,15 @@ def plan_id(plan):
     return hashlib.sha256(encode(plan)).hexdigest()
 
 
+def _valid_path(path):
+    return (isinstance(path, str) and path.startswith(('derived/', 'objects/')) and '\\' not in path
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            and not any(part in {'', '.', '..'} for part in path.split('/')))
+
+
 def validate_paths(paths):
     if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_TARGETS
-            or any(not isinstance(path, str) or not path.startswith(('derived/', 'objects/'))
-                   or '\\' in path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
-                   or any(part in {'', '.', '..'} for part in path.split('/')) for path in paths)
-            or len(set(paths)) != len(paths)):
+            or any(not _valid_path(path) for path in paths) or len(set(paths)) != len(paths)):
         raise ValueError('supply 1..1000 unique exact derived/ or objects/ paths')
     return sorted(paths)
 
@@ -136,6 +139,30 @@ def blocked_references(reference, graph_report, paths, error):
             'deletion_authorized': False, 'targets': targets}
 
 
+def _write_blocked_report(path, reference, graph_report, selected, error):
+    if path is None:
+        return
+    try:
+        diagnostic = blocked_references(reference, graph_report, selected, error)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(encode(diagnostic) + b'\n')
+    except Exception as diagnostic_error:
+        print(f'Could not write blocked references: {diagnostic_error}', file=sys.stderr)
+
+
+def _candidate_targets(api, selected):
+    info = {item.path: item for item in api.get_bucket_paths_info(BUCKET, selected)}
+    if set(info) != set(selected):
+        raise RuntimeError('a candidate disappeared during planning')
+    targets = []
+    for path in selected:
+        item = info[path]
+        if type(item.size) is not int or item.size < 0 or not isinstance(item.xet_hash, str) or not item.xet_hash:
+            raise ValueError('candidate has no exact object identity')
+        targets.append({'path': path, 'bytes': item.size, 'xet_hash': item.xet_hash})
+    return targets
+
+
 def candidate_plan(reference, graph_report, api, paths, *, clock=None, blocked_report_path=None):
     selected = validate_paths(paths)
     if (not isinstance(graph_report, dict) or graph_report.get('graph_complete') is not True
@@ -147,40 +174,25 @@ def candidate_plan(reference, graph_report, api, paths, *, clock=None, blocked_r
         if (path not in allowed or path not in reference.files.get(BUCKET, set())
                 or (BUCKET, path) in reference.references):
             error = ValueError('requested path is not an unreferenced exact graph candidate: ' + path)
-            if blocked_report_path is not None:
-                try:
-                    diagnostic = blocked_references(reference, graph_report, selected, error)
-                    blocked_report_path.parent.mkdir(parents=True, exist_ok=True)
-                    blocked_report_path.write_bytes(encode(diagnostic) + b'\n')
-                except Exception as diagnostic_error:
-                    print(f'Could not write blocked references: {diagnostic_error}', file=sys.stderr)
+            _write_blocked_report(blocked_report_path, reference, graph_report, selected, error)
             raise error
-    info = {item.path: item for item in api.get_bucket_paths_info(BUCKET, selected)}
-    if set(info) != set(selected):
-        raise RuntimeError('a candidate disappeared during planning')
-    targets = []
-    for path in selected:
-        item = info[path]
-        if type(item.size) is not int or item.size < 0 or not isinstance(item.xet_hash, str) or not item.xet_hash:
-            raise ValueError('candidate has no exact object identity')
-        targets.append({'path': path, 'bytes': item.size, 'xet_hash': item.xet_hash})
+    targets = _candidate_targets(api, selected)
     now = clock or datetime.now(timezone.utc)
     return {'version': 1, 'kind': 'pdf-page-exact-delete-plan', 'bucket': BUCKET,
             'created_at': now.isoformat(), 'targets': targets,
             'total_bytes': sum(item['bytes'] for item in targets), 'deletion_authorized': False}
 
 
-def check_plan(plan, expected_hash, *, now=None, max_age_seconds=MAX_PLAN_AGE_SECONDS):
+def _check_plan_header(plan, expected_hash):
     if (not isinstance(expected_hash, str) or not re.fullmatch(r'[a-f0-9]{64}', expected_hash)
             or plan_id(plan) != expected_hash or not isinstance(plan, dict)
             or plan.get('version') != 1 or plan.get('kind') != 'pdf-page-exact-delete-plan'
             or plan.get('bucket') != BUCKET or plan.get('deletion_authorized') is not False
             or not isinstance(plan.get('targets'), list)):
         raise ValueError('plan digest or schema mismatch')
-    if (type(plan.get('total_bytes')) is not int or plan['total_bytes'] < 0
-            or plan.get('total_bytes') != sum(item.get('bytes', 0) for item in plan['targets']
-                                               if isinstance(item, dict) and type(item.get('bytes')) is int)):
-        raise ValueError('plan total bytes mismatch')
+
+
+def _check_plan_age(plan, now, max_age_seconds):
     try:
         created = datetime.fromisoformat(plan['created_at'])
     except (KeyError, TypeError, ValueError):
@@ -188,6 +200,9 @@ def check_plan(plan, expected_hash, *, now=None, max_age_seconds=MAX_PLAN_AGE_SE
     current = now or datetime.now(timezone.utc)
     if created.tzinfo is None or created > current or current - created > timedelta(seconds=max_age_seconds):
         raise ValueError('delete plan expired; create a fresh one')
+
+
+def _check_plan_targets(plan):
     paths = validate_paths([item.get('path') if isinstance(item, dict) else None for item in plan['targets']])
     if paths != [item['path'] for item in plan['targets']]:
         raise ValueError('plan targets are not canonical')
@@ -197,14 +212,17 @@ def check_plan(plan, expected_hash, *, now=None, max_age_seconds=MAX_PLAN_AGE_SE
     return paths
 
 
-def apply_exact(store, api, reference, fresh_report, plan, expected_hash, *, fence, check_consumers,
-                check_chm_window, persist_intent, confirm_external_writers=False):
-    """Issue one batch; if response is lost, report unknown and do not retry."""
-    paths = check_plan(plan, expected_hash)
-    if confirm_external_writers is not True:
-        raise ValueError('external writers must be independently stopped')
-    fence.check()
-    check_chm_window()
+def check_plan(plan, expected_hash, *, now=None, max_age_seconds=MAX_PLAN_AGE_SECONDS):
+    _check_plan_header(plan, expected_hash)
+    if (type(plan.get('total_bytes')) is not int or plan['total_bytes'] < 0
+            or plan.get('total_bytes') != sum(item.get('bytes', 0) for item in plan['targets']
+                                               if isinstance(item, dict) and type(item.get('bytes')) is int)):
+        raise ValueError('plan total bytes mismatch')
+    _check_plan_age(plan, now, max_age_seconds)
+    return _check_plan_targets(plan)
+
+
+def _verify_delete_candidates(reference, fresh_report, paths):
     if (fresh_report.get('graph_complete') is not True or fresh_report.get('blockers')
             or set(reference.files) != set(graph.BUCKETS)):
         raise RuntimeError('fresh four-bucket graph is incomplete')
@@ -212,6 +230,9 @@ def apply_exact(store, api, reference, fresh_report, plan, expected_hash, *, fen
     for path in paths:
         if path not in candidates or path not in reference.files[BUCKET] or (BUCKET, path) in reference.references:
             raise RuntimeError('candidate is newly referenced or absent: ' + path)
+
+
+def _require_unreferenced_bundles(reference, paths):
     # A page object may be a nested dependency, a review/provenance input, or
     # part of a bundle shared by a referenced sibling. Refuse those cases even
     # if a stale or unexpectedly permissive graph classified the leaf as free.
@@ -220,33 +241,26 @@ def apply_exact(store, api, reference, fresh_report, plan, expected_hash, *, fen
         if any(bucket == BUCKET and (ref == parent or ref.startswith(parent + '/'))
                for bucket, ref in reference.references):
             raise RuntimeError('candidate bundle has a referenced sibling: ' + path)
+
+
+def _verify_target_versions(api, paths, plan, error_prefix):
     # Both storage modes supply a Hub API configured for the page bucket.
     observed = {item.path: item for item in api.get_bucket_paths_info(BUCKET, paths)}
     for item in plan['targets']:
         current = observed.get(item['path'])
         if current is None or current.xet_hash != item['xet_hash'] or current.size != item['bytes']:
-            raise RuntimeError('candidate version changed or disappeared: ' + item['path'])
-    check_consumers()
+            raise RuntimeError(error_prefix + item['path'])
+
+
+def _verify_delete_window(store, reference, plan, expected_hash, fence, check_chm_window):
     collector.verify_roots(store, reference)
     collector.verify_graph_documents(store, reference)
     check_chm_window()
     fence.check()
     check_plan(plan, expected_hash)
-    # Write an immutable intent before the remote request. Its presence after a
-    # failed run means the result is uncertain; always re-scan before retrying.
-    persist_intent({'version': 1, 'kind': 'pdf-page-delete-intent', 'bucket': BUCKET,
-                    'plan_sha256': expected_hash, 'targets': plan['targets'],
-                    'submitted_at': datetime.now(timezone.utc).isoformat()})
-    collector.verify_roots(store, reference)
-    collector.verify_graph_documents(store, reference)
-    check_chm_window()
-    fence.check()
-    check_plan(plan, expected_hash)
-    latest = {item.path: item for item in api.get_bucket_paths_info(BUCKET, paths)}
-    for item in plan['targets']:
-        observed = latest.get(item['path'])
-        if observed is None or observed.xet_hash != item['xet_hash'] or observed.size != item['bytes']:
-            raise RuntimeError('candidate version changed before deletion: ' + item['path'])
+
+
+def _submit_delete_batch(paths):
     # The Hub client retries batch operations on network errors. A blind retry
     # can remove a newly recreated key; send one explicit POST instead.
     from huggingface_hub.constants import ENDPOINT
@@ -267,11 +281,60 @@ def apply_exact(store, api, reference, fresh_report, plan, expected_hash, *, fen
             raise RuntimeError('delete outcome may be partial; re-plan before retry')
     finally:
         response.close()
+
+
+def apply_exact(store, api, reference, fresh_report, plan, expected_hash, *, fence, check_consumers,
+                check_chm_window, persist_intent, confirm_external_writers=False):
+    """Issue one batch; if response is lost, report unknown and do not retry."""
+    paths = check_plan(plan, expected_hash)
+    if confirm_external_writers is not True:
+        raise ValueError('external writers must be independently stopped')
+    fence.check()
+    check_chm_window()
+    _verify_delete_candidates(reference, fresh_report, paths)
+    _require_unreferenced_bundles(reference, paths)
+    _verify_target_versions(api, paths, plan, 'candidate version changed or disappeared: ')
+    check_consumers()
+    _verify_delete_window(store, reference, plan, expected_hash, fence, check_chm_window)
+    # Write an immutable intent before the remote request. Its presence after a
+    # failed run means the result is uncertain; always re-scan before retrying.
+    persist_intent({'version': 1, 'kind': 'pdf-page-delete-intent', 'bucket': BUCKET,
+                    'plan_sha256': expected_hash, 'targets': plan['targets'],
+                    'submitted_at': datetime.now(timezone.utc).isoformat()})
+    _verify_delete_window(store, reference, plan, expected_hash, fence, check_chm_window)
+    _verify_target_versions(api, paths, plan, 'candidate version changed before deletion: ')
+    _submit_delete_batch(paths)
     remaining = list(api.get_bucket_paths_info(BUCKET, paths))
     if remaining:
         raise RuntimeError('some paths remain or were recreated; re-plan before retry')
     return {'kind': 'pdf-page-exact-delete-result', 'plan_sha256': expected_hash,
             'objects': len(paths), 'bytes': plan['total_bytes'], 'verified_absent': True}
+
+
+def _read_delete_request(args):
+    if args.command == 'plan':
+        if not args.paths or args.expected_sha256 or args.confirm_external_writers_stopped:
+            raise ValueError('plan requires --paths and no apply-only options')
+        return validate_paths(json.loads(args.paths.read_text(encoding='utf-8'))), None
+    if args.paths or not args.expected_sha256:
+        raise ValueError('apply requires --expected-sha256 and no --paths')
+    value = json.loads(args.plan.read_text(encoding='utf-8'))
+    check_plan(value, args.expected_sha256)
+    if not args.confirm_external_writers_stopped:
+        raise ValueError('external writers must be independently stopped')
+    return None, value
+
+
+def _delete_store(storage):
+    if storage == 's3':
+        try:
+            from .reader_gc_store import CollectionStore
+        except ImportError:
+            from reader_gc_store import CollectionStore
+        store = CollectionStore()
+        return store, store.writer.api
+    store = HubBucketStore()
+    return store, store.api
 
 
 def main(argv=None):
@@ -292,32 +355,12 @@ def main(argv=None):
             raise ValueError('deadline must not be negative')
         if not os.environ.get('HF_TOKEN'):
             raise RuntimeError('HF_TOKEN is required for exact page-bucket metadata and deletion')
-        if args.command == 'plan':
-            if not args.paths or args.expected_sha256 or args.confirm_external_writers_stopped:
-                raise ValueError('plan requires --paths and no apply-only options')
-            paths = validate_paths(json.loads(args.paths.read_text(encoding='utf-8')))
-            value = None
-        else:
-            if args.paths or not args.expected_sha256:
-                raise ValueError('apply requires --expected-sha256 and no --paths')
-            value = json.loads(args.plan.read_text(encoding='utf-8'))
-            check_plan(value, args.expected_sha256)
-            if not args.confirm_external_writers_stopped:
-                raise ValueError('external writers must be independently stopped')
+        paths, value = _read_delete_request(args)
         # Its workflow identity alone does not create a safe window.
         assert_workflow_context(WORKFLOW)
         fence = GitHubProducerFence()
         fence.check()
-        if args.storage == 's3':
-            try:
-                from .reader_gc_store import CollectionStore
-            except ImportError:
-                from reader_gc_store import CollectionStore
-            store = CollectionStore()
-            api = store.writer.api
-        else:
-            store = HubBucketStore()
-            api = store.api
+        store, api = _delete_store(args.storage)
         deadline = time.monotonic() + args.deadline_minutes * 60 if args.deadline_minutes else None
         reference = graph.ReferenceGraph(store, workers=8, deadline=deadline)
         report = reference.build()

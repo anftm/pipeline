@@ -89,62 +89,79 @@ def correction_from_event():
     raise RuntimeError("type REVERT or comment /proofread-revert <id> CONFIRM")
 
 
-def main():
+def _require_tokens():
     archive_token = os.environ.get("GH_PAT", "")
     tracker_token = os.environ.get("TRACKER_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
     if not archive_token or not tracker_token:
         raise RuntimeError("GH_PAT and TRACKER_TOKEN are required")
-    correction_id, actor, event_issue = correction_from_event()
-    if not correction_id:
-        return
-    if not authorized(tracker_token, actor):
-        raise RuntimeError(f"{actor or 'commenter'} is not authorized to revert proofreading")
+    return archive_token, tracker_token
+
+
+def _find_merge_notification(tracker_token, correction_id, event_issue):
     issue = find_log(tracker_token)
     if event_issue and event_issue != int(issue.get("number") or 0):
         raise RuntimeError("revert command must be posted on the auto-merge log Issue")
     comments = all_comments(tracker_token, issue["number"])
     marker = AUTO_MARKER.format(correction_id=correction_id)
-    notification = next((comment.get("body", "") for comment in comments if marker in str(comment.get("body") or "")), None)
+    notification = next((comment.get("body", "") for comment in comments
+                         if marker in str(comment.get("body") or "")), None)
     if notification is None:
         raise RuntimeError("automatic merge notification was not found")
     pulls = PR_RE.findall(notification)
     if not pulls:
         raise RuntimeError("automatic merge notification contains no revertable PR")
-    output = []
-    for repo, raw_number, url in pulls:
-        number = int(raw_number)
-        item_marker = REVERT_MARKER.format(correction_id=correction_id, repo=repo, number=number)
-        if any(item_marker in str(comment.get("body") or "") for comment in comments):
-            output.append(f"{repo}#{number}: already requested")
-            continue
-        status, pull = api_request(archive_token, "GET", f"{repo_path(repo)}/pulls/{number}")
-        if status != 200 or not pull.get("merged"):
-            raise RuntimeError(f"{repo}#{number} is no longer a merged PR")
-        revert = existing_revert(archive_token, repo, number)
-        status = 201 if revert else 0
-        if not revert:
-            status, revert = api_request(archive_token, "POST", f"{repo_path(repo)}/pulls/{number}/revert")
-        if status not in (201, 202):
-            body = f"{item_marker}\n撤回 PR 创建失败：{repo}#{number} HTTP {status}。请人工处理。"
-            response_or_fail(tracker_token, "POST", f"{full_repo_path(TRACKER_REPOSITORY)}/issues/{issue['number']}/comments", (201,), {"body": body})
-            continue
-        revert_url = revert.get("html_url", "unknown")
-        merge_status, _ = api_request(
-            archive_token, "PUT", f"{repo_path(repo)}/pulls/{revert.get('number')}/merge", {"merge_method": "merge"}
-        )
-        if merge_status != 200:
-            body = (
-                f"{item_marker}\n撤回 PR [{revert_url}]({revert_url}) 已创建但自动合并失败"
-                f"（HTTP {merge_status}）。请人工合并。"
-            )
-            response_or_fail(tracker_token, "POST", f"{full_repo_path(TRACKER_REPOSITORY)}/issues/{issue['number']}/comments", (201,), {"body": body})
-            continue
+    return issue, comments, pulls
+
+
+def _revert_pull(archive_token, tracker_token, issue, comments, correction_id,
+                 repo, raw_number, url, output):
+    number = int(raw_number)
+    item_marker = REVERT_MARKER.format(correction_id=correction_id, repo=repo, number=number)
+    if any(item_marker in str(comment.get("body") or "") for comment in comments):
+        output.append(f"{repo}#{number}: already requested")
+        return
+    status, pull = api_request(archive_token, "GET", f"{repo_path(repo)}/pulls/{number}")
+    if status != 200 or not pull.get("merged"):
+        raise RuntimeError(f"{repo}#{number} is no longer a merged PR")
+    revert = existing_revert(archive_token, repo, number)
+    status = 201 if revert else 0
+    if not revert:
+        status, revert = api_request(archive_token, "POST", f"{repo_path(repo)}/pulls/{number}/revert")
+    if status not in (201, 202):
+        body = f"{item_marker}\n撤回 PR 创建失败：{repo}#{number} HTTP {status}。请人工处理。"
+        response_or_fail(tracker_token, "POST", f"{full_repo_path(TRACKER_REPOSITORY)}/issues/{issue['number']}/comments", (201,), {"body": body})
+        return
+    revert_url = revert.get("html_url", "unknown")
+    merge_status, _ = api_request(
+        archive_token, "PUT", f"{repo_path(repo)}/pulls/{revert.get('number')}/merge", {"merge_method": "merge"}
+    )
+    if merge_status != 200:
         body = (
-            f"{item_marker}\n已为原 PR [{repo}#{number}]({url}) 创建并自动合并撤回 PR "
-            f"[{revert_url}]({revert_url})。"
+            f"{item_marker}\n撤回 PR [{revert_url}]({revert_url}) 已创建但自动合并失败"
+            f"（HTTP {merge_status}）。请人工合并。"
         )
         response_or_fail(tracker_token, "POST", f"{full_repo_path(TRACKER_REPOSITORY)}/issues/{issue['number']}/comments", (201,), {"body": body})
-        output.append(f"{repo}#{number}: revert PR created and merged")
+        return
+    body = (
+        f"{item_marker}\n已为原 PR [{repo}#{number}]({url}) 创建并自动合并撤回 PR "
+        f"[{revert_url}]({revert_url})。"
+    )
+    response_or_fail(tracker_token, "POST", f"{full_repo_path(TRACKER_REPOSITORY)}/issues/{issue['number']}/comments", (201,), {"body": body})
+    output.append(f"{repo}#{number}: revert PR created and merged")
+
+
+def main():
+    archive_token, tracker_token = _require_tokens()
+    correction_id, actor, event_issue = correction_from_event()
+    if not correction_id:
+        return
+    if not authorized(tracker_token, actor):
+        raise RuntimeError(f"{actor or 'commenter'} is not authorized to revert proofreading")
+    issue, comments, pulls = _find_merge_notification(tracker_token, correction_id, event_issue)
+    output = []
+    for repo, raw_number, url in pulls:
+        _revert_pull(archive_token, tracker_token, issue, comments, correction_id,
+                     repo, raw_number, url, output)
     print(json.dumps({"correction_id": correction_id, "results": output}, ensure_ascii=False))
 
 

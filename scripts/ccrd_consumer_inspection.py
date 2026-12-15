@@ -27,6 +27,24 @@ def get_bytes(url, limit):
     return raw
 
 
+def _valid_loaded_sources(loaded):
+    return (isinstance(loaded, list)
+            and all(isinstance(item, str) for item in loaded)
+            and set(loaded) == SOURCES and len(loaded) == len(SOURCES))
+
+
+def _valid_status_bucket(bucket, expected_generation):
+    return (isinstance(bucket, dict) and bucket.get('state') == 'ready'
+            and bucket.get('generation') == expected_generation
+            and bucket.get('pointer_error') is None)
+
+
+def _valid_status_payload(value, loaded, bucket, expected_generation):
+    return (value.get('ready') is True and value.get('state') == 'ready'
+            and _valid_loaded_sources(loaded) and value.get('building_sources') == []
+            and _valid_status_bucket(bucket, expected_generation))
+
+
 def status(raw, expected_generation):
     try:
         value = json.loads(raw)
@@ -36,12 +54,7 @@ def status(raw, expected_generation):
         raise TypeError('invalid CCRD consumer status')
     bucket = value.get('bucket')
     loaded = value.get('loaded_sources')
-    building = value.get('building_sources')
-    if (value.get('ready') is not True or value.get('state') != 'ready'
-            or not isinstance(loaded, list) or any(not isinstance(item, str) for item in loaded)
-            or set(loaded) != SOURCES or len(loaded) != len(SOURCES)
-            or building != [] or not isinstance(bucket, dict) or bucket.get('state') != 'ready'
-            or bucket.get('generation') != expected_generation or bucket.get('pointer_error') is not None):
+    if not _valid_status_payload(value, loaded, bucket, expected_generation):
         raise ValueError('CCRD consumer has not reported the expected ready four-source generation')
     return {'generation': bucket['generation'], 'loaded_sources': sorted(loaded),
             'base_metadata_sha256': bucket.get('base_metadata_sha256'), 'ready': True}

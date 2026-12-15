@@ -38,6 +38,29 @@ def _conflict(error):
         '409', '412', 'ConditionalRequestConflict', 'PreconditionFailed'}
 
 
+def _snapshot_type(raw, snapshot):
+    if hashlib.sha256(raw).hexdigest() != snapshot[1]:
+        raise ValueError('immutable snapshot content address mismatch')
+    audit.decode_sidecar(raw)
+    return 'application/gzip'
+
+
+def _json_type(raw, catalog, intent):
+    value = json.loads(raw)
+    if not isinstance(value, dict) or publication.encode(value) != raw:
+        raise ValueError('immutable history JSON requires canonical encoded bytes')
+    if catalog:
+        publication.validate_catalog(value)
+        if value['generation'] != catalog[2]:
+            raise ValueError('immutable catalog generation mismatch')
+        # A successor of a successor retains the original rollback
+        # target, which need not equal the old-generation path segment.
+        publication.text.sha(value.get('rollback_target'))
+    elif hashlib.sha256(raw).hexdigest() != intent[1]:
+        raise ValueError('immutable intent content address mismatch')
+    return 'application/json'
+
+
 class ConditionalPageHistoryStore:
     """Expose Hub reads and only the history publisher's conditional writes."""
 
@@ -126,24 +149,9 @@ class ConditionalPageHistoryStore:
         catalog = re.fullmatch(re.escape(PREFIX) + r'([0-9a-f]{64})/([0-9a-f]{64})/catalog\.json', path)
         intent = re.fullmatch(re.escape(INTENTS) + r'([0-9a-f]{64})\.json', path)
         if snapshot:
-            if hashlib.sha256(raw).hexdigest() != snapshot[1]:
-                raise ValueError('immutable snapshot content address mismatch')
-            audit.decode_sidecar(raw)
-            return 'application/gzip'
+            return _snapshot_type(raw, snapshot)
         if catalog or intent:
-            value = json.loads(raw)
-            if not isinstance(value, dict) or publication.encode(value) != raw:
-                raise ValueError('immutable history JSON requires canonical encoded bytes')
-            if catalog:
-                publication.validate_catalog(value)
-                if value['generation'] != catalog[2]:
-                    raise ValueError('immutable catalog generation mismatch')
-                # A successor of a successor retains the original rollback
-                # target, which need not equal the old-generation path segment.
-                publication.text.sha(value.get('rollback_target'))
-            elif hashlib.sha256(raw).hexdigest() != intent[1]:
-                raise ValueError('immutable intent content address mismatch')
-            return 'application/json'
+            return _json_type(raw, catalog, intent)
         raise ValueError('immutable history publication outside allowlist')
 
     def immutable_put(self, bucket, path, raw):

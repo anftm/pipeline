@@ -61,28 +61,40 @@ def _member(current, path):
     return member
 
 
-def _intent(value):
+def _validate_intent_envelope(value):
     fields={'version','kind','operation','stage_record_sha256','stage_intent_sha256','member_sha256','member'}
     if (not isinstance(value,dict) or set(value)!=fields or type(value.get('version')) is not int
             or value['version']!=1 or value['kind']!='reader-epub-member-intent'):
         raise ValueError('invalid EPUB member intent')
-    stage._operation(value['operation'])
-    for name in ('stage_record_sha256','stage_intent_sha256','member_sha256'):stage._sha(value[name])
-    member=value['member']
+
+
+def _validate_member_identity(member):
     if (not isinstance(member,dict) or set(member)!={'kind','path','root','relative','sha256','bytes','source_number'}
             or member['kind'] not in {'protection','object'} or not isinstance(member['path'],str)
             or type(member['source_number']) is not int or not 0<=member['source_number']<=2):
         raise ValueError('invalid EPUB member identity')
-    stage._sha(member['sha256'])
-    if type(member['bytes']) is not int or not 0<member['bytes']<=immutable.MAX_OBJECT_BYTES:
-        raise ValueError('invalid EPUB member length')
-    immutable._root(member['root'])
+
+
+def _validate_member_kind(member):
     if member['kind']=='protection':
         if (member['relative'] is not None or member['bytes']>protection.MAX_RECORD
                 or not protection.PROTECTION.fullmatch(member['path'])):
             raise ValueError('invalid EPUB protection identity')
     elif immutable._key(member['root'],member['relative'])!=member['path']:
         raise ValueError('invalid EPUB object identity')
+
+
+def _intent(value):
+    _validate_intent_envelope(value)
+    stage._operation(value['operation'])
+    for name in ('stage_record_sha256','stage_intent_sha256','member_sha256'):stage._sha(value[name])
+    member=value['member']
+    _validate_member_identity(member)
+    stage._sha(member['sha256'])
+    if type(member['bytes']) is not int or not 0<member['bytes']<=immutable.MAX_OBJECT_BYTES:
+        raise ValueError('invalid EPUB member length')
+    immutable._root(member['root'])
+    _validate_member_kind(member)
     if _hash(search_snapshot.canonical(member))!=value['member_sha256']:
         raise ValueError('EPUB member digest differs')
     return value
@@ -97,25 +109,46 @@ def _head(value):
     return value
 
 
-def _record(value):
+def _validate_record_envelope(value):
     fields={'version','kind','operation','member_sha256','sequence','state','prior','intent_sha256','claim_id','observed_sha256','observed_bytes'}
     if (not isinstance(value,dict) or set(value)!=fields or type(value.get('version')) is not int
             or value['version']!=1 or value['kind']!='reader-epub-member-record'
             or type(value.get('sequence')) is not int or value['sequence'] not in (0,1,2)
             or value.get('state')!={0:'prepared',1:'claimed',2:'observed'}[value['sequence']]):
         raise ValueError('invalid EPUB member journal record')
-    stage._operation(value['operation']);stage._sha(value['member_sha256']);stage._sha(value['intent_sha256'])
+
+
+def _validate_prepared_record(value):
+    if any(value[field] is not None for field in ('prior','claim_id','observed_sha256','observed_bytes')):
+        raise ValueError('prepared EPUB member has successor data')
+
+
+def _validate_claimed_record(value):
+    if value['observed_sha256'] is not None or value['observed_bytes'] is not None:
+        raise ValueError('claimed EPUB member already has an observation')
+
+
+def _validate_observed_record(value):
+    stage._sha(value['observed_sha256'])
+    if type(value['observed_bytes']) is not int or value['observed_bytes']<=0:
+        raise ValueError('invalid EPUB member observed length')
+
+
+def _validate_record_sequence(value):
     if value['sequence']==0:
-        if any(value[field] is not None for field in ('prior','claim_id','observed_sha256','observed_bytes')):
-            raise ValueError('prepared EPUB member has successor data')
-    else:
-        stage._sha(value['prior']);stage._operation(value['claim_id'])
-        if value['sequence']==1 and (value['observed_sha256'] is not None or value['observed_bytes'] is not None):
-            raise ValueError('claimed EPUB member already has an observation')
-        if value['sequence']==2:
-            stage._sha(value['observed_sha256'])
-            if type(value['observed_bytes']) is not int or value['observed_bytes']<=0:
-                raise ValueError('invalid EPUB member observed length')
+        _validate_prepared_record(value)
+        return
+    stage._sha(value['prior']);stage._operation(value['claim_id'])
+    if value['sequence']==1:
+        _validate_claimed_record(value)
+    if value['sequence']==2:
+        _validate_observed_record(value)
+
+
+def _record(value):
+    _validate_record_envelope(value)
+    stage._operation(value['operation']);stage._sha(value['member_sha256']);stage._sha(value['intent_sha256'])
+    _validate_record_sequence(value)
     return value
 
 
@@ -141,26 +174,46 @@ def _named(store, operation, member_sha, kind, digest):
     return stage._canonical(raw,MAX_MEMBER_INTENT if kind=='intents' else MAX)
 
 
-def load(store,operation,member_sha):
+def _load_head(store,operation,member_sha):
     raw,etag=store.read_head(key(operation,member_sha,'head'))
     if raw is None:
         if etag is not None:raise ValueError('missing EPUB member head has an ETag')
         return None
     stage.strong_etag(etag);head=_head(stage._canonical(raw,MAX))
     if head['operation']!=operation or head['member_sha256']!=member_sha:raise ValueError('EPUB member head identity differs')
+    return raw,etag,head
+
+
+def _load_record_and_intent(store,operation,member_sha,head):
     record=_record(_named(store,operation,member_sha,'records',head['record']))
     if record['operation']!=operation or record['member_sha256']!=member_sha or record['sequence']!=head['sequence']:
         raise ValueError('EPUB member head record differs')
     intent=_intent(_named(store,operation,member_sha,'intents',record['intent_sha256']))
     if intent['operation']!=operation or intent['member_sha256']!=member_sha:raise ValueError('EPUB member intent differs')
+    return record,intent
+
+
+def _verify_record_history(store,operation,member_sha,record):
     prior=record
     while prior['prior'] is not None:
         previous=_record(_named(store,operation,member_sha,'records',prior['prior']))
         _transition(previous,prior,prior['prior']);prior=previous
     if prior['sequence']!=0:raise ValueError('EPUB member history is incomplete')
+
+
+def _verify_observed_intent(record,intent):
     if record['state']=='observed' and (record['observed_sha256']!=intent['member']['sha256']
                                       or record['observed_bytes']!=intent['member']['bytes']):
         raise ValueError('EPUB member observation differs from intent')
+
+
+def load(store,operation,member_sha):
+    loaded=_load_head(store,operation,member_sha)
+    if loaded is None:return None
+    raw,etag,head=loaded
+    record,intent=_load_record_and_intent(store,operation,member_sha,head)
+    _verify_record_history(store,operation,member_sha,record)
+    _verify_observed_intent(record,intent)
     return Current(head,raw,etag,record,intent)
 
 
@@ -291,32 +344,41 @@ def reconcile(store,stage_store,stage_current,member_sha,*,protections,objects,r
     return _record_observation(store,current,observed)
 
 
-def finalize(store,stage_store,stage_current,*,protections,objects,revalidate):
-    """Observe every claimed member before advancing only the stage journal."""
-    _active_stage(stage_store,stage_current)
-    plan=stage_current.intent['plan'];preview=stage_current.intent['preview']
-    revalidate(plan,preview);_verify_protections(stage_current,protections)
-    outcomes=[];members=[]
+def _staging_members(stage_current,preview):
+    members=[]
     for action in preview['actions']:
         members.append(_member(stage_current,action['protection_path']))
     for action in preview['actions']:
         members.extend(_member(stage_current,item['remote']) for item in action['files'])
     if len(members)>36_003:raise ValueError('EPUB member staging exceeds bounds')
+    return members
+
+
+def _verify_staging_member(store,stage_current,plan,member,*,protections,objects,missing_message,changed_message):
+    member_sha=_hash(search_snapshot.canonical(member));current=load(store,plan['operation'],member_sha)
+    if current is None or current.record['state']!='observed':
+        raise ValueError(missing_message)
+    _bind(stage_current,current)
+    if _observe(member,protections=protections,objects=objects)!={'sha256':member['sha256'],'bytes':member['bytes']}:
+        raise ValueError(changed_message)
+
+
+def finalize(store,stage_store,stage_current,*,protections,objects,revalidate):
+    """Observe every claimed member before advancing only the stage journal."""
+    _active_stage(stage_store,stage_current)
+    plan=stage_current.intent['plan'];preview=stage_current.intent['preview']
+    revalidate(plan,preview);_verify_protections(stage_current,protections)
+    members=_staging_members(stage_current,preview);outcomes=[]
     for member in members:
-        member_sha=_hash(search_snapshot.canonical(member));current=load(store,plan['operation'],member_sha)
-        if current is None or current.record['state']!='observed':
-            raise ValueError('EPUB member is not fully observed')
-        _bind(stage_current,current)
-        if _observe(member,protections=protections,objects=objects)!={'sha256':member['sha256'],'bytes':member['bytes']}:
-            raise ValueError('EPUB member changed before staging acceptance')
+        _verify_staging_member(store,stage_current,plan,member,protections=protections,objects=objects,
+            missing_message='EPUB member is not fully observed',
+            changed_message='EPUB member changed before staging acceptance')
         outcomes.append({'kind':member['kind'],'path':member['path'],'status':'already-present'})
     revalidate(plan,preview);_active_stage(stage_store,stage_current);_verify_protections(stage_current,protections)
     for member in members:
-        current=load(store,plan['operation'],_hash(search_snapshot.canonical(member)))
-        if current is None or current.record['state']!='observed':raise ValueError('EPUB member journal changed before staging acceptance')
-        _bind(stage_current,current)
-        if _observe(member,protections=protections,objects=objects)!={'sha256':member['sha256'],'bytes':member['bytes']}:
-            raise ValueError('EPUB member changed during staging acceptance')
+        _verify_staging_member(store,stage_current,plan,member,protections=protections,objects=objects,
+            missing_message='EPUB member journal changed before staging acceptance',
+            changed_message='EPUB member changed during staging acceptance')
     _active_stage(stage_store,stage_current)
     receipt={'version':1,'kind':'reader-epub-protected-staging','operation':plan['operation'],
              'plan_sha256':plan['plan_sha256'],'staging_sha256':preview['staging_sha256'],

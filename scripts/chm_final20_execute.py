@@ -42,6 +42,22 @@ class Uncertain(RuntimeError):
     """Mutation result unknown; reconcile exact keys before another attempt."""
 
 
+def _valid_delete_paths(paths, allowed):
+    return (isinstance(paths, list) and bool(paths) and len(paths) == len(set(paths))
+            and all(isinstance(path, str) for path in paths) and set(paths) <= allowed)
+
+
+def _valid_delete_response(response, paths):
+    meta = response.get('ResponseMetadata', {})
+    deleted = response.get('Deleted')
+    if (meta.get('HTTPStatusCode') != 200 or meta.get('RetryAttempts', 0) != 0
+            or response.get('Errors') or not isinstance(deleted, list)
+            or len(deleted) != len(paths)
+            or any(not isinstance(item, dict) for item in deleted)):
+        return False
+    return {item.get('Key') for item in deleted} == set(paths)
+
+
 class Store:
     def __init__(self, reader, bound, root):
         if (model.fixed_plan(bound['targets'], prior.PLAN_SHA, locked.ROOT_SHA) != bound
@@ -103,19 +119,14 @@ class Store:
         return True
 
     def delete_targets(self, paths):
-        if (not isinstance(paths, list) or not paths or len(paths) != len(set(paths))
-                or any(not isinstance(p, str) for p in paths) or not set(paths) <= self.allowed):
+        if not _valid_delete_paths(paths, self.allowed):
             raise ValueError('final CHM deletion exceeds exact 20 paths')
         try:
             response = self.client.delete_objects(Bucket='reader-assets-v2',
                 Delete={'Objects': [{'Key': path} for path in paths], 'Quiet': False})
         except Exception as error:
             raise Uncertain('target delete response unknown; reconcile pending paths') from error
-        meta, deleted = response.get('ResponseMetadata', {}), response.get('Deleted')
-        if (meta.get('HTTPStatusCode') != 200 or meta.get('RetryAttempts', 0) != 0 or response.get('Errors')
-                or not isinstance(deleted, list) or len(deleted) != len(paths)
-                or any(not isinstance(item, dict) for item in deleted)
-                or {item.get('Key') for item in deleted} != set(paths)):
+        if not _valid_delete_response(response, paths):
             raise Uncertain('target delete response partial or ambiguous; reconcile')
 
     def delete_root(self):
@@ -188,22 +199,25 @@ def next_event(bound, head, state):
                           parent=common.digest(head), nonce=secrets.token_hex(16))
 
 
-def execute(reader, backend, fence, targets, root):
-    controls(reader, fence)
+def _read_root(reader, root):
     try:
-        actual_root = reader.read_bytes(preflight.chm.ASSETS, root['path'])
+        return reader.read_bytes(preflight.chm.ASSETS, root['path'])
     except FileNotFoundError:
-        actual_root = None
+        return None
+
+
+def _initialize_cursor(reader, backend, root):
+    actual_root = _read_root(reader, root)
     cursor = model.Cursor(backend, backend.bound)
     if actual_root is not None and actual_root != root['raw']:
         raise ValueError('operator protection root differs')
     if actual_root is None and not backend.names():
         raise ValueError('operator root missing before final transaction')
     head = cursor.initialize()
-    paths = [row['path'] for row in targets]
-    state = head['state']
-    if actual_root is None and not (state['root_pending'] or state['complete']):
-        raise ValueError('operator root missing before recorded cleanup intent')
+    return actual_root, cursor, head
+
+
+def _ensure_target_intent(cursor, backend, reader, fence, targets, paths, head, state):
     controls(reader, fence)
     status = observe(reader, targets, state)
     if state['pending'] is None and state['receipt'] is None:
@@ -213,44 +227,70 @@ def execute(reader, backend, fence, targets, root):
         print(json.dumps({'stage': '20-target-intent-recorded', 'targets': len(paths)}), flush=True)
         controls(reader, fence)
         status = observe(reader, targets, state)
-    if state['pending'] is not None:
-        present = [path for path in paths if status[path] == 'present']
-        if present:
-            backend.delete_targets(present)
-            print(json.dumps({'stage': '20-target-delete-response', 'objects': len(present)}), flush=True)
-            controls(reader, fence)
-            status = observe(reader, targets, state)
-        if any(value != 'absent' for value in status.values()):
-            raise ValueError('not all final CHM EPUBs are absent')
-        after = next_event(backend.bound, head, {**state, 'pending': None, 'receipt': paths})
-        cursor.append(head, after)
-        head, state = after, after['state']
+    return head, state, status
+
+
+def _delete_pending_targets(cursor, backend, reader, fence, targets, paths, head, state, status):
+    if state['pending'] is None:
+        return head, state, status
+    present = [path for path in paths if status[path] == 'present']
+    if present:
+        backend.delete_targets(present)
+        print(json.dumps({'stage': '20-target-delete-response', 'objects': len(present)}), flush=True)
+        controls(reader, fence)
+        status = observe(reader, targets, state)
+    if any(value != 'absent' for value in status.values()):
+        raise ValueError('not all final CHM EPUBs are absent')
+    after = next_event(backend.bound, head, {**state, 'pending': None, 'receipt': paths})
+    cursor.append(head, after)
+    head, state = after, after['state']
+    return head, state, status
+
+
+def _remove_operator_root(backend, reader, root):
+    actual_root = _read_root(reader, root)
+    if actual_root is None:
+        return
+    if actual_root != root['raw']:
+        raise ValueError('operator protection root changed before cleanup')
+    backend.delete_root()
+    try:
+        reader.read_bytes(preflight.chm.ASSETS, root['path'])
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError('operator protection root still exists after removal')
+
+
+def _complete_root_cleanup(cursor, backend, reader, fence, targets, root, head, state):
+    if not state['root_pending']:
+        return head, state
+    _remove_operator_root(backend, reader, root)
+    controls(reader, fence)
+    observe(reader, targets, state)
+    after = next_event(backend.bound, head, {**state, 'root_pending': False, 'complete': True})
+    cursor.append(head, after)
+    return after, after['state']
+
+
+def execute(reader, backend, fence, targets, root):
+    controls(reader, fence)
+    actual_root, cursor, head = _initialize_cursor(reader, backend, root)
+    paths = [row['path'] for row in targets]
+    state = head['state']
+    if actual_root is None and not (state['root_pending'] or state['complete']):
+        raise ValueError('operator root missing before recorded cleanup intent')
+    head, state, status = _ensure_target_intent(cursor, backend, reader, fence, targets, paths,
+                                                head, state)
+    head, state, status = _delete_pending_targets(cursor, backend, reader, fence, targets, paths,
+                                                  head, state, status)
     controls(reader, fence)
     observe(reader, targets, state)
     if not state['root_pending'] and not state['complete']:
         after = next_event(backend.bound, head, {**state, 'root_pending': True})
         cursor.append(head, after)
         head, state = after, after['state']
-    if state['root_pending']:
-        try:
-            actual_root = reader.read_bytes(preflight.chm.ASSETS, root['path'])
-        except FileNotFoundError:
-            actual_root = None
-        if actual_root is not None:
-            if actual_root != root['raw']:
-                raise ValueError('operator protection root changed before cleanup')
-            backend.delete_root()
-            try:
-                reader.read_bytes(preflight.chm.ASSETS, root['path'])
-            except FileNotFoundError:
-                pass
-            else:
-                raise ValueError('operator protection root still exists after removal')
-        controls(reader, fence)
-        observe(reader, targets, state)
-        after = next_event(backend.bound, head, {**state, 'root_pending': False, 'complete': True})
-        cursor.append(head, after)
-        head, state = after, after['state']
+    head, state = _complete_root_cleanup(cursor, backend, reader, fence, targets, root, head, state)
     # A completed cursor is also independently rechecked on a later run.
     controls(reader, fence)
     observe(reader, targets, state)
