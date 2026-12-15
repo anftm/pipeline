@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from urllib.parse import quote
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -17,6 +18,14 @@ REVISION = NEW[MZDBL]
 ROOT = f'{fetch.API_DATASETS}/{MZDBL}/tree/{REVISION}'
 FIRST = f'{ROOT}?recursive=false&limit=1000'
 NEXT = f'{ROOT}?cursor=next&recursive=false&limit=1000'
+
+
+def dir_base(directory):
+    return f'{ROOT}/{quote(directory, safe="/")}'
+
+
+def dir_first(directory):
+    return f'{dir_base(directory)}?recursive=false&limit=1000'
 
 
 def tree_file(path, size=123):
@@ -113,6 +122,58 @@ class SourceAdditionsTests(unittest.TestCase):
         request.assert_called_once()
         self.assertEqual(request.call_args.args[0].full_url, FIRST)
 
+    def test_tree_reads_nested_categories_with_pagination_and_folders(self):
+        category = '故事'
+        category_url = dir_first(category)
+        category_next = f"{dir_base(category).replace('%E6', '%e6')}?cursor=next&recursive=false&limit=1000&expand=false"
+        pages = {
+            FIRST: ([{'type': 'directory', 'path': '故事'},
+                     {'type': 'directory', 'path': '毛泽东著作'},
+                     tree_file('README.md'), tree_file('pdf-in-root.pdf')], ''),
+            category_url: ([{'type': 'directory', 'path': '故事/书目'},
+                            tree_file(f'{category}/Book.PDF'), tree_file(f'{category}/First.md', 11)], category_next),
+            category_next: ([tree_file(f'{category}/Second.markdown', 22),
+                             tree_file(f'{category}/Index.md', 33)], ''),
+            dir_first('毛泽东著作/文献'): ([{'type': 'directory', 'path': '毛泽东著作/文献/existing-subdir'},
+                                            tree_file('毛泽东著作/文献/Document.md', 44)], ''),
+            dir_first('毛泽东著作/汇编'): ([tree_file('毛泽东著作/汇编/Collection.md', 55)], ''),
+        }
+        with patch.object(fetch, 'http_get_json_page', side_effect=lambda url, _: pages[url]) as get:
+            records = fetch.mzdbl_records(REVISION, '')
+        self.assertEqual([(r['File'], r['Extension'], r['Folder'], r['Size']) for r in records], [
+            ('First', 'md', ['故事'], 11),
+            ('Second', 'markdown', ['故事'], 22),
+            ('Index', 'md', ['故事'], 33),
+            ('Document', 'md', ['毛泽东著作', '文献'], 44),
+            ('Collection', 'md', ['毛泽东著作', '汇编'], 55),
+        ])
+        self.assertEqual([c.args[0] for c in get.call_args_list], [
+            FIRST, category_url, category_next,
+            dir_first('毛泽东著作/文献'), dir_first('毛泽东著作/汇编'),
+        ])
+        payload = fetch.encode_search_payload(records)
+        self.assertEqual(payload['fd'], [['故事'], ['毛泽东著作', '文献'], ['毛泽东著作', '汇编']])
+        self.assertEqual(fetch.build_relative_path(records[0]), '故事/First.md')
+
+    def test_nested_tree_fails_closed_on_bad_listing_or_pagination(self):
+        root = ([tree_file('README.md'), {'type': 'directory', 'path': '故事'}], '')
+        bad_entries = (
+            ({}, ''),
+            ([tree_file('故事/First.md')], 'https://example.invalid/tree?cursor=next'),
+            ([tree_file('故事/First.md')], f"{dir_base('故事')}?cursor=next&recursive=true&limit=1000"),
+            ([tree_file('故事/First.md'), tree_file('故事/First.md')], ''),
+            ([tree_file('故事/sub/Nested.md')], ''),
+            ([tree_file('其他/OutOfCategory.md')], ''),
+            ([tree_file('故事/First.md', -1)], ''),
+        )
+        for bad in bad_entries:
+            replies = {FIRST: root, dir_first('故事'): bad,
+                       dir_first('毛泽东著作/文献'): ([], ''),
+                       dir_first('毛泽东著作/汇编'): ([], '')}
+            with self.subTest(bad=bad), patch.object(
+                    fetch, 'http_get_json_page', side_effect=lambda url, _, r=replies: r[url]):
+                self.assertIsNone(fetch.mzdbl_records(REVISION, ''))
+
     def test_old_parent_builds_pinned_catalogues_and_flat_mzdbl_articles(self):
         with TemporaryDirectory() as d:
             out = Path(d)
@@ -155,7 +216,8 @@ class SourceAdditionsTests(unittest.TestCase):
                 self.assertFalse((out / 'search.json').exists())
                 text.assert_not_called()
                 sizes.assert_not_called()
-                with patch.object(fetch, 'http_get_json_page', return_value=([tree_file('README.md')], '')):
+                with patch.object(fetch, 'http_get_json_page', side_effect=lambda url, _: (
+                        [tree_file('README.md')], '') if url == FIRST else ([], '')):
                     with patch.object(fetch, 'http_get_text', side_effect=lambda url, token: (
                         '' if f'/datasets/{MZDBL}/' in url else catalogue(url, token)
                     )), patch.object(fetch, 'tree_records') as fallback:

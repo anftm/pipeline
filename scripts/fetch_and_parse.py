@@ -332,18 +332,20 @@ def http_get_json_page(url: str, token: str = "") -> tuple[object, str]:
     return data, match.group(1) if match else ""
 
 
-def mzdbl_records(revision: str, token: str) -> list[dict] | None:
-    """Read pinned root Markdown metadata, or return None on an incomplete read."""
-    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
-        return None
-    root = f"{API_DATASETS}/{MZDBL}/tree/{revision}"
-    url = f"{root}?recursive=false&limit=1000"
-    records, seen_pages, seen_paths = [], set(), set()
-    metadata = {"readme", "license", "notice", "changelog", "contributing", "code_of_conduct", "security"}
+MZDBL_LAYOUT_DIRS = ("故事", "毛泽东著作/文献", "毛泽东著作/汇编")
+
+
+def _mzdbl_listing(base_url: str, token: str, seen_pages: set[str]) -> list[dict] | None:
+    """Read one pinned non-recursive tree directory, following its pagination."""
+    url = f"{base_url}?recursive=false&limit=1000"
+    items = []
     while url:
         page_root, _, query = url.partition("?")
         query = urllib.parse.parse_qs(query)
-        if (page_root != root or url in seen_pages
+        page_url, base = urllib.parse.urlsplit(page_root), urllib.parse.urlsplit(base_url)
+        same_pinned_path = (page_url.scheme == base.scheme and page_url.netloc == base.netloc
+                            and urllib.parse.unquote(page_url.path) == urllib.parse.unquote(base.path))
+        if (not same_pinned_path or url in seen_pages
                 or query.get("recursive", ["false"]) != ["false"]):
             return None
         seen_pages.add(url)
@@ -354,21 +356,75 @@ def mzdbl_records(revision: str, token: str) -> list[dict] | None:
             if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
                     or item.get("type") not in ("file", "directory")):
                 return None
-            path = item["path"]
-            stem, _, extension = path.rpartition(".")
-            folded_stem = stem.casefold()
-            if (item.get("type") != "file" or not stem or "/" in path or path.startswith(".")
-                    or extension.lower() not in {"md", "markdown"}
-                    or folded_stem in metadata or folded_stem.startswith("readme.")):
-                continue
-            size = item.get("size")
-            if path in seen_paths or type(size) is not int or size < 0:
-                return None
-            seen_paths.add(path)
-            # Exact suffix casing is needed to reconstruct the HF download path.
-            records.append({"Repo": MZDBL, "File": stem, "Extension": extension, "Folder": [],
-                            "Size": size, "HasTxt": False})
+            items.append(item)
         url = urllib.parse.urljoin(url, next_url) if next_url else ""
+    return items
+
+
+def _mzdbl_records_from_items(items: list[dict], directory: str,
+                             seen_paths: set[str]) -> list[dict] | None:
+    records = []
+    metadata = {"readme", "license", "notice", "changelog", "contributing", "code_of_conduct", "security"}
+    prefix = f"{directory}/" if directory else ""
+    for item in items:
+        path = item["path"]
+        if directory:
+            if not path.startswith(prefix):
+                return None
+            relative = path[len(prefix):]
+            if not relative or "/" in relative:
+                return None
+            if item.get("type") != "file":
+                # Existing PDF/CHM subdirectories remain beside the mapped Markdown.
+                continue
+        else:
+            relative = path
+            if item.get("type") != "file":
+                continue
+            if "/" in relative:
+                continue
+        if not relative or relative.startswith("."):
+            continue
+        stem, dot, extension = relative.rpartition(".")
+        folded_stem = stem.casefold()
+        if (not dot or not stem or extension.lower() not in {"md", "markdown"}
+                or folded_stem in metadata or folded_stem.startswith("readme.")):
+            continue
+        size = item.get("size")
+        if path in seen_paths or type(size) is not int or size < 0:
+            return None
+        seen_paths.add(path)
+        # Exact suffix casing is needed to reconstruct the HF download path.
+        records.append({"Repo": MZDBL, "File": stem, "Extension": extension,
+                        "Folder": directory.split("/") if directory else [],
+                        "Size": size, "HasTxt": False})
+    return records
+
+
+def mzdbl_records(revision: str, token: str) -> list[dict] | None:
+    """Read pinned Markdown metadata from either flat root or nested categories."""
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        return None
+    root = f"{API_DATASETS}/{MZDBL}/tree/{revision}"
+    seen_pages, seen_paths = set(), set()
+    root_items = _mzdbl_listing(root, token, seen_pages)
+    if root_items is None:
+        return None
+    root_records = _mzdbl_records_from_items(root_items, "", seen_paths)
+    if root_records is None:
+        return None
+    if root_records:
+        return root_records
+    records = []
+    for directory in MZDBL_LAYOUT_DIRS:
+        base_url = f"{root}/{urllib.parse.quote(directory, safe='/')}"
+        items = _mzdbl_listing(base_url, token, seen_pages)
+        if items is None:
+            return None
+        rows = _mzdbl_records_from_items(items, directory, seen_paths)
+        if rows is None:
+            return None
+        records.extend(rows)
     return records
 
 
@@ -698,7 +754,7 @@ def main():
     if MZDBL in new_state:
         articles = mzdbl_records(new_state[MZDBL], token)
         if articles is None:
-            print(f"❌ {MZDBL} pinned root tree is unreadable or incomplete")
+            print(f"❌ {MZDBL} pinned tree is unreadable or incomplete")
             write_action_output("data_changed", "false")
             return 1
 
