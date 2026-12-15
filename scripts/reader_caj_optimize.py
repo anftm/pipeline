@@ -45,7 +45,7 @@ def _validate_previous_pdf(previous):
     publication.v3.resource(previous)
     if (previous["bucket"] != shared.PDF_PAGES_BUCKET or previous["role"] != "runtime"
             or not PUBLIC_OBJECT.fullmatch(previous["path"])
-            or previous["bytes"] > 512 * 1024 * 1024):
+            or previous["bytes"] > 1024 * 1024 * 1024):
         raise ValueError("optimization requires an exact existing derived PDF")
 
 
@@ -129,8 +129,8 @@ def build(spec, raw, workspace, optimize=None):
     if optimize is None:
         optimize = _default_optimize
     optimized, verification = optimize(raw, workspace)
-    if len(optimized) >= len(raw):
-        raise ValueError("optimization did not reduce PDF size")
+    if len(optimized) >= len(raw) or len(optimized) > 512 * 1024 * 1024:
+        raise ValueError("optimization did not reduce PDF size within bounds")
     if "optimized_sha256" in spec and (
             len(optimized) != spec["optimized_bytes"] or digest(optimized) != spec["optimized_sha256"]):
         raise ValueError("rebuilt optimization differs from the accepted candidate")
