@@ -22,11 +22,11 @@ SEARCH_TEXT_PROFILE = "dom-text-v1"
 
 try:
     from .convert_reader_assets import sanitize_css, sanitize_html, sanitize_xml_document
-    from .ebook_toc_evidence import repair_volume_targets
+    from .ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from .reader_assets import canonical_json, validate_chapter_manifest
 except ImportError:
     from convert_reader_assets import sanitize_css, sanitize_html, sanitize_xml_document
-    from ebook_toc_evidence import repair_volume_targets
+    from ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from reader_assets import canonical_json, validate_chapter_manifest
 
 
@@ -771,13 +771,15 @@ def _bundle_toc_entries(archive, opf_path, opf, manifest, names, document_paths,
 def _repair_toc_entries(toc_entries, records):
     # Keep a verified local navigation target ahead of heading heuristics.
     relocated = relocate_toc_entries(toc_entries, records)
-    confirmed = repair_volume_targets(
-        toc_entries, {record['source_path']: record['clean'] for record in records},
-        {record['source_path']: record['index'] for record in reversed(records)},
-        lambda path, href: _zip_path(posixpath.dirname(path), href),
-    )
-    return [fallback if exact is original else dict(exact, verified_target=True)
-            for original, exact, fallback in zip(toc_entries, confirmed, relocated, strict=True)]
+    documents = {record['source_path']: record['clean'] for record in records}
+    order = {record['source_path']: record['index'] for record in reversed(records)}
+    resolve = lambda path, href: _zip_path(posixpath.dirname(path), href)
+    confirmed = repair_volume_targets(toc_entries, documents, order, resolve)
+    repaired = [fallback if exact is original else dict(exact, verified_target=True)
+                for original, exact, fallback in zip(toc_entries, confirmed, relocated, strict=True)]
+    # An explicit in-book contents page is stronger evidence than a legacy
+    # NCX that lost its fragment or still points at a page-break anchor.
+    return repair_inline_navigation_targets(repaired, documents, order, resolve)
 
 
 def _cached_resource_bytes(archive, resource, resource_usage, cache):

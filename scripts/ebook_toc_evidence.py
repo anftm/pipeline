@@ -140,3 +140,92 @@ def repair_volume_targets(entries, documents, spine_order, resolve):
         if alias:
             repaired[i + 1] = dict(entries[i + 1], source_path=target, fragment=fragment)
     return repaired
+
+
+def repair_inline_navigation_targets(entries, documents, spine_order, resolve):
+    """Use explicit in-book contents links to fill missing or stale anchors.
+
+    A document only qualifies as contents evidence when at least two distinct
+    TOC labels have exact-text links to unique anchors in the readable spine.
+    This avoids treating incidental body links or footnote links as navigation.
+    A label must be unique in the sidebar TOC, and the new target must exist at
+    a unique anchor in a readable spine document. Existing verified targets are
+    preserved.
+    """
+    if not entries:
+        return entries
+    titles = Counter(_label(entry.get('title', '')) for entry in entries)
+    wanted = {label for label, count in titles.items() if label and count == 1}
+    if len(wanted) < 2:
+        return entries
+
+    roots, anchors = {}, {}
+
+    def parsed(path):
+        if path not in roots:
+            try:
+                roots[path] = ET.fromstring(documents.get(path, ''))
+            except ET.ParseError:
+                roots[path] = None
+        return roots[path]
+
+    def anchor_counts(path):
+        if path not in anchors:
+            root = parsed(path)
+            anchors[path] = Counter(
+                value for node in (() if root is None else root.iter())
+                for value in {node.get('id'), node.get('name')} if value)
+        return anchors[path]
+
+    def usable(path, fragment):
+        return (path in spine_order and path in documents and bool(fragment)
+                and anchor_counts(path)[fragment] == 1)
+
+    links_by_label = defaultdict(set)
+    for path in spine_order:
+        root = parsed(path)
+        if root is None:
+            continue
+        page = defaultdict(set)
+        for node in root.iter():
+            if _tag(node) != 'a' or not node.get('href'):
+                continue
+            href = node.get('href')
+            try:
+                parts = urlsplit(href)
+                if parts.scheme or parts.netloc or parts.query:
+                    continue
+                if not parts.fragment:
+                    continue
+                target = resolve(path, href) if parts.path else path
+                fragment = unquote(parts.fragment)
+            except (TypeError, ValueError):
+                continue
+            label = _label(''.join(node.itertext()))
+            if label not in wanted or not usable(target, fragment):
+                continue
+            page[label].add((target, fragment))
+        # A single link can be ordinary prose cross-reference. Require an
+        # actual contents page with multiple distinct TOC destinations.
+        if len(page) < 2:
+            continue
+        for label, targets in page.items():
+            if len(targets) == 1:
+                links_by_label[label].update(targets)
+
+    repaired = list(entries)
+    for index, entry in enumerate(entries):
+        if entry.get('verified_target'):
+            continue
+        label = _label(entry.get('title', ''))
+        targets = links_by_label.get(label, ())
+        if len(targets) != 1:
+            continue
+        target_path, fragment = next(iter(targets))
+        if not usable(target_path, fragment):
+            continue
+        current = (entry.get('source_path'), entry.get('fragment') or '')
+        if current == (target_path, fragment):
+            continue
+        repaired[index] = dict(entry, source_path=target_path, fragment=fragment, verified_target=True)
+    return repaired

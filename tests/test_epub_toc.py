@@ -437,5 +437,83 @@ class EpubTocTests(unittest.TestCase):
             self.assertFalse((bundle / "resources").exists())
 
 
+class InlineNavigationRepairTests(unittest.TestCase):
+    def test_inbook_contents_links_fill_missing_and_pagebreak_anchors(self):
+        from scripts.ebook_toc_evidence import repair_inline_navigation_targets
+        documents = {
+            'contents.xhtml': '<html:html xmlns:html="http://www.w3.org/1999/xhtml"><html:body>'
+                              '<html:a href="one.xhtml#later">One</html:a>'
+                              '<html:a href="two.xhtml#end">Two</html:a></html:body></html:html>',
+            'one.xhtml': '<html:html xmlns:html="http://www.w3.org/1999/xhtml"><html:body>'
+                         '<html:p id="page"/> <html:h2 id="later">One</html:h2></html:body></html:html>',
+            'two.xhtml': '<html:html xmlns:html="http://www.w3.org/1999/xhtml"><html:body>'
+                         '<html:h2 id="end">Two</html:h2></html:body></html:html>',
+        }
+        entries = [
+            dict(title='Contents', depth=0, source_path='contents.xhtml', fragment='directory'),
+            dict(title='One', depth=0, source_path='one.xhtml', fragment='page'),
+            dict(title='Two', depth=0, source_path='two.xhtml', fragment=''),
+        ]
+        order = {'contents.xhtml': 1, 'one.xhtml': 2, 'two.xhtml': 3}
+        repaired = repair_inline_navigation_targets(
+            entries, documents, order, lambda path, href: href.partition('#')[0])
+        self.assertEqual(repaired[1]['fragment'], 'later')
+        self.assertEqual(repaired[2]['fragment'], 'end')
+        self.assertEqual(repaired[0]['fragment'], 'directory')
+
+    def test_inline_navigation_skips_ambiguous_or_delegated_entries(self):
+        from scripts.ebook_toc_evidence import repair_inline_navigation_targets
+        documents = {
+            'contents.xhtml': '<html><body>'
+                              '<a href="one.xhtml#a">One</a><a href="one.xhtml#b">One</a>'
+                              '<a href="two.xhtml#end">Two</a></body></html>',
+            'one.xhtml': '<html><body><p id="a"/><p id="b"/></body></html>',
+            'two.xhtml': '<html><body><p id="end"/></body></html>',
+        }
+        entries = [
+            dict(title='Contents', depth=0, source_path='contents.xhtml', fragment=''),
+            dict(title='One', depth=0, source_path='one.xhtml', fragment=''),
+            dict(title='Two', depth=0, source_path='two.xhtml', fragment=''),
+        ]
+        order = {'contents.xhtml': 1, 'one.xhtml': 2, 'two.xhtml': 3}
+        repaired = repair_inline_navigation_targets(
+            entries, documents, order, lambda path, href: href.partition('#')[0])
+        self.assertEqual(repaired[1]['fragment'], '')
+        self.assertEqual(repaired[2]['fragment'], 'end')
+        verified = [dict(row) for row in entries]
+        verified[2]['verified_target'] = True
+        self.assertEqual(repair_inline_navigation_targets(
+            verified, documents, order, lambda path, href: href.partition('#')[0])[2]['fragment'], '')
+        repeated = [dict(row) for row in entries]
+        repeated.append(dict(title='One', depth=0, source_path='two.xhtml', fragment=''))
+        self.assertEqual(repair_inline_navigation_targets(
+            repeated, documents, order, lambda path, href: href.partition('#')[0])[1]['fragment'], '')
+
+    def test_build_bundle_uses_explicit_inbook_contents_target_over_lost_ncx_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); source = root / 'book.epub'
+            with zipfile.ZipFile(source, 'w') as archive:
+                archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="O/content.opf"/></rootfiles></container>')
+                archive.writestr('O/content.opf', '<package><manifest>'
+                                 '<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+                                 '<item id="contents" href="contents.xhtml" media-type="application/xhtml+xml"/>'
+                                 '<item id="one" href="one.xhtml" media-type="application/xhtml+xml"/>'
+                                 '<item id="two" href="two.xhtml" media-type="application/xhtml+xml"/>'
+                                 '</manifest><spine toc="toc"><itemref idref="contents"/><itemref idref="one"/><itemref idref="two"/></spine></package>')
+                archive.writestr('O/toc.ncx', '<ncx><navMap>'
+                                 '<navPoint><navLabel><text>Contents</text></navLabel><content src="contents.xhtml"/></navPoint>'
+                                 '<navPoint><navLabel><text>One</text></navLabel><content src="one.xhtml"/></navPoint>'
+                                 '<navPoint><navLabel><text>Two</text></navLabel><content src="two.xhtml"/></navPoint>'
+                                 '</navMap></ncx>')
+                archive.writestr('O/contents.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                                 '<a href="one.xhtml#later">One</a><a href="two.xhtml#end">Two</a></body></html>')
+                archive.writestr('O/one.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><body><p id="page"/><h2 id="later">One</h2></body></html>')
+                archive.writestr('O/two.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="end">Two</h2></body></html>')
+            result = epub_chapters.build_bundle(source, root / 'bundle')
+            by_title = {row['title']: row for row in result['toc']}
+            self.assertEqual(by_title['One']['fragment'], 'later')
+            self.assertEqual(by_title['Two']['fragment'], 'end')
+
+
 if __name__ == '__main__':
     unittest.main()
