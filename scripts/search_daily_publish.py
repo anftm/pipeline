@@ -60,12 +60,57 @@ WAIT_STAGES = space.WAIT_STAGES
 RESUME_SCOPE = 'claimed-space-apply-before-pages'
 
 
-def publish(*, generation, expected_parent, pages_revision, space_revision,
-            known_writers_coordinated, timeout_seconds, store, pointer_store, hub,
-            session, api, get=daily.bounded_get, revision=None, resume_transaction=None,
-            reviewed_space_successor=None, reviewed_space_test_path=None, reviewed_space_path=None,
-            clock=time.monotonic, sleep=time.sleep, emit=_emit):
-    """Run the normal path once; injected adapters/clocks support offline tests."""
+def _validate_resume_options(transaction, successor, test_path, paths):
+    if transaction is not None:
+        tx._id(transaction)
+    if successor is not None or test_path is not None or paths is not None:
+        if transaction is None or not isinstance(successor, str) or not space.SHA.fullmatch(successor) or not (test_path or paths):
+            raise ValueError('reviewed Space successor and exact paths require explicit resume')
+
+
+def _claimed_resume_operation(record, expected_parent):
+    pending = record['pending']
+    if (record['state'] != 'applying' or not pending
+            or pending['site'] != 'space' or pending['operation'] != 'apply'
+            or not pending.get('write_claim')
+            or any(record[k][site]['generation'] != expected_parent
+                   for k in ('observed', 'defaults') for site in ('space', 'pages'))):
+        raise ValueError('resume supports only a claimed Space apply before Pages')
+    return pending['operation_id']
+
+
+def _require_space_claim(before, operation, expected_operation):
+    pending = before.record['pending']
+    if (not pending or pending['site'] != 'space' or pending['operation_id'] != operation
+            or pending['operation'] != expected_operation or not pending.get('write_claim')):
+        raise ValueError('Space reconciliation requires the exact consumed claim')
+
+
+def _validate_space_acceptance(value, before, result, rollback):
+    if (value['state'] != ('rolling-back' if rollback else 'applying')
+            or value['prior'] != before.head['record']
+            or result.get('status') != ('parent-loaded' if rollback else 'candidate-loaded')
+            or not result.get('journal_advanced')):
+        raise ValueError('Space reconciliation did not durably accept the bound operation')
+
+
+def _site_wait_status(active, before, site, operation, result, rollback):
+    pending = active.record['pending']
+    if not pending or pending['site'] != site or pending['operation_id'] != operation:
+        raise ValueError('site reconciliation changed operation identity without acceptance')
+    if site == 'space':
+        if active != before:
+            raise ValueError('Space claim changed during reconciliation')
+        allowed = {'candidate-configured' if rollback else 'parent-configured', 'building'}
+    else:
+        allowed = {'run-not-visible', 'deploying'}
+    if result.get('status') not in allowed or result.get('journal_advanced'):
+        raise ValueError('site reconciliation did not durably accept the ' + ('parent' if rollback else 'candidate'))
+    return site + '-' + result['status']
+
+
+def _validate_publication_inputs(generation, expected_parent, pages_revision, space_revision,
+                                 known_writers_coordinated, timeout_seconds):
     _generation(generation)
     _generation(expected_parent)
     if generation == expected_parent:
@@ -76,13 +121,17 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         raise ValueError('known writer coordination must be explicitly declared')
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError('timeout must be finite and positive')
-    if resume_transaction is not None:
-        tx._id(resume_transaction)
-    if reviewed_space_successor is not None or reviewed_space_test_path is not None or reviewed_space_path is not None:
-        if (resume_transaction is None or not isinstance(reviewed_space_successor, str)
-                or not space.SHA.fullmatch(reviewed_space_successor)
-                or not (reviewed_space_test_path or reviewed_space_path)):
-            raise ValueError('reviewed Space successor and exact paths require explicit resume')
+
+
+def publish(*, generation, expected_parent, pages_revision, space_revision,
+            known_writers_coordinated, timeout_seconds, store, pointer_store, hub,
+            session, api, get=daily.bounded_get, revision=None, resume_transaction=None,
+            reviewed_space_successor=None, reviewed_space_test_path=None, reviewed_space_path=None,
+            clock=time.monotonic, sleep=time.sleep, emit=_emit):
+    """Run the normal path once; injected adapters/clocks support offline tests."""
+    _validate_publication_inputs(generation, expected_parent, pages_revision, space_revision,
+                                 known_writers_coordinated, timeout_seconds)
+    _validate_resume_options(resume_transaction, reviewed_space_successor, reviewed_space_test_path, reviewed_space_path)
     runtime_revision = reviewed_space_successor or space_revision
     source_lookup = promotion_intent.preflight.fetch.get_repo_sha
     revision = source_lookup if revision is None else revision
@@ -138,6 +187,17 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             raise ValueError('daily publication exact pointer identity changed')
         return value
 
+    def check_waiting_space_config(value):
+        configured, updated = space.deploy.variable(api)
+        pending = value.record['pending']
+        allowed = {value.record['observed']['space']['generation']}
+        if pending and pending['site'] == 'space' and pending['operation'] in {'apply', 'rollback'}:
+            allowed.add(expected_parent if pending['operation'] == 'rollback' else generation)
+            if space.deploy._timestamp(updated) < space.deploy._timestamp(pending['config_before']['updated_at']):
+                raise ValueError('Space configuration timestamp moved backwards')
+        if configured not in allowed:
+            raise ValueError('Space configuration differs while waiting')
+
     def identities():
         """Wait only for recognized runtime stages; never accept them as loaded."""
         while True:
@@ -152,15 +212,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             if stage not in WAIT_STAGES:
                 raise ValueError('Space runtime is unavailable: ' + str(stage))
             if value is not None:
-                configured, updated = space.deploy.variable(api)
-                pending = value.record['pending']
-                allowed = {value.record['observed']['space']['generation']}
-                if pending and pending['site'] == 'space' and pending['operation'] in {'apply', 'rollback'}:
-                    allowed.add(expected_parent if pending['operation'] == 'rollback' else generation)
-                    if space.deploy._timestamp(updated) < space.deploy._timestamp(pending['config_before']['updated_at']):
-                        raise ValueError('Space configuration timestamp moved backwards')
-                if configured not in allowed:
-                    raise ValueError('Space configuration differs while waiting')
+                check_waiting_space_config(value)
             wait('space-' + stage)
 
     def step(name, function, **kwargs):
@@ -197,10 +249,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         before = current()
         target = expected_parent if rollback else generation
         if site == 'space':
-            pending = before.record['pending']
-            if (not pending or pending['site'] != 'space' or pending['operation_id'] != operation
-                    or pending['operation'] != ('rollback' if rollback else 'apply') or not pending.get('write_claim')):
-                raise ValueError('Space reconciliation requires the exact consumed claim')
+            _require_space_claim(before, operation, 'rollback' if rollback else 'apply')
         while True:
             identities()
             result = reconcile(store, operation_id=operation, **kwargs)
@@ -208,25 +257,11 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             value = active.record
             if (value['pending'] is None and value['sequence'] > before.record['sequence']
                     and value['observed'][site]['generation'] == target):
-                if site == 'space' and (value['state'] != ('rolling-back' if rollback else 'applying')
-                                        or value['prior'] != before.head['record']
-                                        or result.get('status') != ('parent-loaded' if rollback else 'candidate-loaded')
-                                        or not result.get('journal_advanced')):
-                    raise ValueError('Space reconciliation did not durably accept the bound operation')
+                if site == 'space':
+                    _validate_space_acceptance(value, before, result, rollback)
                 budget()
                 return active
-            pending = value['pending']
-            if not pending or pending['site'] != site or pending['operation_id'] != operation:
-                raise ValueError('site reconciliation changed operation identity without acceptance')
-            if site == 'space':
-                if active != before:
-                    raise ValueError('Space claim changed during reconciliation')
-                allowed = {'candidate-configured' if rollback else 'parent-configured', 'building'}
-            else:
-                allowed = {'run-not-visible', 'deploying'}
-            if result.get('status') not in allowed or result.get('journal_advanced'):
-                raise ValueError('site reconciliation did not durably accept the ' + ('parent' if rollback else 'candidate'))
-            wait(site + '-' + result['status'])
+            wait(_site_wait_status(active, before, site, operation, result, rollback))
 
     def check_sources(record):
         manifest = space.adoption.validate_generation(hub, generation)
@@ -281,7 +316,8 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
                 'candidate': generation, 'generation': expected_parent, 'state': 'rolled-back',
                 'reason': 'candidate-sources-changed', 'external_writers_verified': False}
 
-    if resume_transaction is None:
+    def begin_publication():
+        nonlocal parent_raw, transaction
         phase('preflight')
         # Normal starts never adopt unfinished work implicitly.
         baseline = daily_journal.inspect(store)
@@ -306,7 +342,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         step('space-prepare', space.prepare, api=api, expected_revision=space_revision,
              operation_id=operation, created_at=_now())
         write_once('space-apply', space.apply_once, claim_operation=operation, api=api, hub=hub, operation_id=operation)
-    else:
+        return operation
+
+    def resume_space_apply():
+        nonlocal parent_raw, transaction
         phase('resume-preflight')
         existing = tx.load(store)
         if (existing is None or existing.record['transition'] != resume_transaction
@@ -319,14 +358,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         if active != existing:
             raise ValueError('resume journal changed during preflight')
         record = active.record
-        pending = record['pending']
-        if (record['state'] != 'applying' or not pending
-                or pending['site'] != 'space' or pending['operation'] != 'apply'
-                or not pending.get('write_claim')
-                or any(record[k][site]['generation'] != expected_parent
-                       for k in ('observed', 'defaults') for site in ('space', 'pages'))):
-            raise ValueError('resume supports only a claimed Space apply before Pages')
-        operation = pending['operation_id']
+        operation = _claimed_resume_operation(record, expected_parent)
         # Revalidate immutable objects and live source heads against the durable
         # digest before any reconciliation can advance this interrupted run.
         manifest = space.adoption.validate_generation(hub, generation)
@@ -346,6 +378,91 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
               'space_revision': space_revision, 'resume_scope': RESUME_SCOPE,
               'external_writers_verified': False})
         # Never prepare or apply this operation again, regardless of visibility.
+        return operation
+
+    def publish_pointer():
+        step('mark-publishing', finalize.mark_publishing, **common)
+        phase('pointer-publish')
+        identities()
+        try:
+            finalize.publish(store, pointer_store, **common)
+        except UNKNOWN_WRITE as error:
+            emit({'kind': 'search-daily-publish-unknown', 'transaction': transaction,
+                  'status': 'pointer-readback-required', 'error_type': type(error).__name__})
+        # Never call publish again, even if the exact parent remains visible.
+        budget()
+        intended = make_pointer(generation, expected_parent, transaction)
+        while True:
+            phase('pointer-readback')
+            identities()
+            value = current()
+            budget()
+            if value.record['state'] == 'pointer-observed':
+                return
+            if value.record['state'] != 'publishing':
+                raise ValueError('unexpected journal state after pointer publication')
+            pointer = store.read_pointer()
+            budget()
+            if pointer == intended:
+                step('pointer-reconcile', finalize.reconcile_pointer, **common)
+            else:
+                wait('pointer-parent-visible')
+
+    def observe_defaults():
+        step('space-default-observe', finalize.observe_space_default, **common, expected_revision=runtime_revision,
+             operation=secrets.token_hex(16), created_at=_now())
+        operation = secrets.token_hex(16)
+        step('pages-default-prepare', finalize.start_pages_default, session=session, expected_revision=pages_revision,
+             operation=operation, created_at=_now())
+        write_once('pages-default-write', finalize.set_pages_default, claim_operation=operation, **common, operation=operation)
+        while True:
+            phase('pages-default-readback')
+            identities()
+            # Observe the parent as a valid wait condition without suppressing an
+            # invalid response, a foreign default, or a consumer validation error.
+            response = session.get(f'{pages.deploy.BASE}/actions/variables/{finalize.VARIABLE}', timeout=20)
+            response.raise_for_status()
+            body = response.json()
+            if not isinstance(body, dict) or body.get('name') != finalize.VARIABLE:
+                raise ValueError('invalid Pages default readback')
+            if body.get('value') == expected_parent:
+                wait('pages-default-parent-visible')
+                continue
+            if body.get('value') != generation:
+                raise ValueError('Pages default readback has a foreign generation')
+            before = current().record['sequence']
+            budget()
+            step('pages-default-reconcile', finalize.reconcile_pages_default, **common, operation=operation)
+            value = current().record
+            if (value['pending'] is not None or value['sequence'] <= before
+                    or value['defaults']['pages']['generation'] != generation):
+                raise ValueError('Pages default was not durably observed')
+            budget()
+            return
+
+    def inspect_completion():
+        nonlocal store
+        phase('final-consumer-inspection')
+        identities()
+        published = daily.inspect_published(get=get)
+        budget()
+        phase('final-journal-inspection')
+        # Re-read the entire chain at final acceptance, including old history;
+        # a write-once cache cannot detect out-of-protocol deletion or corruption.
+        store = tx.CachedTransitionStore(backing_store)
+        journal = daily_journal.inspect(store)
+        if (published['generation'] != generation or published['transition'] != transaction
+                or journal['state'] != 'complete' or journal['generation'] != generation
+                or journal['transition'] != transaction or journal['pointer_transition'] != transaction):
+            raise ValueError('fresh daily inspections do not confirm this completed candidate')
+        budget()
+        phase('final-identity-check')
+        identities()
+        return {'kind': 'search-daily-publish-complete', 'generation': generation, 'transaction': transaction,
+                'state': 'complete', 'published': published, 'journal': journal,
+                'resume_supported': True, 'resume_scope': RESUME_SCOPE, 'external_writers_verified': False}
+
+    operation = begin_publication() if resume_transaction is None else resume_space_apply()
     successor_options = ({'reviewed_successor': reviewed_space_successor,
                           'reviewed_test_path': reviewed_space_test_path,
                           'reviewed_paths': reviewed_space_path} if reviewed_space_successor else {})
@@ -367,83 +484,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         return rollback_stale_pages(intent, space_accepted)
     await_site('pages', operation, pages.reconcile, **site_common)
 
-    step('mark-publishing', finalize.mark_publishing, **common)
-    phase('pointer-publish')
-    identities()
-    try:
-        finalize.publish(store, pointer_store, **common)
-    except UNKNOWN_WRITE as error:
-        emit({'kind': 'search-daily-publish-unknown', 'transaction': transaction,
-              'status': 'pointer-readback-required', 'error_type': type(error).__name__})
-    # Never call publish again, even if the exact parent remains visible.
-    budget()
-    intended = make_pointer(generation, expected_parent, transaction)
-    while True:
-        phase('pointer-readback')
-        identities()
-        value = current()
-        budget()
-        if value.record['state'] == 'pointer-observed':
-            break
-        if value.record['state'] != 'publishing':
-            raise ValueError('unexpected journal state after pointer publication')
-        pointer = store.read_pointer()
-        budget()
-        if pointer == intended:
-            step('pointer-reconcile', finalize.reconcile_pointer, **common)
-        else:
-            wait('pointer-parent-visible')
-
-    step('space-default-observe', finalize.observe_space_default, **common, expected_revision=runtime_revision,
-         operation=secrets.token_hex(16), created_at=_now())
-    operation = secrets.token_hex(16)
-    step('pages-default-prepare', finalize.start_pages_default, session=session, expected_revision=pages_revision,
-         operation=operation, created_at=_now())
-    write_once('pages-default-write', finalize.set_pages_default, claim_operation=operation, **common, operation=operation)
-    while True:
-        phase('pages-default-readback')
-        identities()
-        # Observe the parent as a valid wait condition without suppressing an
-        # invalid response, a foreign default, or a consumer validation error.
-        response = session.get(f'{pages.deploy.BASE}/actions/variables/{finalize.VARIABLE}', timeout=20)
-        response.raise_for_status()
-        body = response.json()
-        if not isinstance(body, dict) or body.get('name') != finalize.VARIABLE:
-            raise ValueError('invalid Pages default readback')
-        if body.get('value') == expected_parent:
-            wait('pages-default-parent-visible')
-            continue
-        if body.get('value') != generation:
-            raise ValueError('Pages default readback has a foreign generation')
-        before = current().record['sequence']
-        budget()
-        step('pages-default-reconcile', finalize.reconcile_pages_default, **common, operation=operation)
-        value = current().record
-        if (value['pending'] is not None or value['sequence'] <= before
-                or value['defaults']['pages']['generation'] != generation):
-            raise ValueError('Pages default was not durably observed')
-        budget()
-        break
+    publish_pointer()
+    observe_defaults()
     step('finish', finalize.finish, **common)
-    phase('final-consumer-inspection')
-    identities()
-    published = daily.inspect_published(get=get)
-    budget()
-    phase('final-journal-inspection')
-    # Re-read the entire chain at final acceptance, including old history;
-    # a write-once cache cannot detect out-of-protocol deletion or corruption.
-    store = tx.CachedTransitionStore(backing_store)
-    journal = daily_journal.inspect(store)
-    if (published['generation'] != generation or published['transition'] != transaction
-            or journal['state'] != 'complete' or journal['generation'] != generation
-            or journal['transition'] != transaction or journal['pointer_transition'] != transaction):
-        raise ValueError('fresh daily inspections do not confirm this completed candidate')
-    budget()
-    phase('final-identity-check')
-    identities()
-    return {'kind': 'search-daily-publish-complete', 'generation': generation, 'transaction': transaction,
-            'state': 'complete', 'published': published, 'journal': journal,
-            'resume_supported': True, 'resume_scope': RESUME_SCOPE, 'external_writers_verified': False}
+    return inspect_completion()
 
 
 def main(argv=None):

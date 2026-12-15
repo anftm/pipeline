@@ -227,15 +227,18 @@ def valid_content(article: dict[str, Any]) -> bool:
     )
 
 
-def valid_date(date: Any) -> bool:
+def _valid_date_fields(date):
     if not isinstance(date, dict) or not date or set(date) - {"year", "month", "day"}:
-        return False
+        return None
     values = [date.get(key) for key in ("year", "month", "day")]
     if not any(value is not None for value in values):
-        return False
+        return None
     if any(value is not None and (not isinstance(value, int) or isinstance(value, bool)) for value in values):
-        return False
-    year, month, day = values
+        return None
+    return values
+
+
+def _valid_date_calendar(year, month, day):
     if month is not None and not 1 <= month <= 12:
         return False
     if day is not None and not 1 <= day <= 31:
@@ -247,6 +250,123 @@ def valid_date(date: Any) -> bool:
     return True
 
 
+def valid_date(date: Any) -> bool:
+    values = _valid_date_fields(date)
+    if values is None:
+        return False
+    return _valid_date_calendar(*values)
+
+
+def _audit_author_patterns(author, path, index, findings, author_issues):
+    author_rules = {
+        "author_ocr_residue": AUTHOR_OCR_RESIDUE_RE,
+        "author_placeholder": AUTHOR_PLACEHOLDER_RE,
+        "author_title_prefix": AUTHOR_TITLE_PREFIX_RE,
+        "author_date_statement": AUTHOR_DATE_STATEMENT_RE,
+        "author_pure_noise": AUTHOR_PURE_NOISE_RE,
+    }
+    for issue, pattern in author_rules.items():
+        if issue not in author_issues and pattern.search(author):
+            findings.add(issue, path, f"$.authors[{index}]", author)
+            author_issues.add(issue)
+
+
+def _audit_author_review(author, path, index, findings, author_issues):
+    review_rules = {
+        "author_ascii_question": "?" in author,
+        "author_odd_edge": bool(AUTHOR_ODD_EDGE_RE.search(author)),
+        "author_sentence_punctuation": (
+            len(author) >= 12 and bool(AUTHOR_SENTENCE_PUNCTUATION_RE.search(author))
+        ),
+        "author_prose_cue": len(author) >= 18 and bool(AUTHOR_PROSE_CUE_RE.search(author)),
+        "author_many_slashes": author.count("/") >= 3,
+        "author_review_length": 40 < len(author) <= 80 and author not in REVIEWED_LONG_AUTHORS,
+    }
+    for issue, matched in review_rules.items():
+        if issue not in author_issues and matched:
+            findings.add(issue, path, f"$.authors[{index}]", author)
+            author_issues.add(issue)
+
+
+def _audit_author_shape(author, path, index, findings, author_issues):
+    if "author_image_placeholder" not in author_issues and AUTHOR_IMAGE_RE.fullmatch(author):
+        findings.add("author_image_placeholder", path, f"$.authors[{index}]", author)
+        author_issues.add("author_image_placeholder")
+    if "unbalanced_author_parenthesis" not in author_issues and (
+            author.count("(") != author.count(")") or author.count("（") != author.count("）")):
+        findings.add("unbalanced_author_parenthesis", path, f"$.authors[{index}]", author)
+        author_issues.add("unbalanced_author_parenthesis")
+    _audit_author_brackets(author, path, index, findings, author_issues)
+    _audit_author_patterns(author, path, index, findings, author_issues)
+
+
+def _audit_author_brackets(author, path, index, findings, author_issues):
+    if "square_bracket_author" not in author_issues and any(char in author for char in "[]［］"):
+        findings.add("square_bracket_author", path, f"$.authors[{index}]", author)
+        author_issues.add("square_bracket_author")
+    if "angle_bracket_author" not in author_issues and any(char in author for char in "<>"):
+        findings.add("angle_bracket_author", path, f"$.authors[{index}]", author)
+        author_issues.add("angle_bracket_author")
+    if "wrapped_author" not in author_issues and WRAPPED_AUTHOR_RE.fullmatch(author):
+        findings.add("wrapped_author", path, f"$.authors[{index}]", author)
+        author_issues.add("wrapped_author")
+
+
+def _audit_author_anomalies(author, path, index, findings, author_issues):
+    if "unbalanced_author_delimiter" not in author_issues and any(
+            author.count(opening) != author.count(closing)
+            for opening, closing in AUTHOR_DELIMITER_PAIRS):
+        findings.add("unbalanced_author_delimiter", path, f"$.authors[{index}]", author)
+        author_issues.add("unbalanced_author_delimiter")
+    if "very_long_author" not in author_issues and len(author) > 80:
+        findings.add("very_long_author", path, f"$.authors[{index}]", author)
+        author_issues.add("very_long_author")
+    _audit_author_review(author, path, index, findings, author_issues)
+
+
+def _audit_author(author, path, index, findings, author_issues):
+    _audit_author_shape(author, path, index, findings, author_issues)
+    _audit_author_anomalies(author, path, index, findings, author_issues)
+
+
+def _audit_authors(authors, path, findings):
+    if authors is not None and not isinstance(authors, list):
+        findings.add("authors_not_list", path, "$.authors", str(authors))
+    elif isinstance(authors, list):
+        author_issues = set()
+        for index, author in enumerate(authors):
+            if isinstance(author, str):
+                _audit_author(author, path, index, findings, author_issues)
+
+
+def _audit_one_date(date, index, path, findings, reported):
+    reported_invalid, reported_year, both_reported = reported
+    year = date.get("year") if isinstance(date, dict) else None
+    if (not reported_year and isinstance(year, int) and not isinstance(year, bool)
+            and not 1000 <= year <= 9999):
+        findings.add("non_four_digit_year", path, f"$.dates[{index}]", str(date))
+        reported_year = True
+    if not reported_invalid and not valid_date(date):
+        findings.add("invalid_date", path, f"$.dates[{index}]", str(date))
+        reported_invalid = True
+    return reported_invalid, reported_year, both_reported or (reported_invalid and reported_year)
+
+
+def _audit_date_list(dates, path, findings):
+    reported = (False, False, False)
+    for index, date in enumerate(dates):
+        reported = _audit_one_date(date, index, path, findings, reported)
+        if reported[2]:
+            break
+
+
+def _audit_dates(dates, path, findings):
+    if dates is not None and not isinstance(dates, list):
+        findings.add("dates_not_list", path, "$.dates", str(dates))
+    elif isinstance(dates, list):
+        _audit_date_list(dates, path, findings)
+
+
 def audit_article(article: Any, path: str, findings: Findings) -> None:
     if not isinstance(article, dict):
         findings.add("article_not_object", path)
@@ -256,80 +376,8 @@ def audit_article(article: Any, path: str, findings: Findings) -> None:
         findings.add("empty_title", path)
     if not valid_content(article):
         findings.add("empty_content", path)
-    authors = article.get("authors")
-    if authors is not None and not isinstance(authors, list):
-        findings.add("authors_not_list", path, "$.authors", str(authors))
-    elif isinstance(authors, list):
-        author_issues: set[str] = set()
-        for index, author in enumerate(authors):
-            if not isinstance(author, str):
-                continue
-            if "author_image_placeholder" not in author_issues and AUTHOR_IMAGE_RE.fullmatch(author):
-                findings.add("author_image_placeholder", path, f"$.authors[{index}]", author)
-                author_issues.add("author_image_placeholder")
-            if "unbalanced_author_parenthesis" not in author_issues and (
-                    author.count("(") != author.count(")") or author.count("（") != author.count("）")):
-                findings.add("unbalanced_author_parenthesis", path, f"$.authors[{index}]", author)
-                author_issues.add("unbalanced_author_parenthesis")
-            if "square_bracket_author" not in author_issues and any(char in author for char in "[]［］"):
-                findings.add("square_bracket_author", path, f"$.authors[{index}]", author)
-                author_issues.add("square_bracket_author")
-            if "angle_bracket_author" not in author_issues and any(char in author for char in "<>"):
-                findings.add("angle_bracket_author", path, f"$.authors[{index}]", author)
-                author_issues.add("angle_bracket_author")
-            if "wrapped_author" not in author_issues and WRAPPED_AUTHOR_RE.fullmatch(author):
-                findings.add("wrapped_author", path, f"$.authors[{index}]", author)
-                author_issues.add("wrapped_author")
-            author_rules = {
-                "author_ocr_residue": AUTHOR_OCR_RESIDUE_RE,
-                "author_placeholder": AUTHOR_PLACEHOLDER_RE,
-                "author_title_prefix": AUTHOR_TITLE_PREFIX_RE,
-                "author_date_statement": AUTHOR_DATE_STATEMENT_RE,
-                "author_pure_noise": AUTHOR_PURE_NOISE_RE,
-            }
-            for issue, pattern in author_rules.items():
-                if issue not in author_issues and pattern.search(author):
-                    findings.add(issue, path, f"$.authors[{index}]", author)
-                    author_issues.add(issue)
-            if "unbalanced_author_delimiter" not in author_issues and any(
-                    author.count(opening) != author.count(closing)
-                    for opening, closing in AUTHOR_DELIMITER_PAIRS):
-                findings.add("unbalanced_author_delimiter", path, f"$.authors[{index}]", author)
-                author_issues.add("unbalanced_author_delimiter")
-            if "very_long_author" not in author_issues and len(author) > 80:
-                findings.add("very_long_author", path, f"$.authors[{index}]", author)
-                author_issues.add("very_long_author")
-            review_rules = {
-                "author_ascii_question": "?" in author,
-                "author_odd_edge": bool(AUTHOR_ODD_EDGE_RE.search(author)),
-                "author_sentence_punctuation": (
-                    len(author) >= 12 and bool(AUTHOR_SENTENCE_PUNCTUATION_RE.search(author))
-                ),
-                "author_prose_cue": len(author) >= 18 and bool(AUTHOR_PROSE_CUE_RE.search(author)),
-                "author_many_slashes": author.count("/") >= 3,
-                "author_review_length": 40 < len(author) <= 80 and author not in REVIEWED_LONG_AUTHORS,
-            }
-            for issue, matched in review_rules.items():
-                if issue not in author_issues and matched:
-                    findings.add(issue, path, f"$.authors[{index}]", author)
-                    author_issues.add(issue)
-    dates = article.get("dates")
-    if dates is not None and not isinstance(dates, list):
-        findings.add("dates_not_list", path, "$.dates", str(dates))
-    elif isinstance(dates, list):
-        reported_invalid = False
-        reported_non_four_digit_year = False
-        for index, date in enumerate(dates):
-            year = date.get("year") if isinstance(date, dict) else None
-            if (not reported_non_four_digit_year and isinstance(year, int)
-                    and not isinstance(year, bool) and not 1000 <= year <= 9999):
-                findings.add("non_four_digit_year", path, f"$.dates[{index}]", str(date))
-                reported_non_four_digit_year = True
-            if not reported_invalid and not valid_date(date):
-                findings.add("invalid_date", path, f"$.dates[{index}]", str(date))
-                reported_invalid = True
-            if reported_invalid and reported_non_four_digit_year:
-                break
+    _audit_authors(article.get("authors"), path, findings)
+    _audit_dates(article.get("dates"), path, findings)
 
 
 def load_json_member(archive: tarfile.TarFile, member: tarfile.TarInfo, path: str, findings: Findings):
@@ -344,6 +392,74 @@ def load_json_member(archive: tarfile.TarFile, member: tarfile.TarInfo, path: st
         return None
 
 
+def _audit_metadata_member(archive, member, relative, path, findings, metadata):
+    if relative.suffix != ".metadata" or len(relative.parts) != 3:
+        return False
+    value = load_json_member(archive, member, path, findings)
+    if value is not None:
+        if not isinstance(value, dict):
+            findings.add("metadata_not_object", path)
+        else:
+            audit_text(value, path, findings)
+            metadata[relative.parent].append(relative.stem)
+    return True
+
+
+def _audit_article_member(archive, member, relative, path, findings, articles):
+    if relative.suffix != ".json" or len(relative.parts) < 4:
+        return False
+    value = load_json_member(archive, member, path, findings)
+    if value is not None:
+        audit_article(value, path, findings)
+        articles[PurePosixPath(*relative.parts[:2])].append((relative.stem, path))
+    return True
+
+
+def _audit_tag_member(archive, member, relative, path, findings):
+    if relative.suffix != ".tags" or len(relative.parts) < 4:
+        return False
+    value = load_json_member(archive, member, path, findings)
+    if value is not None:
+        audit_text(value, path, findings)
+        if not isinstance(value, list):
+            findings.add("tags_not_list", path)
+    return True
+
+
+def _audit_snapshot_member(archive, member, findings, metadata, articles):
+    if not member.isfile():
+        return 0
+    relative = relative_member_path(member.name)
+    if relative is None:
+        return 0
+    path = relative.as_posix()
+    _audit_metadata_member(archive, member, relative, path, findings, metadata)
+    _audit_article_member(archive, member, relative, path, findings, articles)
+    return int(_audit_tag_member(archive, member, relative, path, findings))
+
+
+def _index_snapshot_root(root, archive_id, findings, metadata, articles, unique_doc_ids, duplicate_ids):
+    publication_ids = metadata.get(root, [])
+    root_articles = articles.get(root, [])
+    if not publication_ids:
+        for _, path in root_articles:
+            findings.add("orphan_article", path)
+        return 0
+    if len(publication_ids) > 1:
+        findings.add("multiple_metadata", root.as_posix(), value=",".join(publication_ids))
+    indexed = 0
+    for publication_id in publication_ids:
+        for article_id, path in root_articles:
+            indexed += 1
+            doc_id = f"{archive_id}:{len(article_id)}:{article_id}:{publication_id}"
+            previous = unique_doc_ids.setdefault(doc_id, path)
+            if previous != path:
+                if not duplicate_ids[doc_id]:
+                    duplicate_ids[doc_id].append(previous)
+                duplicate_ids[doc_id].append(path)
+    return indexed
+
+
 def audit_snapshot(snapshot: Path, archive_id: int, commit: str, sample_limit: int = 5) -> dict[str, Any]:
     findings = Findings(sample_limit)
     metadata: dict[PurePosixPath, list[str]] = defaultdict(list)
@@ -351,55 +467,15 @@ def audit_snapshot(snapshot: Path, archive_id: int, commit: str, sample_limit: i
     tag_files = 0
     with tarfile.open(snapshot, "r:gz") as archive:
         for member in archive.getmembers():
-            if not member.isfile():
-                continue
-            relative = relative_member_path(member.name)
-            if relative is None:
-                continue
-            path = relative.as_posix()
-            if relative.suffix == ".metadata" and len(relative.parts) == 3:
-                value = load_json_member(archive, member, path, findings)
-                if value is not None:
-                    if not isinstance(value, dict):
-                        findings.add("metadata_not_object", path)
-                    else:
-                        audit_text(value, path, findings)
-                        metadata[relative.parent].append(relative.stem)
-            elif relative.suffix == ".json" and len(relative.parts) >= 4:
-                value = load_json_member(archive, member, path, findings)
-                if value is not None:
-                    audit_article(value, path, findings)
-                    articles[PurePosixPath(*relative.parts[:2])].append((relative.stem, path))
-            elif relative.suffix == ".tags" and len(relative.parts) >= 4:
-                tag_files += 1
-                value = load_json_member(archive, member, path, findings)
-                if value is not None:
-                    audit_text(value, path, findings)
-                    if not isinstance(value, list):
-                        findings.add("tags_not_list", path)
+            tag_files += _audit_snapshot_member(archive, member, findings, metadata, articles)
 
     all_roots = set(metadata) | set(articles)
     indexed_documents = 0
     unique_doc_ids: dict[str, str] = {}
     duplicate_ids: dict[str, list[str]] = defaultdict(list)
     for root in sorted(all_roots):
-        publication_ids = metadata.get(root, [])
-        root_articles = articles.get(root, [])
-        if not publication_ids:
-            for _, path in root_articles:
-                findings.add("orphan_article", path)
-            continue
-        if len(publication_ids) > 1:
-            findings.add("multiple_metadata", root.as_posix(), value=",".join(publication_ids))
-        for publication_id in publication_ids:
-            for article_id, path in root_articles:
-                indexed_documents += 1
-                doc_id = f"{archive_id}:{len(article_id)}:{article_id}:{publication_id}"
-                previous = unique_doc_ids.setdefault(doc_id, path)
-                if previous != path:
-                    if not duplicate_ids[doc_id]:
-                        duplicate_ids[doc_id].append(previous)
-                    duplicate_ids[doc_id].append(path)
+        indexed_documents += _index_snapshot_root(root, archive_id, findings, metadata, articles,
+                                                  unique_doc_ids, duplicate_ids)
     for doc_id, paths in duplicate_ids.items():
         findings.add("duplicate_doc_id", paths[-1], "doc_id", f"{doc_id}: {', '.join(paths)}")
 
@@ -427,25 +503,12 @@ def audit_remote(owner: str, archive_id: int, token: str, cache_dir: Path | None
             snapshot.unlink(missing_ok=True)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archives", default="all", help="all, comma-separated IDs, or ranges")
-    parser.add_argument("--owner", default=os.environ.get("BHA_ARCHIVE_OWNER", "anftm"))
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--sample-limit", type=int, default=5)
-    parser.add_argument("--cache-dir", type=Path)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    archive_ids = parse_archives(args.archives)
-    if args.workers < 1 or args.sample_limit < 0:
-        parser.error("workers must be positive and sample-limit must not be negative")
-    token = os.environ.get("GH_PAT") or os.environ.get("GITHUB_TOKEN", "")
-    started = time.time()
+def _collect_remote_reports(owner, archive_ids, token, cache_dir, sample_limit, workers):
     reports = []
     failures = []
-    with ThreadPoolExecutor(max_workers=min(args.workers, len(archive_ids))) as executor:
+    with ThreadPoolExecutor(max_workers=min(workers, len(archive_ids))) as executor:
         futures = {
-            executor.submit(audit_remote, args.owner, archive_id, token, args.cache_dir, args.sample_limit): archive_id
+            executor.submit(audit_remote, owner, archive_id, token, cache_dir, sample_limit): archive_id
             for archive_id in archive_ids
         }
         for future in as_completed(futures):
@@ -462,12 +525,16 @@ def main() -> None:
                 f"{sum(report['findings'].values())} findings",
                 file=os.sys.stderr,
             )
+    return reports, failures
+
+
+def _audit_summary(owner, reports, failures, started):
     reports.sort(key=lambda item: item["archive_id"])
     finding_totals: Counter[str] = Counter()
     for report in reports:
         finding_totals.update(report["findings"])
-    result = {
-        "owner": args.owner,
+    return {
+        "owner": owner,
         "generated_at": int(time.time()),
         "elapsed_seconds": round(time.time() - started, 3),
         "archive_count": len(reports),
@@ -480,6 +547,25 @@ def main() -> None:
         "finding_totals": dict(sorted(finding_totals.items())),
         "archives": reports,
     }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archives", default="all", help="all, comma-separated IDs, or ranges")
+    parser.add_argument("--owner", default=os.environ.get("BHA_ARCHIVE_OWNER", "anftm"))
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--sample-limit", type=int, default=5)
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    archive_ids = parse_archives(args.archives)
+    if args.workers < 1 or args.sample_limit < 0:
+        parser.error("workers must be positive and sample-limit must not be negative")
+    token = os.environ.get("GH_PAT") or os.environ.get("GITHUB_TOKEN", "")
+    started = time.time()
+    reports, failures = _collect_remote_reports(args.owner, archive_ids, token, args.cache_dir,
+                                                args.sample_limit, args.workers)
+    result = _audit_summary(args.owner, reports, failures, started)
     encoded = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

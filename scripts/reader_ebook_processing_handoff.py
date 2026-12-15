@@ -94,57 +94,77 @@ def load_manifest(path=MANIFEST_PATH, expected_sha256=MANIFEST_SHA256):
         raise ValueError('ebook handoff inventory must name exactly 51 entries')
     keys, paths = set(), set()
     for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError('invalid ebook handoff row')
-        key, before, after = row.get('key'), row.get('before'), row.get('after')
-        if (not isinstance(key, str) or key.count('\0') != 1 or not all(key.split('\0'))
-                or key in keys or not isinstance(before, dict) or not isinstance(after, dict)):
-            raise ValueError('invalid ebook source identity')
-        keys.add(key)
-        if (set(before) != {'s', 'm', 'p', 'b', 'c', 'cb'} or set(after) != set(before)
-                or any(before.get(field) != after.get(field) for field in ('s', 'm', 'b', 'cb'))
-                or after.get('s') != 2 or after.get('m') != 'e'
-                or after.get('b') != ASSETS or after.get('cb') != ASSETS
-                or after.get('p') != after.get('c') or before.get('p') != before.get('c')
-                or before.get('p') == after.get('p')):
-            raise ValueError('ebook handoff changes a non-chapter route')
-        after_path = after.get('p')
-        old_path = before.get('p')
-        if not isinstance(after_path, str) or not isinstance(old_path, str):
-            raise ValueError('invalid ebook chapter manifest')
-        new_root = after_path.removesuffix('/chapter-manifest.json')
-        old_root = old_path.removesuffix('/chapter-manifest.json')
-        match, old_match = ROOT_RE.fullmatch(new_root), ROOT_RE.fullmatch(old_root)
-        if (not after_path.endswith('/chapter-manifest.json') or not old_path.endswith('/chapter-manifest.json')
-                or not match or not old_match or not key.lower().endswith('.' + match[1])
-                or match[1] != old_match[1] or match[2] != row.get('source_sha256')
-                or not re.fullmatch(r'[0-9a-f]{40}', str(row.get('source_revision', '')))
-                or type(row.get('chapter_count')) is not int or row['chapter_count'] < 1
-                or any(not HEX64.fullmatch(str(row.get(name, ''))) for name in
-                       ('source_sha256', 'manifest_sha256', 'search_index_sha256', 'first_chapter_sha256'))):
-            raise ValueError('ebook handoff asset identity is invalid')
-        path = row.get('processing_path')
-        entry = {'key': key, 'root': new_root, 'manifest': after_path}
-        if (path != history.stream_identity(entry)[0] or path in paths):
-            raise ValueError('ebook processing path differs from its exact producer identity')
-        paths.add(path)
+        _validate_manifest_row(row, keys, paths)
     return value
 
 
-def observe_state(store, client, plan):
+def _validate_chapter_routes(before, after):
+    if (set(before) != {'s', 'm', 'p', 'b', 'c', 'cb'} or set(after) != set(before)
+            or any(before.get(field) != after.get(field) for field in ('s', 'm', 'b', 'cb'))
+            or after.get('s') != 2 or after.get('m') != 'e'
+            or after.get('b') != ASSETS or after.get('cb') != ASSETS
+            or after.get('p') != after.get('c') or before.get('p') != before.get('c')
+            or before.get('p') == after.get('p')):
+        raise ValueError('ebook handoff changes a non-chapter route')
+
+
+def _validate_asset_identity(row, key, after_path, old_path):
+    new_root = after_path.removesuffix('/chapter-manifest.json')
+    old_root = old_path.removesuffix('/chapter-manifest.json')
+    match, old_match = ROOT_RE.fullmatch(new_root), ROOT_RE.fullmatch(old_root)
+    if (not after_path.endswith('/chapter-manifest.json') or not old_path.endswith('/chapter-manifest.json')
+            or not match or not old_match or not key.lower().endswith('.' + match[1])
+            or match[1] != old_match[1] or match[2] != row.get('source_sha256')):
+        raise ValueError('ebook handoff asset identity is invalid')
+    return new_root
+
+
+def _validate_asset_metadata(row):
+    if (not re.fullmatch(r'[0-9a-f]{40}', str(row.get('source_revision', '')))
+            or type(row.get('chapter_count')) is not int or row['chapter_count'] < 1
+            or any(not HEX64.fullmatch(str(row.get(name, ''))) for name in
+                   ('source_sha256', 'manifest_sha256', 'search_index_sha256', 'first_chapter_sha256'))):
+        raise ValueError('ebook handoff asset identity is invalid')
+
+
+def _validate_manifest_row(row, keys, paths):
+    if not isinstance(row, dict):
+        raise ValueError('invalid ebook handoff row')
+    key, before, after = row.get('key'), row.get('before'), row.get('after')
+    if (not isinstance(key, str) or key.count('\0') != 1 or not all(key.split('\0'))
+            or key in keys or not isinstance(before, dict) or not isinstance(after, dict)):
+        raise ValueError('invalid ebook source identity')
+    keys.add(key)
+    _validate_chapter_routes(before, after)
+    after_path = after.get('p')
+    old_path = before.get('p')
+    if not isinstance(after_path, str) or not isinstance(old_path, str):
+        raise ValueError('invalid ebook chapter manifest')
+    new_root = _validate_asset_identity(row, key, after_path, old_path)
+    _validate_asset_metadata(row)
+    path = row.get('processing_path')
+    entry = {'key': key, 'root': new_root, 'manifest': after_path}
+    if path != history.stream_identity(entry)[0] or path in paths:
+        raise ValueError('ebook processing path differs from its exact producer identity')
+    paths.add(path)
+
+
+def _restored_maintenance(store):
     maintenance = json.loads(store.read_bytes(ASSETS, 'reader-index/gc/maintenance/current.json'))
     if (maintenance.get('restored') is not True or maintenance.get('restore_errors')
             or maintenance.get('callback_recovery_required') or maintenance.get('callback_mutation_started')
             and not maintenance.get('callback_committed')):
         raise RuntimeError('maintenance isolation has not been restored')
-    pointer, catalog = publication.current(store)
-    raw = store.read_bytes(ASSETS, SIDECAR)
-    if (pointer.get('generation') != plan['v3_generation'] or digest(raw) != plan['sidecar_sha256']
-            or catalog.get('base_sidecar', {}).get('sha256') != plan['sidecar_sha256']):
-        raise ValueError('ebook sidecar or v3 generation changed')
-    sidecar = json.loads(gzip.decompress(raw))
-    if sidecar.get('v') != 1 or not isinstance(sidecar.get('f'), dict):
-        raise ValueError('invalid canonical Reader sidecar')
+    return maintenance
+
+
+def _require_manifest_references(resources, plan, message):
+    references = {(item.get('bucket'), item.get('path')) for item in resources if isinstance(item, dict)}
+    if any((ASSETS, row['after']['p']) not in references for row in plan['entries']):
+        raise ValueError(message)
+
+
+def _observe_acknowledged_roots(store, client, plan):
     identity, consumers = collector.observe_projections(store, client)
     acknowledged, reason = collector.catalog_acknowledged(store, identity)
     if identity['current'] != plan['base_generation'] or not acknowledged:
@@ -153,20 +173,19 @@ def observe_state(store, client, plan):
            or consumers['receipts'][surface].get('projection_verified') is not True
            for surface in ('hf', 'pages')):
         raise ValueError('both Readers must accept the exact ebook generation')
-    consumer_refs = {(item.get('bucket'), item.get('path')) for item in consumers.get('resources', [])
-                     if isinstance(item, dict)}
-    for row in plan['entries']:
-        if (ASSETS, row['after']['p']) not in consumer_refs:
-            raise ValueError('accepted consumers do not protect an ebook chapter manifest')
+    _require_manifest_references(consumers.get('resources', []), plan,
+                                 'accepted consumers do not protect an ebook chapter manifest')
     base = json.loads(store.read_bytes(ASSETS, CATALOG))
     base_entry = base.get('generations', {}).get(plan['base_generation'], {})
-    references = {(item.get('bucket'), item.get('path')) for item in base_entry.get('references', [])
-                  if isinstance(item, dict)}
-    if any((ASSETS, row['after']['p']) not in references for row in plan['entries']):
-        raise ValueError('accepted base catalog does not protect an ebook chapter manifest')
+    _require_manifest_references(base_entry.get('references', []), plan,
+                                 'accepted base catalog does not protect an ebook chapter manifest')
     promotion = json.loads(store.read_bytes(ASSETS, f"reader-index/v3/promotions/{plan['v3_generation']}.json"))
     if promotion.get('acks') != {'hf': True, 'pages': True}:
         raise ValueError('ebook v3 promotion lacks both acknowledgments')
+    return identity, consumers
+
+
+def _verify_projection_changes(store, plan, sidecar, catalog):
     old = json.loads(store.read_bytes(ASSETS,
         f"reader-index/v3/generations/{plan['previous_v3_generation']}/catalog.json"))
     publication.validate_catalog(old)
@@ -179,6 +198,20 @@ def observe_state(store, client, plan):
     for key, row in expected.items():
         if previous.get(key) != row['before'] or current.get(key) != row['after']:
             raise ValueError('reviewed ebook route changed')
+
+
+def observe_state(store, client, plan):
+    maintenance = _restored_maintenance(store)
+    pointer, catalog = publication.current(store)
+    raw = store.read_bytes(ASSETS, SIDECAR)
+    if (pointer.get('generation') != plan['v3_generation'] or digest(raw) != plan['sidecar_sha256']
+            or catalog.get('base_sidecar', {}).get('sha256') != plan['sidecar_sha256']):
+        raise ValueError('ebook sidecar or v3 generation changed')
+    sidecar = json.loads(gzip.decompress(raw))
+    if sidecar.get('v') != 1 or not isinstance(sidecar.get('f'), dict):
+        raise ValueError('invalid canonical Reader sidecar')
+    identity, consumers = _observe_acknowledged_roots(store, client, plan)
+    _verify_projection_changes(store, plan, sidecar, catalog)
     return {'pointer': pointer, 'catalog_identity': identity, 'sidecar_sha256': digest(raw),
             'maintenance_id': maintenance.get('maintenance_id'),
             'consumers': {surface: consumers['receipts'][surface] for surface in ('hf', 'pages')}}
@@ -200,41 +233,51 @@ def _indexes(store):
     return result
 
 
+def _verify_reviewed_entry(store, indexes, row):
+    ext = row['key'].rsplit('.', 1)[-1].lower()
+    entry = indexes[ext]['entries'].get(row['key'])
+    root = row['after']['p'].rsplit('/', 1)[0]
+    if (not isinstance(entry, dict) or entry.get('root') != root or entry.get('manifest') != row['after']['p']
+            or entry.get('source_revision') != row['source_revision']
+            or entry.get('source_sha256') != row['source_sha256']
+            or entry.get('chapter_count') != row['chapter_count']
+            or entry.get('processing_roots') != [row['processing_path']]):
+        raise ValueError('canonical ebook entry differs from reviewed inventory')
+    raw = store.read_bytes(ASSETS, entry['manifest'])
+    if digest(raw) != row['manifest_sha256']:
+        raise ValueError('ebook manifest differs from reviewed bytes')
+    manifest = json.loads(raw)
+    search = store.read_bytes(ASSETS, root + '/' + manifest['search_index']['path'])
+    first = store.read_bytes(ASSETS, root + '/' + manifest['chapters'][0]['path'])
+    checked = verify_bundle_payload(entry, raw, search, first)
+    if (checked['search_index_sha256'] != row['search_index_sha256']
+            or checked['first_chapter_sha256'] != row['first_chapter_sha256']):
+        raise ValueError('ebook search or first chapter differs from reviewed bytes')
+    return entry, root
+
+
+def _read_reviewed_protection(writer, path, entry, root):
+    record = writer.read(path)
+    if (record.get('kind') != 'reader-processing-roots' or record.get('version') != 1
+            or record.get('operation') != 'reader-stream-upload'
+            or record.get('release_policy') != 'explicit-publisher-handoff'
+            or record.get('run') != {'repository': 'anftm/pipeline', 'run_id': SOURCE_RUN,
+                                     'attempt': SOURCE_ATTEMPT}
+            or record.get('resources') != [{'bucket': ASSETS, 'root': root}]):
+        raise ValueError('ebook processing protection belongs to a different upload')
+    lifecycle.validate_processing_handoff(record, entry)
+    return record
+
+
 def prepare(store, client, plan):
     state = observe_state(store, client, plan)
     indexes = _indexes(store)
     writer = ProcessingWriter(store)
     actions, records = [], []
     for row in sorted(plan['entries'], key=lambda item: item['processing_path']):
-        ext = row['key'].rsplit('.', 1)[-1].lower()
-        entry = indexes[ext]['entries'].get(row['key'])
-        root = row['after']['p'].rsplit('/', 1)[0]
-        if (not isinstance(entry, dict) or entry.get('root') != root or entry.get('manifest') != row['after']['p']
-                or entry.get('source_revision') != row['source_revision']
-                or entry.get('source_sha256') != row['source_sha256']
-                or entry.get('chapter_count') != row['chapter_count']
-                or entry.get('processing_roots') != [row['processing_path']]):
-            raise ValueError('canonical ebook entry differs from reviewed inventory')
-        raw = store.read_bytes(ASSETS, entry['manifest'])
-        if digest(raw) != row['manifest_sha256']:
-            raise ValueError('ebook manifest differs from reviewed bytes')
-        manifest = json.loads(raw)
-        search = store.read_bytes(ASSETS, root + '/' + manifest['search_index']['path'])
-        first = store.read_bytes(ASSETS, root + '/' + manifest['chapters'][0]['path'])
-        checked = verify_bundle_payload(entry, raw, search, first)
-        if (checked['search_index_sha256'] != row['search_index_sha256']
-                or checked['first_chapter_sha256'] != row['first_chapter_sha256']):
-            raise ValueError('ebook search or first chapter differs from reviewed bytes')
+        entry, root = _verify_reviewed_entry(store, indexes, row)
         path = row['processing_path']
-        record = writer.read(path)
-        if (record.get('kind') != 'reader-processing-roots' or record.get('version') != 1
-                or record.get('operation') != 'reader-stream-upload'
-                or record.get('release_policy') != 'explicit-publisher-handoff'
-                or record.get('run') != {'repository': 'anftm/pipeline', 'run_id': SOURCE_RUN,
-                                         'attempt': SOURCE_ATTEMPT}
-                or record.get('resources') != [{'bucket': ASSETS, 'root': root}]):
-            raise ValueError('ebook processing protection belongs to a different upload')
-        lifecycle.validate_processing_handoff(record, entry)
+        record = _read_reviewed_protection(writer, path, entry, root)
         if record.get('status') == 'released':
             if record.get('generation') != plan['base_generation']:
                 raise ValueError('ebook processing record released to a different generation')
@@ -265,21 +308,13 @@ def prepare(store, client, plan):
         'already_released': len(records) - len(actions), 'complete': False, 'remote_mutations': 0}
 
 
-def run(store, client, plan, *, apply=False, output=None):
-    writer, actions, result = prepare(store, client, plan)
-    if output:
-        output.mkdir(parents=True, exist_ok=True)
-        (output / 'result.json').write_bytes(publication.encode(result))
-    if not apply:
-        return result
-    assert_workflow_context()
-    run_id = os.environ['GITHUB_RUN_ID']
-    path = RECEIPT_PREFIX + run_id + '.json'
-    result['phase'] = 'prepared'
+def _write_receipt(store, path, result, error):
     store.put_bytes(ASSETS, path, publication.encode(result))
     if json.loads(store.read_bytes(ASSETS, path)) != result:
-        raise RuntimeError('ebook handoff prepared receipt readback failed')
-    result['receipt_updates'] = 1
+        raise RuntimeError(error)
+
+
+def _verify_before_release(store, client, plan, result):
     # Verify all fixed control identities after writing only a retained receipt.
     assert_no_foreign_producers()
     state = observe_state(store, client, plan)
@@ -290,6 +325,9 @@ def run(store, client, plan, *, apply=False, output=None):
             raise RuntimeError('ebook index changed before the first handoff')
     if state['pointer']['generation'] != V3_GENERATION:
         raise RuntimeError('ebook generation changed before handoff')
+
+
+def _release_records(store, writer, actions, path, result, output):
     for number, (record_path, released) in enumerate(actions, 1):
         if (number - 1) % 10 == 0:
             assert_no_foreign_producers()
@@ -302,11 +340,12 @@ def run(store, client, plan, *, apply=False, output=None):
         result['phase'] = 'releasing'
         if number % 10 == 0 or number == len(actions):
             result['receipt_updates'] += 1
-            store.put_bytes(ASSETS, path, publication.encode(result))
-            if json.loads(store.read_bytes(ASSETS, path)) != result:
-                raise RuntimeError('ebook handoff progress readback failed')
+            _write_receipt(store, path, result, 'ebook handoff progress readback failed')
             if output:
                 (output / 'result.json').write_bytes(publication.encode(result))
+
+
+def _verify_completed_release(store, client, plan, result, writer):
     assert_no_foreign_producers()
     final = observe_state(store, client, plan)
     if final['catalog_identity'] != result['catalog_identity'] or final['maintenance_id'] != result['maintenance_id']:
@@ -320,12 +359,29 @@ def run(store, client, plan, *, apply=False, output=None):
                 or record.get('run') != {'repository': 'anftm/pipeline', 'run_id': SOURCE_RUN,
                                         'attempt': SOURCE_ATTEMPT}):
             raise RuntimeError('ebook processing final readback mismatch')
+    return final
+
+
+def run(store, client, plan, *, apply=False, output=None):
+    writer, actions, result = prepare(store, client, plan)
+    if output:
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'result.json').write_bytes(publication.encode(result))
+    if not apply:
+        return result
+    assert_workflow_context()
+    run_id = os.environ['GITHUB_RUN_ID']
+    path = RECEIPT_PREFIX + run_id + '.json'
+    result['phase'] = 'prepared'
+    _write_receipt(store, path, result, 'ebook handoff prepared receipt readback failed')
+    result['receipt_updates'] = 1
+    _verify_before_release(store, client, plan, result)
+    _release_records(store, writer, actions, path, result, output)
+    final = _verify_completed_release(store, client, plan, result, writer)
     result['receipt_updates'] += 1
     result.update(phase='complete', complete=True, verified=len(plan['entries']),
                   consumers_after=final['consumers'])
-    store.put_bytes(ASSETS, path, publication.encode(result))
-    if json.loads(store.read_bytes(ASSETS, path)) != result:
-        raise RuntimeError('ebook handoff completion receipt readback failed')
+    _write_receipt(store, path, result, 'ebook handoff completion receipt readback failed')
     if output:
         (output / 'result.json').write_bytes(publication.encode(result))
     return result

@@ -64,6 +64,135 @@ def files_digest(repo_dir):
     return result
 
 
+def _pull_directory_files(repo_dir, failure_label):
+    result = run_cmd(
+        ["git", "lfs", "pull", "--include", ",".join(DIRECTORY_FILES)],
+        cwd=repo_dir,
+        extra_env={"GIT_LFS_SKIP_SMUDGE": "0"},
+    )
+    if result.returncode != 0:
+        print(f"  {failure_label}: {result.stderr.strip()[:300]}")
+        return False
+    return True
+
+
+def _prepare_repo(tmpdir, clone_url):
+    repo_dir = os.path.join(tmpdir, "repo")
+    result = run_cmd(["git", "clone", "--depth", "1", clone_url, repo_dir])
+    if result.returncode != 0:
+        print(f"  clone 失败: {result.stderr.strip()}")
+        return None
+
+    # Directory files are Git LFS objects. The clone deliberately skips
+    # other large files, but these two files must be smudged before we can
+    # compare generated content with the current repository version.
+    if not _pull_directory_files(repo_dir, "LFS 目录文件下载失败"):
+        return None
+    try:
+        original = files_digest(repo_dir)
+    except FileNotFoundError:
+        original = None
+    return repo_dir, original
+
+
+def _generate_directory_files(repo_dir):
+    # Execute the pipeline-owned generator without copying over, or ever
+    # deleting, a source repository's own mul.py.
+    result = subprocess.run([sys.executable, MUL_PY_PATH, repo_dir], cwd=repo_dir, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"  mul.py 失败: {result.stderr.strip()[:300]}")
+        return None
+
+    # Check that generation produced both files. Untracked or previously
+    # deleted files are then discovered by status and staged normally.
+    missing = [name for name in DIRECTORY_FILES if not os.path.isfile(os.path.join(repo_dir, name))]
+    if missing:
+        print("  生成后目录文件缺失: " + ", ".join(missing))
+        return None
+    return files_digest(repo_dir)
+
+
+def _stage_commit_push(repo_dir):
+    result = run_cmd(["git", "add", *DIRECTORY_FILES], cwd=repo_dir)
+    if result.returncode != 0:
+        print(f"  git add 失败: {result.stderr.strip()[:300]}")
+        return False
+    result = run_cmd([
+        "git", "-c", "user.name=vomebook", "-c", "user.email=vomebook@gmail.com",
+        "commit", "-m", f"{AUTO_COMMIT_PREFIX} [{beijing_now_str()}] [auto-bot]",
+    ], cwd=repo_dir, extra_env={
+        'GIT_AUTHOR_NAME': 'vomebook', 'GIT_AUTHOR_EMAIL': 'vomebook@gmail.com',
+        'GIT_COMMITTER_NAME': 'vomebook', 'GIT_COMMITTER_EMAIL': 'vomebook@gmail.com',
+    })
+    if result.returncode != 0:
+        print(f"  git commit 失败: {result.stderr.strip()[:300]}")
+        return False
+    result = run_cmd(["git", "push"], cwd=repo_dir)
+    if result.returncode != 0:
+        print(f"  push 失败: {result.stderr.strip()[:300]}")
+        return False
+    print("  推送成功")
+    return True
+
+
+def _publish_generated(repo_dir, original, generated):
+    result = run_cmd(["git", "status", "--porcelain", "--", *DIRECTORY_FILES], cwd=repo_dir)
+    if result.returncode != 0:
+        print("  git status 失败")
+        return None
+    changed = bool(result.stdout.strip())
+    if not changed:
+        if original != generated:
+            print("  Git 未报告生成结果变化，但目录文件哈希不一致")
+            return None
+        print("  目录文件无变化")
+    elif not _stage_commit_push(repo_dir):
+        return None
+    return changed
+
+
+def _read_back_revision(repo_dir, clone_url):
+    local = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir)
+    remote = run_cmd(["git", "ls-remote", clone_url, "HEAD"])
+    local_sha = local.stdout.strip() if local.returncode == 0 else ""
+    remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.split() else ""
+    if not local_sha or local_sha != remote_sha:
+        print("  目录版本回读失败或源仓库已变化")
+        return None
+    return local_sha
+
+
+def _verify_remote(clone_url, local_sha, generated):
+    with tempfile.TemporaryDirectory() as verify_dir:
+        result = run_cmd(["git", "clone", "--depth", "1", clone_url, verify_dir])
+        if result.returncode != 0:
+            print(f"  回读 clone 失败: {result.stderr.strip()[:300]}")
+            return False
+        verified = run_cmd(["git", "rev-parse", "HEAD"], cwd=verify_dir)
+        if verified.returncode != 0 or verified.stdout.strip() != local_sha:
+            print("  回读时源仓库已变化")
+            return False
+        if not _pull_directory_files(verify_dir, "目录文件远端回读失败"):
+            return False
+        try:
+            if files_digest(verify_dir) != generated:
+                print("  目录文件远端回读哈希不匹配")
+                return False
+        except OSError as error:
+            print(f"  目录文件远端回读失败: {error}")
+            return False
+    return True
+
+
+def _read_only_revision(result):
+    fields = result.stdout.split()
+    if len(fields) == 2 and fields[1] == "HEAD" and REVISION.fullmatch(fields[0]):
+        print(f"  已确认只读来源版本: {fields[0]}")
+        return fields[0]
+    print("  无法确认只读来源版本")
+    return None
+
+
 def process_repo(repo_path, clone_url=None):
     repo_name = repo_path.split("/")[-1]
     clone_url = clone_url or f"https://huggingface.co/{repo_path}"
@@ -76,118 +205,33 @@ def process_repo(repo_path, clone_url=None):
 
     if repo_path == f"datasets/{MZDBL}":
         # The search build lists the pinned tree; this source has no catalogue writer.
-        fields = result.stdout.split()
-        if len(fields) == 2 and fields[1] == "HEAD" and REVISION.fullmatch(fields[0]):
-            print(f"  已确认只读来源版本: {fields[0]}")
-            return fields[0]
-        print("  无法确认只读来源版本")
-        return None
+        return _read_only_revision(result)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        repo_dir = os.path.join(tmpdir, "repo")
-        result = run_cmd(["git", "clone", "--depth", "1", clone_url, repo_dir])
-        if result.returncode != 0:
-            print(f"  clone 失败: {result.stderr.strip()}")
+        prepared = _prepare_repo(tmpdir, clone_url)
+        if prepared is None:
+            return None
+        repo_dir, original = prepared
+        generated = _generate_directory_files(repo_dir)
+        if generated is None:
             return None
 
-        # Directory files are Git LFS objects. The clone deliberately skips
-        # other large files, but these two files must be smudged before we can
-        # compare generated content with the current repository version.
-        result = run_cmd(
-            ["git", "lfs", "pull", "--include", ",".join(DIRECTORY_FILES)],
-            cwd=repo_dir,
-            extra_env={"GIT_LFS_SKIP_SMUDGE": "0"},
-        )
-        if result.returncode != 0:
-            print(f"  LFS 目录文件下载失败: {result.stderr.strip()[:300]}")
+        changed = _publish_generated(repo_dir, original, generated)
+        if changed is None:
             return None
-        try:
-            original = files_digest(repo_dir)
-        except FileNotFoundError:
-            original = None
-
-        # Execute the pipeline-owned generator without copying over, or ever
-        # deleting, a source repository's own mul.py.
-        result = subprocess.run([sys.executable, MUL_PY_PATH, repo_dir], cwd=repo_dir, capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"  mul.py 失败: {result.stderr.strip()[:300]}")
-            return None
-
-        # Check that generation produced both files. Untracked or previously
-        # deleted files are then discovered by status and staged normally.
-        missing = [name for name in DIRECTORY_FILES if not os.path.isfile(os.path.join(repo_dir, name))]
-        if missing:
-            print("  生成后目录文件缺失: " + ", ".join(missing))
-            return None
-        generated = files_digest(repo_dir)
-        result = run_cmd(["git", "status", "--porcelain", "--", *DIRECTORY_FILES], cwd=repo_dir)
-        if result.returncode != 0:
-            print("  git status 失败")
-            return None
-        changed = bool(result.stdout.strip())
-        if not changed:
-            if original != generated:
-                print("  Git 未报告生成结果变化，但目录文件哈希不一致")
-                return None
-            print("  目录文件无变化")
-        else:
-            result = run_cmd(["git", "add", *DIRECTORY_FILES], cwd=repo_dir)
-            if result.returncode != 0:
-                print(f"  git add 失败: {result.stderr.strip()[:300]}")
-                return None
-            result = run_cmd([
-                "git", "-c", "user.name=vomebook", "-c", "user.email=vomebook@gmail.com",
-                "commit", "-m", f"{AUTO_COMMIT_PREFIX} [{beijing_now_str()}] [auto-bot]",
-            ], cwd=repo_dir, extra_env={
-                'GIT_AUTHOR_NAME': 'vomebook', 'GIT_AUTHOR_EMAIL': 'vomebook@gmail.com',
-                'GIT_COMMITTER_NAME': 'vomebook', 'GIT_COMMITTER_EMAIL': 'vomebook@gmail.com',
-            })
-            if result.returncode != 0:
-                print(f"  git commit 失败: {result.stderr.strip()[:300]}")
-                return None
-            result = run_cmd(["git", "push"], cwd=repo_dir)
-            if result.returncode != 0:
-                print(f"  push 失败: {result.stderr.strip()[:300]}")
-                return None
-            print("  推送成功")
 
         # The caller may consume these catalogs only at the exact verified
         # revision.  A concurrent source update must not be labelled current.
-        local = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir)
-        remote = run_cmd(["git", "ls-remote", clone_url, "HEAD"])
-        local_sha = local.stdout.strip() if local.returncode == 0 else ""
-        remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.split() else ""
-        if not local_sha or local_sha != remote_sha:
-            print("  目录版本回读失败或源仓库已变化")
+        local_sha = _read_back_revision(repo_dir, clone_url)
+        if local_sha is None:
             return None
         # For unchanged files the initial LFS pull already fetched the exact
         # remote bytes, and their hashes match the freshly generated output.
         # For a push, re-fetch the exact commit and verify its LFS payloads.
-        if changed:
-            with tempfile.TemporaryDirectory() as verify_dir:
-                result = run_cmd(["git", "clone", "--depth", "1", clone_url, verify_dir])
-                if result.returncode != 0:
-                    print(f"  回读 clone 失败: {result.stderr.strip()[:300]}")
-                    return None
-                verified = run_cmd(["git", "rev-parse", "HEAD"], cwd=verify_dir)
-                if verified.returncode != 0 or verified.stdout.strip() != local_sha:
-                    print("  回读时源仓库已变化")
-                    return None
-                result = run_cmd(["git", "lfs", "pull", "--include", ",".join(DIRECTORY_FILES)],
-                                 cwd=verify_dir, extra_env={"GIT_LFS_SKIP_SMUDGE": "0"})
-                if result.returncode != 0:
-                    print(f"  目录文件远端回读失败: {result.stderr.strip()[:300]}")
-                    return None
-                try:
-                    if files_digest(verify_dir) != generated:
-                        print("  目录文件远端回读哈希不匹配")
-                        return None
-                except OSError as error:
-                    print(f"  目录文件远端回读失败: {error}")
-                    return None
+        if changed and not _verify_remote(clone_url, local_sha, generated):
+            return None
         print(f"  已确认目录版本: {local_sha}")
         return local_sha
-
 
 def main():
     output = os.environ.get("DIRECTORY_REVISIONS_FILE", "")

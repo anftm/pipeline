@@ -32,8 +32,7 @@ def _reset_identity(pointer, catalog, receipt):
         raise ValueError('document reset receipt does not bind the current generation')
 
 
-def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
-    """Produce deterministic in-memory projection evidence, never a write plan."""
+def _validate_parent(pointer, catalog, receipt):
     if not isinstance(pointer, dict) or pointer.get('generation') != fixed.PARENT_V3:
         raise ValueError('v3 parent changed')
     if (pointer.get('version') != 1 or pointer.get('kind') != 'reader-reading-pointer'
@@ -48,6 +47,9 @@ def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
     if pointer.get('catalog') != old_ref or pointer.get('resources') != [old_ref]:
         raise ValueError('v3 parent pointer differs')
     _reset_identity(pointer, catalog, receipt)
+
+
+def _load_old_sidecar(catalog, old_base_raw):
     if type(old_base_raw) is not bytes or hashlib.sha256(old_base_raw).hexdigest() != fixed.SIDECAR_SHA256:
         raise ValueError('original canonical sidecar bytes differ')
     old_base_ref = catalog.get('base_sidecar')
@@ -63,6 +65,10 @@ def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
         old_sidecar = json.loads(expanded)
     except (OSError, ValueError) as error:
         raise ValueError('invalid old sidecar snapshot') from error
+    return old_sidecar
+
+
+def _validate_sidecar(catalog, old_sidecar, new_sidecar):
     fixed.validate_route_change(old_sidecar, new_sidecar)
     if ({key: value for key, value in old_sidecar.items() if key != 'f'}
             != {key: value for key, value in new_sidecar.items() if key != 'f'}):
@@ -72,6 +78,8 @@ def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
     if set(catalog) != allowed:
         raise ValueError('v3 catalog fields need independent review')
 
+
+def _proposed_state(pointer, catalog, receipt, new_sidecar):
     packed = gzip.compress(publication.encode(new_sidecar), compresslevel=9, mtime=0)
     packed_sha = hashlib.sha256(packed).hexdigest()
     base_ref = publication.metadata(fixed.ASSETS,
@@ -89,10 +97,24 @@ def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
     proposed_pointer = {'version': 1, 'kind': 'reader-reading-pointer', 'generation': generation,
                         'catalog': proposed_ref, 'resources': [proposed_ref]}
     projection = publication.project_sidecar(new_sidecar, proposed_catalog)
+    return packed_sha, base_ref, generation, proposed_catalog, proposed_pointer, projection
+
+
+def _validate_projection(old_sidecar, projection):
     changed = {key for key in old_sidecar['f'].keys() | projection['f'].keys()
                if old_sidecar['f'].get(key) != projection['f'].get(key)}
     if changed != {fixed.SOURCE_KEY} or projection['f'].get(fixed.SOURCE_KEY) != fixed.route(fixed.ROOT):
         raise ValueError('projected routes differ outside the exact CHM')
+
+
+def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
+    """Produce deterministic in-memory projection evidence, never a write plan."""
+    _validate_parent(pointer, catalog, receipt)
+    old_sidecar = _load_old_sidecar(catalog, old_base_raw)
+    _validate_sidecar(catalog, old_sidecar, new_sidecar)
+    (packed_sha, base_ref, generation,
+     proposed_catalog, proposed_pointer, projection) = _proposed_state(pointer, catalog, receipt, new_sidecar)
+    _validate_projection(old_sidecar, projection)
     # Existing document GC insists its durable receipt names the *current*
     # generation and base, not merely an inherited reset id. This model never
     # rewrites or authorizes that receipt; the conflict remains a blocker.
@@ -101,6 +123,44 @@ def simulate(pointer, catalog, old_base_raw, new_sidecar, receipt):
             'base_snapshot_sha256': packed_sha, 'current_reset_receipt_compatible': compatibility,
             'live_projection_verified': False, 'consumer_acceptance_proved': False,
             'recovery_authorized': False, 'gc_authorized': False}
+
+
+def _validate_projection_identity(pointer, catalog, catalog_ref, expected):
+    if (pointer.get('version') != 1 or pointer.get('kind') != 'reader-reading-pointer'
+            or pointer.get('generation') != catalog['generation'] or pointer.get('catalog') != catalog_ref
+            or pointer.get('resources') != [catalog_ref] or not isinstance(expected, dict)
+            or expected.get('v') != 1 or not isinstance(expected.get('f'), dict)
+            or expected['f'].get(fixed.SOURCE_KEY) != fixed.route(fixed.ROOT)
+            or expected.get('v3') != {'generation': catalog['generation'],
+                                      'catalog_sha256': catalog_ref['sha256'], 'files': len(catalog['files'])}):
+        raise ValueError('synthetic projection identity differs')
+
+
+def _validate_consumer_receipt(receipt, surface, pointer, catalog):
+    if (not isinstance(receipt, dict) or receipt.get('version') != 1
+            or receipt.get('surface') != surface or receipt.get('active') is not True
+            or receipt.get('generation') != pointer['generation']
+            or receipt.get('catalog_sha256') != pointer['catalog']['sha256']
+            or receipt.get('files') != len(catalog['files'])):
+        raise ValueError('synthetic consumer identity differs: ' + surface)
+
+
+def _validate_pages_receipt(surface, receipt, projection):
+    if surface == 'pages':
+        packed = gzip.compress(publication.encode(projection), compresslevel=9, mtime=0)
+        if (receipt.get('reader_contract') != 'pdf-reading-v3-v1'
+                or receipt.get('sidecar_sha256') != hashlib.sha256(packed).hexdigest()):
+            raise ValueError('synthetic Pages receipt differs from its projection')
+
+
+def _validate_consumer_fixture(surface, fixture, pointer, catalog, expected):
+    if not isinstance(fixture, dict) or set(fixture) != {'receipt', 'projection'}:
+        raise ValueError('invalid synthetic consumer fixture')
+    receipt, projection = fixture['receipt'], fixture['projection']
+    _validate_consumer_receipt(receipt, surface, pointer, catalog)
+    if projection != expected:
+        raise ValueError('synthetic consumer complete projection differs: ' + surface)
+    _validate_pages_receipt(surface, receipt, projection)
 
 
 def evaluate_fixture_receipts(simulation, fixtures):
@@ -112,30 +172,8 @@ def evaluate_fixture_receipts(simulation, fixtures):
     publication.validate_catalog(catalog)
     catalog_ref = publication.metadata(fixed.ASSETS,
         f"reader-index/v3/generations/{catalog['generation']}/catalog.json", publication.encode(catalog))
-    if (pointer.get('version') != 1 or pointer.get('kind') != 'reader-reading-pointer'
-            or pointer.get('generation') != catalog['generation'] or pointer.get('catalog') != catalog_ref
-            or pointer.get('resources') != [catalog_ref] or not isinstance(expected, dict)
-            or expected.get('v') != 1 or not isinstance(expected.get('f'), dict)
-            or expected['f'].get(fixed.SOURCE_KEY) != fixed.route(fixed.ROOT)
-            or expected.get('v3') != {'generation': catalog['generation'],
-                                      'catalog_sha256': catalog_ref['sha256'], 'files': len(catalog['files'])}):
-        raise ValueError('synthetic projection identity differs')
+    _validate_projection_identity(pointer, catalog, catalog_ref, expected)
     for surface, fixture in fixtures.items():
-        if not isinstance(fixture, dict) or set(fixture) != {'receipt', 'projection'}:
-            raise ValueError('invalid synthetic consumer fixture')
-        receipt, projection = fixture['receipt'], fixture['projection']
-        if (not isinstance(receipt, dict) or receipt.get('version') != 1
-                or receipt.get('surface') != surface or receipt.get('active') is not True
-                or receipt.get('generation') != pointer['generation']
-                or receipt.get('catalog_sha256') != pointer['catalog']['sha256']
-                or receipt.get('files') != len(catalog['files'])):
-            raise ValueError('synthetic consumer identity differs: ' + surface)
-        if projection != expected:
-            raise ValueError('synthetic consumer complete projection differs: ' + surface)
-        if surface == 'pages':
-            packed = gzip.compress(publication.encode(projection), compresslevel=9, mtime=0)
-            if (receipt.get('reader_contract') != 'pdf-reading-v3-v1'
-                    or receipt.get('sidecar_sha256') != hashlib.sha256(packed).hexdigest()):
-                raise ValueError('synthetic Pages receipt differs from its projection')
+        _validate_consumer_fixture(surface, fixture, pointer, catalog, expected)
     return {'synthetic_fixtures_match': True, 'live_projection_verified': False,
             'consumer_acceptance_proved': False, 'recovery_authorized': False, 'gc_authorized': False}

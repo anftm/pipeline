@@ -57,6 +57,64 @@ def fetch(client, path, params=None):
     return response.json()
 
 
+def _parse_created(run):
+    try:
+        return datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError('target run has no valid creation timestamp') from error
+
+
+def _run_matches_target(run, run_id, expected_sha):
+    if run.get('id') != run_id:
+        return False
+    if run.get('repository', {}).get('id') != REPO_ID:
+        return False
+    if run.get('path', '').split('@', 1)[0] != WORKFLOW_PATH:
+        return False
+    if run.get('workflow_id') != WORKFLOW_ID:
+        return False
+    if run.get('event') != 'workflow_dispatch':
+        return False
+    if run.get('head_sha') != expected_sha:
+        return False
+    if run.get('status') != 'queued':
+        return False
+    if run.get('conclusion') is not None:
+        return False
+    if run.get('run_attempt') != 1:
+        return False
+    return True
+
+
+def _attempt_matches_target(attempt, run_id, created, now):
+    if attempt.get('id') != run_id:
+        return False
+    if attempt.get('status') != 'queued':
+        return False
+    if attempt.get('run_attempt') != 1:
+        return False
+    if created.tzinfo is None:
+        return False
+    if now - created <= timedelta(days=14):
+        return False
+    return True
+
+
+def _has_no_activity(jobs, latest, artifacts, checks):
+    if any(type(value.get('total_count')) is not int or value['total_count'] != 0
+           for value in (jobs, latest, artifacts, checks)):
+        return False
+    if jobs.get('jobs') != []:
+        return False
+    if latest.get('jobs') != []:
+        return False
+    if artifacts.get('artifacts') != []:
+        return False
+    if checks.get('check_runs') != []:
+        return False
+    return True
+
+
 def snapshot(client, run_id, expected_sha, *, now=None):
     path = f'/actions/runs/{run_id}'
     run = fetch(client, path)
@@ -65,22 +123,11 @@ def snapshot(client, run_id, expected_sha, *, now=None):
     latest = fetch(client, path + '/jobs', {'filter': 'latest', 'per_page': 100})
     artifacts = fetch(client, path + '/artifacts', {'per_page': 100})
     checks = fetch(client, f"/check-suites/{run['check_suite_id']}/check-runs", {'per_page': 100})
-    try:
-        created = datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
-    except (KeyError, TypeError, ValueError) as error:
-        raise RuntimeError('target run has no valid creation timestamp') from error
+    created = _parse_created(run)
     now = now or datetime.now(timezone.utc)
-    if (run.get('id') != run_id or run.get('repository', {}).get('id') != REPO_ID
-            or run.get('path', '').split('@', 1)[0] != WORKFLOW_PATH
-            or run.get('workflow_id') != WORKFLOW_ID or run.get('event') != 'workflow_dispatch'
-            or run.get('head_sha') != expected_sha or run.get('status') != 'queued'
-            or run.get('conclusion') is not None or run.get('run_attempt') != 1
-            or attempt.get('id') != run_id or attempt.get('status') != 'queued'
-            or attempt.get('run_attempt') != 1 or created.tzinfo is None or now - created <= timedelta(days=14)
-            or any(type(value.get('total_count')) is not int or value['total_count'] != 0
-                   for value in (jobs, latest, artifacts, checks))
-            or jobs.get('jobs') != [] or latest.get('jobs') != []
-            or artifacts.get('artifacts') != [] or checks.get('check_runs') != []):
+    if (not _run_matches_target(run, run_id, expected_sha)
+            or not _attempt_matches_target(attempt, run_id, created, now)
+            or not _has_no_activity(jobs, latest, artifacts, checks)):
         raise RuntimeError('target run identity or eligibility changed: ' + str(run_id))
     return {'run': run, 'attempt': attempt, 'jobs_all': jobs, 'jobs_latest': latest,
             'artifacts': artifacts, 'check_runs': checks}

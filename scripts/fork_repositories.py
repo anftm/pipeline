@@ -74,6 +74,19 @@ def wait_for_fork(token: str, repo: str) -> bool:
     return False
 
 
+def _enable_branch_cleanup(token: str, repo: str, mirror_path: str) -> None:
+    status, update = api_request(token, "PATCH", mirror_path, {"delete_branch_on_merge": True})
+    if status == 200:
+        print(f"[{repo}] enabled automatic merged-branch deletion")
+    elif status in (403, 404, 422):
+        # Repository settings are optional housekeeping and a fork may be
+        # administered by the upstream owner. Do not fail archive syncing
+        # (and its data branches) because this cosmetic setting is refused.
+        print(f"[{repo}] branch cleanup setting not writable ({status}); continuing")
+    else:
+        raise RuntimeError(f"[{repo}] branch cleanup setting failed ({status}): {update.get('message', update)}")
+
+
 def ensure_fork(token: str, repo: str) -> str:
     upstream_path = repo_path(UPSTREAM_OWNER, repo)
     mirror_path = repo_path(MIRROR_OWNER, repo)
@@ -96,16 +109,7 @@ def ensure_fork(token: str, repo: str) -> str:
         raise RuntimeError(f"[{repo}] mirror lookup failed ({status}): {data.get('message', data)}")
 
     if not data.get("delete_branch_on_merge"):
-        status, update = api_request(token, "PATCH", mirror_path, {"delete_branch_on_merge": True})
-        if status == 200:
-            print(f"[{repo}] enabled automatic merged-branch deletion")
-        elif status in (403, 404, 422):
-            # Repository settings are optional housekeeping and a fork may be
-            # administered by the upstream owner. Do not fail archive syncing
-            # (and its data branches) because this cosmetic setting is refused.
-            print(f"[{repo}] branch cleanup setting not writable ({status}); continuing")
-        else:
-            raise RuntimeError(f"[{repo}] branch cleanup setting failed ({status}): {update.get('message', update)}")
+        _enable_branch_cleanup(token, repo, mirror_path)
 
     status, data = api_request(token, "GET", upstream_path)
     if status != 200:
@@ -184,6 +188,10 @@ def sync_branch(token: str, repo: str, branch: str) -> None:
             f"{comparison.get('message', comparison)}"
         )
 
+    _fast_forward_branch(token, repo, branch, upstream_sha)
+
+
+def _fast_forward_branch(token: str, repo: str, branch: str, upstream_sha: str) -> None:
     status, data = api_request(
         token,
         "PATCH",
@@ -237,11 +245,7 @@ def clean_resolved_temporary_branches(token: str, repo: str, upstream: set[str],
             delete_branch(token, repo, branch)
 
 
-def inspect_fork(token: str, number: int) -> dict:
-    """Compare one existing fork without creating, updating, or deleting refs."""
-    if not 0 <= number <= 31:
-        raise ValueError('archive number must be between 0 and 31')
-    repo = f'banned-historical-archives{number}'
+def _inspect_repositories(token: str, repo: str) -> tuple[dict, dict, str]:
     repositories = {}
     for owner in (UPSTREAM_OWNER, MIRROR_OWNER):
         status, data = api_request(token, 'GET', repo_path(owner, repo))
@@ -256,38 +260,51 @@ def inspect_fork(token: str, number: int) -> dict:
     default = upstream.get('default_branch')
     if not isinstance(default, str) or not default:
         raise ValueError('upstream default branch is missing')
+    return upstream, mirror, default
+
+
+def _inspect_branch_relation(token: str, repo: str, name: str, upstream_sha, mirror_sha) -> str:
+    if upstream_sha is None:
+        return 'mirror-only'
+    if mirror_sha is None:
+        return 'upstream-only'
+    if upstream_sha == mirror_sha:
+        return 'identical'
+    if name in GENERATED_BRANCHES:
+        return 'generated-not-compared'
+    compare = (f'{repo_path(MIRROR_OWNER, repo)}/compare/'
+               f'{urllib.parse.quote(upstream_sha, safe="")}...{urllib.parse.quote(mirror_sha, safe="")}')
+    status, data = api_request(token, 'GET', compare)
+    if status == 404:
+        return 'unknown-not-found'
+    if status == 200 and isinstance(data, dict) and data.get('status') in {
+            'identical', 'ahead', 'behind', 'diverged'}:
+        return data['status']  # mirror relative to the upstream SHA
+    raise RuntimeError(f'[{repo}/{name}] read-only compare failed ({status})')
+
+
+def _inspect_branch(token: str, repo: str, name: str, upstream_branches: set[str], mirror_branches: set[str]) -> dict:
+    a = branch_sha(token, UPSTREAM_OWNER, repo, name) if name in upstream_branches else None
+    b = branch_sha(token, MIRROR_OWNER, repo, name) if name in mirror_branches else None
+    if ((name in upstream_branches and not re.fullmatch(r'[0-9a-f]{40}', str(a or '')))
+            or (name in mirror_branches and not re.fullmatch(r'[0-9a-f]{40}', str(b or '')))):
+        raise RuntimeError('branch listing changed or contains an invalid revision during read-only inspection')
+    relation = _inspect_branch_relation(token, repo, name, a, b)
+    return {'branch': name, 'upstream': a, 'mirror': b,
+            'equal': a == b if a is not None and b is not None else False,
+            'mirror_relation': relation}
+
+
+def inspect_fork(token: str, number: int) -> dict:
+    """Compare one existing fork without creating, updating, or deleting refs."""
+    if not 0 <= number <= 31:
+        raise ValueError('archive number must be between 0 and 31')
+    repo = f'banned-historical-archives{number}'
+    upstream, mirror, default = _inspect_repositories(token, repo)
     upstream_branches = set(list_branches(token, UPSTREAM_OWNER, repo))
     mirror_branches = set(list_branches(token, MIRROR_OWNER, repo))
     names = sorted((upstream_branches | mirror_branches) & (MANAGED_BRANCHES | {default}))
-    differences = []
-    for name in names:
-        a = branch_sha(token, UPSTREAM_OWNER, repo, name) if name in upstream_branches else None
-        b = branch_sha(token, MIRROR_OWNER, repo, name) if name in mirror_branches else None
-        if ((name in upstream_branches and not re.fullmatch(r'[0-9a-f]{40}', str(a or '')))
-                or (name in mirror_branches and not re.fullmatch(r'[0-9a-f]{40}', str(b or '')))):
-            raise RuntimeError('branch listing changed or contains an invalid revision during read-only inspection')
-        if a is None:
-            relation = 'mirror-only'
-        elif b is None:
-            relation = 'upstream-only'
-        elif a == b:
-            relation = 'identical'
-        elif name in GENERATED_BRANCHES:
-            relation = 'generated-not-compared'
-        else:
-            compare = (f'{repo_path(MIRROR_OWNER, repo)}/compare/'
-                       f'{urllib.parse.quote(a, safe="")}...{urllib.parse.quote(b, safe="")}')
-            status, data = api_request(token, 'GET', compare)
-            if status == 404:
-                relation = 'unknown-not-found'
-            elif status == 200 and isinstance(data, dict) and data.get('status') in {
-                    'identical', 'ahead', 'behind', 'diverged'}:
-                relation = data['status']  # mirror relative to the upstream SHA
-            else:
-                raise RuntimeError(f'[{repo}/{name}] read-only compare failed ({status})')
-        differences.append({'branch': name, 'upstream': a, 'mirror': b,
-                            'equal': a == b if a is not None and b is not None else False,
-                            'mirror_relation': relation})
+    differences = [_inspect_branch(token, repo, name, upstream_branches, mirror_branches) for name in names]
     return {'version': 1, 'kind': 'bha-fork-readonly-report', 'archive': number,
             'upstream': upstream['full_name'], 'mirror': mirror['full_name'],
             'default_branch': default, 'managed_branches': differences,

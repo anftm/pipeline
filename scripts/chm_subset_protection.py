@@ -16,10 +16,7 @@ except ImportError:
     import publish_reader_v3 as publication
 
 
-def prepare(before_raw, withheld):
-    """Append only the exact withheld identities to the supplied retention root."""
-    if not isinstance(before_raw, bytes) or not before_raw or not isinstance(withheld, list) or not withheld:
-        raise ValueError('missing retention bytes or withheld inventory')
+def _decode_retention_root(before_raw):
     try:
         before = json.loads(before_raw)
     except (TypeError, ValueError) as error:
@@ -30,23 +27,39 @@ def prepare(before_raw, withheld):
             or before.get('inventory_sha256') != subset.chm.preview.INVENTORY_SHA256
             or not isinstance(before.get('resources'), list) or not before['resources']):
         raise ValueError('invalid original retention root identity')
+    return before
+
+
+def _validate_original_reference(ref, existing):
+    if (not isinstance(ref, dict) or set(ref) != {'bucket', 'path', 'bytes', 'role', 'sha256'}
+            or ref['bucket'] != subset.ASSETS or not isinstance(ref['path'], str)
+            or not subset.SOURCE.fullmatch(ref['path']) or type(ref['bytes']) is not int or ref['bytes'] < 1
+            or ref['role'] != 'runtime' or not isinstance(ref['sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', ref['sha256']) or ref['path'] in existing):
+        raise ValueError('original chapter retention references are invalid or duplicate')
+
+
+def _validate_withheld_target(row, keep, existing):
+    if (not isinstance(row, dict) or set(row) != {'bucket', 'path', 'bytes', 'sha256'}
+            or row['bucket'] != subset.ASSETS or not isinstance(row['path'], str)
+            or not subset.TARGET.fullmatch(row['path']) or row['path'] in keep or row['path'] in existing
+            or type(row['bytes']) is not int or row['bytes'] < 1 or not isinstance(row['sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', row['sha256'])):
+        raise ValueError('withheld target identity is invalid or duplicate')
+
+
+def prepare(before_raw, withheld):
+    """Append only the exact withheld identities to the supplied retention root."""
+    if not isinstance(before_raw, bytes) or not before_raw or not isinstance(withheld, list) or not withheld:
+        raise ValueError('missing retention bytes or withheld inventory')
+    before = _decode_retention_root(before_raw)
     existing = set()
     for ref in before['resources']:
-        if (not isinstance(ref, dict) or set(ref) != {'bucket', 'path', 'bytes', 'role', 'sha256'}
-                or ref['bucket'] != subset.ASSETS or not isinstance(ref['path'], str)
-                or not subset.SOURCE.fullmatch(ref['path']) or type(ref['bytes']) is not int or ref['bytes'] < 1
-                or ref['role'] != 'runtime' or not isinstance(ref['sha256'], str)
-                or not re.fullmatch(r'[0-9a-f]{64}', ref['sha256']) or ref['path'] in existing):
-            raise ValueError('original chapter retention references are invalid or duplicate')
+        _validate_original_reference(ref, existing)
         existing.add(ref['path'])
     keep = {}
     for row in withheld:
-        if (not isinstance(row, dict) or set(row) != {'bucket', 'path', 'bytes', 'sha256'}
-                or row['bucket'] != subset.ASSETS or not isinstance(row['path'], str)
-                or not subset.TARGET.fullmatch(row['path']) or row['path'] in keep or row['path'] in existing
-                or type(row['bytes']) is not int or row['bytes'] < 1 or not isinstance(row['sha256'], str)
-                or not re.fullmatch(r'[0-9a-f]{64}', row['sha256'])):
-            raise ValueError('withheld target identity is invalid or duplicate')
+        _validate_withheld_target(row, keep, existing)
         keep[row['path']] = row
     result = copy.deepcopy(before)
     result['resources'].extend({'bucket': row['bucket'], 'path': row['path'], 'bytes': row['bytes'],

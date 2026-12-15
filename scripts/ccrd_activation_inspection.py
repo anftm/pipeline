@@ -31,21 +31,33 @@ def _get(url: str, limit: int) -> bytes:
     return data
 
 
-def decode(raw: bytes, generation: str, manifest_sha256: str) -> dict:
+def _validate_generation(generation: str) -> None:
     if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
         raise ValueError('invalid CCRD generation')
-    lifecycle.sha(manifest_sha256)
+
+
+def _parse_activation(raw: bytes):
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ACTIVATION:
         raise ValueError('CCRD activation bytes are missing or oversized')
     try:
-        value = json.loads(raw)
+        return json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError('invalid CCRD activation JSON') from error
+
+
+def _validate_activation(value, generation: str, manifest_sha256: str) -> None:
     if (not isinstance(value, dict) or set(value) != {'version', 'kind', 'bucket', 'path', 'sha256'}
             or type(value['version']) is not int or value['version'] != 1
             or value['kind'] != 'ccrd-index-activation' or value['bucket'] != lifecycle.BUCKET
             or value['path'] != f'generations/{generation}/manifest.json' or value['sha256'] != manifest_sha256):
         raise ValueError('CCRD Space activation differs from the expected manifest')
+
+
+def decode(raw: bytes, generation: str, manifest_sha256: str) -> dict:
+    _validate_generation(generation)
+    lifecycle.sha(manifest_sha256)
+    value = _parse_activation(raw)
+    _validate_activation(value, generation, manifest_sha256)
     return value
 
 

@@ -161,7 +161,8 @@ class ChmGcWindowTests(unittest.TestCase):
                 (inputs, ['inputs', '--apply', '--output', 'ignored.json'], 'scripts.reader_gc_store.CollectionStore')):
             with self.subTest(module=module.__name__), tempfile.TemporaryDirectory(prefix='gc-chm-guard-test-') as tmp:
                 store = Mock()
-                store.read_bytes.side_effect = FileNotFoundError  # no terminal document-reset receipt
+                # No completed receipt: the read-only replay path must fall through to the guard.
+                store.read_bytes.side_effect = FileNotFoundError
                 blocked = RuntimeError('blocked by CHM')
                 actual_argv = [*argv[:-1], str(Path(tmp) / 'output.json')]
                 with patch('sys.argv', actual_argv), patch.object(module, 'assert_collector_context'), \
@@ -173,6 +174,10 @@ class ChmGcWindowTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'blocked by CHM'):
                         module.main()
                     call.assert_called_once_with(store)
+                    if module is documents:
+                        store.read_bytes.assert_called_once_with(
+                            documents.reset.ASSETS,
+                            'reader-index/gc/document-reset/documents-20261025/document-pages/collection.json')
                     store.delete.assert_not_called()
                     store.put_bytes.assert_not_called()
                     store.put_json.assert_not_called()

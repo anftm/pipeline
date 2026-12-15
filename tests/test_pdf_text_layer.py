@@ -244,6 +244,24 @@ class TextLayerTests(unittest.TestCase):
         self.assertEqual(accepted['quality'],'partially-reviewed')
         self.assertIn('BÉNIN',accepted['text'])
 
+    def test_correction_rejections_keep_cas_and_review_check_order(self):
+        original = layer.from_page(raw_page(), 'a' * 64)
+        proposal = self.visual_proposal(original)
+        oversized = {**proposal, 'additions': [{}] * 1001}
+        for baseline, correction, actor, error in (
+            ({**original, 'page': False}, proposal, '', 'invalid text layer page'),
+            (original, {**proposal, 'base_generation': '0' * 64}, '', 'acceptance actor required'),
+            (original, {**proposal, 'base_generation': '0' * 64, 'replacements': None},
+             'reviewer', 'stale or mismatched correction'),
+            (original, {**proposal, 'replacements': None, 'formula_relations': {}},
+             'reviewer', 'invalid correction replacements'),
+            (original, {**oversized, 'visual_review': {}}, 'reviewer',
+             'positioned correction requires exact-source visual review'),
+            (original, oversized, 'reviewer', 'invalid positioned correction scope'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, f'^{error}$'):
+                layer.accept_proposal(baseline, correction, actor=actor)
+
     def test_positioned_changes_need_source_review_and_exact_complete_order(self):
         original=layer.from_page(raw_page('real text'),'a'*64,'en')
         proposal=self.visual_proposal(original)
@@ -478,6 +496,44 @@ class TextLayerTests(unittest.TestCase):
         result = layer.from_page(raw_page(text), "a" * 64)
         self.assertEqual(result["regions"][0]["end"], 4)
         self.assertEqual(result["text"], text)
+
+    def test_flow_diagram_preserves_source_members_and_validates_routes_in_order(self):
+        blocks = [{'t': 'Start', 'b': [.12, .12, .28, .24], 'c': 1},
+                  {'t': '⋮', 'b': [.19, .26, .21, .3], 'c': 1},
+                  {'t': 'End', 'b': [.72, .12, .88, .24], 'c': 1}]
+        raw = {**raw_page(), **ocr_layout.arrange(blocks, 100, 200)}
+        first = {'id': 'start', 'box': [.1, .1, .3, .3], 'blocks': [0, 1], 'label_block': 0,
+                 'marks': [{'kind': 'vertical-dots', 'operator_block': 1,
+                            'boxes': [[.19, .26, .21, .27], [.19, .275, .21, .285], [.19, .29, .21, .3]],
+                            'source_pixels_sha256': 'b' * 64}]}
+        last = {'id': 'end', 'box': [.7, .1, .9, .3], 'blocks': [2], 'label_block': 2}
+        edge = {'from': 'start', 'to': 'end', 'path': [[.3, .2], [.7, .2]], 'arrow_direction': 'right',
+                'evidence': {'arrowhead': {'direction': 'right'}, 'source_path_sha256': 'c' * 64}}
+        raw['layout']['flow_diagrams'] = [{'box': [.1, .1, .9, .3], 'source_pixels_sha256': 'd' * 64,
+                                            'nodes': [first, last], 'edges': [edge]}]
+        before = copy.deepcopy(raw)
+        original = layer.from_page(raw, 'a' * 64)
+        self.assertEqual(raw, before)
+        diagram = original['flow_diagrams'][0]
+        self.assertEqual(diagram['edges'], [edge])
+        self.assertEqual(diagram['nodes'][0]['region_ids'], ['b0', 'b1'])
+        self.assertEqual(diagram['nodes'][0]['label_region_id'], 'b0')
+        self.assertEqual(diagram['nodes'][0]['marks'][0]['operator_region_id'], 'b1')
+        for path, message in (([[.3, .2], [.7, .25]], 'flow path is not orthogonal'),
+                              ([[.2, .2], [.7, .2]], 'flow connection misses its original source node'),
+                              (edge['path'], 'flow arrow direction differs from source route')):
+            bad_edge = {**edge, 'path': path, 'arrow_direction': 'left'}
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, f'^{message}$'):
+                layer.validate_flow_diagrams([{**diagram, 'edges': [bad_edge]}], original['regions'])
+        proposal = self.visual_proposal(original)
+        proposal['replacements'] = [{'region_id': 'b1', 'before': '⋮', 'after': '.'}]
+        with self.assertRaisesRegex(ValueError, '^flow dots token differs from its source mark$'):
+            layer.accept_proposal(original, proposal, actor='reviewer')
+        proposal.update(replacements=[], region_order=['b0', 'b2'],
+                        exclusions=[{'region_id': 'b1', 'before': '⋮', 'classification': 'scan-artifact',
+                                     'evidence': {'crop_sha256': 'e' * 64, 'reason': 'Source mark check'}}])
+        with self.assertRaisesRegex(ValueError, '^reviewed exclusion cannot silently remove a table member$'):
+            layer.accept_proposal(original, proposal, actor='reviewer')
 
     def test_mixed_region_writing_modes_survive_page_default(self):
         blocks = [{"t": "Header", "b": [.1, .01, .9, .06], "c": 1, "s": "ocr"},

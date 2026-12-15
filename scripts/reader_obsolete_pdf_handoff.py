@@ -94,89 +94,146 @@ def reference_after(store, config):
     return json.loads(raw)
 
 
-def verify_replacements(store, config, intent, metadata, projection):
-    """Bind all 30 targets to eight source pairs and their exact live replacements."""
-    mutations = {(m['bucket'], m['path']): m for m in
-                 (operation._unpacked(row) for row in intent['mutations'])}
-    roots = {(r['bucket'], r['path']): r for r in intent['root_proofs']}
+def _replacement_mutations(intent):
+    return {(mutation['bucket'], mutation['path']): mutation for mutation in
+            (operation._unpacked(row) for row in intent['mutations'])}
+
+
+def _replacement_target_roots(intent):
     targets = intent['target_delete_paths']
     require(len(targets) == len(set(targets)) == 30, 'expected thirty obsolete targets')
     target_roots = {path.rsplit('/', 1)[0] for path in targets}
     require(len(target_roots) == 15 and set(targets) == {
         root + '/' + name for root in target_roots for name in ('document.pdf', 'derived-manifest.json')},
         'obsolete targets are not exact PDF/manifest pairs')
+    return targets, target_roots
 
-    def original_manifest(path):
-        raw = store.read_bytes(BUCKET, path)
-        expected = roots[BUCKET, path]
-        require(proof(raw) == {k: expected[k] for k in ('bytes', 'sha256')},
-                'original source manifest changed')
-        return json.loads(raw)
 
-    legacy = [original_manifest(root + '/derived-manifest.json') for root in sorted(target_roots)
-              if root.startswith('derived/')]
-    require(len(legacy) == 8 and len({m['key'] for m in legacy}) == 8, 'expected eight legacy sources')
-    by_key = {r['key']: r for r in config['replacement_proofs']}
-    require(len(by_key) == 8 and set(by_key) == {m['key'] for m in legacy}, 'replacement source keys differ')
+def _original_manifest(store, roots, path):
+    raw = store.read_bytes(BUCKET, path)
+    expected = roots[BUCKET, path]
+    require(proof(raw) == {k: expected[k] for k in ('bytes', 'sha256')},
+            'original source manifest changed')
+    return json.loads(raw)
+
+
+def _legacy_replacements(store, roots, target_roots):
+    legacy = [_original_manifest(store, roots, root + '/derived-manifest.json')
+              for root in sorted(target_roots) if root.startswith('derived/')]
+    require(len(legacy) == 8 and len({manifest['key'] for manifest in legacy}) == 8,
+            'expected eight legacy sources')
+    return legacy
+
+
+def _replacement_proofs_by_key(config, legacy):
+    by_key = {row['key']: row for row in config['replacement_proofs']}
+    require(len(by_key) == 8 and set(by_key) == {manifest['key'] for manifest in legacy},
+            'replacement source keys differ')
+    return by_key
+
+
+def _replacement_path(old, pdf, manifest, targets):
+    path = pdf['path']
+    require(pdf['bucket'] == BUCKET and path not in targets
+            and manifest['path'] == path.rsplit('/', 1)[0] + '/derived-manifest.json',
+            'replacement object identity differs')
+    match = p.audit.NEW.fullmatch(path)
+    require(match and match[1] == match[2][:2] and match[2] == old['source_sha256'],
+            'replacement source hash differs')
+    return path
+
+
+def _replacement_manifest(store, mutations, old, pdf, manifest, path):
+    raw = store.read_bytes(BUCKET, manifest['path'])
+    mutation = mutations.get((BUCKET, manifest['path']))
+    proof_raw = mutation['before'] if mutation else raw
+    require(proof(proof_raw) == {k: manifest[k] for k in ('bytes', 'sha256')}
+            and (mutation is None or raw == mutation['after']), 'replacement manifest changed')
+    current = json.loads(raw)
+    require(all(current.get(key) == old[key] for key in p.SOURCE)
+            and current.get('new_path') == path and current.get('manifest_path') == manifest['path']
+            and current.get('derived_bytes') == pdf['bytes']
+            and current.get('derived_sha256') == pdf['sha256'], 'replacement source identity differs')
+    return mutation, current
+
+
+def _verify_replacement_live_object(store, metadata, projection, old, pdf, path):
+    require(metadata(BUCKET, path) == pdf['metadata'], 'active PDF metadata changed')
+    require(proof(store.read_bytes(BUCKET, path)) == {k: pdf[k] for k in ('bytes', 'sha256')},
+            'active PDF content changed')
+    require(projection['f'].get(old['key']) == {'s': 2, 'm': 'p', 'p': path, 'b': BUCKET},
+            'replacement is not the current pinned route')
+
+
+def _verify_caj_replacement(old, path, current, mutation):
+    require(mutation is None and p.audit.object_manifest_matches(old, path, current),
+            'CAJ replacement differs from exact copy')
+
+
+def _obsolete_copy_root(old, target_roots):
+    copies = [root for root in target_roots if root.startswith('objects/')
+              and root.split('/')[2] == old['source_sha256']]
+    require(len(copies) == 1, 'obsolete copy source mapping differs')
+    return copies[0]
+
+
+def _verify_repaired_pdf(old, current, mutation):
+    require(mutation is not None and old['profile'] == 'gbk-font-repair-v1'
+            and current['profile'] == current['generation'] == 'gbk-font-repair-v2',
+            'PDF replacement is not the verified v2 repair')
+
+
+def _replacement_resource_roots(store, old, path, current, mutation, target_roots, roots):
+    old_root = old['new_path'].rsplit('/', 1)[0]
+    if old['source_extension'] == 'caj':
+        _verify_caj_replacement(old, path, current, mutation)
+        return {old_root}, {old_root}
+    _verify_repaired_pdf(old, current, mutation)
+    copy_root = _obsolete_copy_root(old, target_roots)
+    copied_manifest = _original_manifest(store, roots, copy_root + '/derived-manifest.json')
+    require(p.audit.object_manifest_matches(old, copy_root + '/document.pdf', copied_manifest),
+            'obsolete copy source differs')
+    return {old_root, copy_root}, {copy_root}
+
+
+def _verify_one_replacement(store, roots, mutations, targets, target_roots, by_key, metadata, projection, old):
+    p.audit.validate_entry(old)
+    replacement = by_key[old['key']]
+    pdf, manifest = replacement['pdf'], replacement['manifest']
+    path = _replacement_path(old, pdf, manifest, targets)
+    mutation, current = _replacement_manifest(store, mutations, old, pdf, manifest, path)
+    _verify_replacement_live_object(store, metadata, projection, old, pdf, path)
+    return _replacement_resource_roots(store, old, path, current, mutation, target_roots, roots)
+
+
+def verify_replacements(store, config, intent, metadata, projection):
+    """Bind all 30 targets to eight source pairs and their exact live replacements."""
+    mutations = _replacement_mutations(intent)
+    roots = {(root['bucket'], root['path']): root for root in intent['root_proofs']}
+    targets, target_roots = _replacement_target_roots(intent)
+    legacy = _legacy_replacements(store, roots, target_roots)
+    by_key = _replacement_proofs_by_key(config, legacy)
     resource_roots, covered = set(), set()
     for old in legacy:
-        p.audit.validate_entry(old)
-        replacement = by_key[old['key']]
-        pdf, manifest = replacement['pdf'], replacement['manifest']
-        path = pdf['path']
-        require(pdf['bucket'] == BUCKET and path not in targets
-                and manifest['path'] == path.rsplit('/', 1)[0] + '/derived-manifest.json',
-                'replacement object identity differs')
-        match = p.audit.NEW.fullmatch(path)
-        require(match and match[1] == match[2][:2] and match[2] == old['source_sha256'],
-                'replacement source hash differs')
-        raw = store.read_bytes(BUCKET, manifest['path'])
-        mutation = mutations.get((BUCKET, manifest['path']))
-        proof_raw = mutation['before'] if mutation else raw
-        require(proof(proof_raw) == {k: manifest[k] for k in ('bytes', 'sha256')}
-                and (mutation is None or raw == mutation['after']), 'replacement manifest changed')
-        current = json.loads(raw)
-        require(all(current.get(k) == old[k] for k in p.SOURCE)
-                and current.get('new_path') == path and current.get('manifest_path') == manifest['path']
-                and current.get('derived_bytes') == pdf['bytes']
-                and current.get('derived_sha256') == pdf['sha256'], 'replacement source identity differs')
-        require(metadata(BUCKET, path) == pdf['metadata'], 'active PDF metadata changed')
-        require(proof(store.read_bytes(BUCKET, path)) == {k: pdf[k] for k in ('bytes', 'sha256')},
-                'active PDF content changed')
-        require(projection['f'].get(old['key']) == {'s': 2, 'm': 'p', 'p': path, 'b': BUCKET},
-                'replacement is not the current pinned route')
-        old_root = old['new_path'].rsplit('/', 1)[0]
-        covered.add(old_root)
-        if old['source_extension'] == 'caj':
-            require(mutation is None and p.audit.object_manifest_matches(old, path, current),
-                    'CAJ replacement differs from exact copy')
-            resource_roots.add(old_root)
-        else:
-            require(mutation is not None and old['profile'] == 'gbk-font-repair-v1'
-                    and current['profile'] == current['generation'] == 'gbk-font-repair-v2',
-                    'PDF replacement is not the verified v2 repair')
-            copies = [root for root in target_roots if root.startswith('objects/')
-                      and root.split('/')[2] == old['source_sha256']]
-            require(len(copies) == 1, 'obsolete copy source mapping differs')
-            copy_root = copies[0]
-            require(p.audit.object_manifest_matches(old, copy_root + '/document.pdf',
-                    original_manifest(copy_root + '/derived-manifest.json')), 'obsolete copy source differs')
-            covered.add(copy_root)
-            resource_roots.add(copy_root)
-    require(covered == target_roots and resource_roots == {v[0] for v in APPROVED.values()},
+        old_roots, resources = _verify_one_replacement(
+            store, roots, mutations, targets, target_roots, by_key, metadata, projection, old)
+        covered |= old_roots
+        resource_roots |= resources
+    require(covered == target_roots and resource_roots == {value[0] for value in APPROVED.values()},
             'eight processing resources do not map exactly to thirty obsolete targets')
 
 
-def observe(store, client, config, metadata):
-    intent = reference_after(store, config)
-    pointer, catalog = publication.current(store)
-    require(pointer and catalog.get('base_sidecar'), 'current pinned Reader generation required')
+def _pinned_projection(store, catalog):
+    require(catalog.get('base_sidecar'), 'current pinned Reader generation required')
     pinned = publication.pinned_base(store, catalog, None)
     canonical_raw = store.read_bytes(ASSETS, p.audit.SIDECAR)
     canonical = graph.decode(canonical_raw)
     prepared_base, _ = prepare_base(catalog, canonical_raw)
     require(graph.decode(prepared_base) == pinned, 'canonical sidecar differs from full pinned base')
-    projection = publication.project_sidecar(pinned, catalog)
+    return canonical, publication.project_sidecar(pinned, catalog)
+
+
+def _verified_consumer_observations(store, client, pointer, catalog):
     observations = {site: publication.observe_consumer(store, site, client) for site in ('hf', 'pages')}
     for site, receipt in observations.items():
         require(receipt.get('surface') == site and receipt.get('active') is True
@@ -184,6 +241,10 @@ def observe(store, client, config, metadata):
                 and receipt.get('checked_at') and receipt.get('generation') == pointer['generation']
                 and receipt.get('catalog_sha256') == pointer['catalog']['sha256']
                 and receipt.get('files') == len(catalog['files']), 'unverified current consumer: ' + site)
+    return observations
+
+
+def _current_legacy_catalog(store, canonical):
     reference = graph.ReferenceGraph(store)
     # Graph traversal deduplicates across live entries; ownership validation
     # needs the current entry's exact references, including shared resources.
@@ -193,10 +254,19 @@ def observe(store, client, config, metadata):
     reference.merge_catalog(base)
     generation = base.get('current', {}).get('generation')
     entry = base.get('generations', {}).get(generation)
+    _validate_current_generation(entry, generation, reference, base, canonical)
+    _validate_current_sidecar_references(entry, canonical)
+    return generation, base_digest
+
+
+def _validate_current_generation(entry, generation, reference, base, canonical):
     require(isinstance(entry, dict) and entry.get('generation') == generation
             and entry.get('status') == 'current' and reference.handoff_resolved(generation)
             and entry.get('sidecar_sha256') == proof(publication.encode(canonical))['sha256']
             and 'redirect_sidecar_pending' not in base, 'current base generation is not resolved and bound')
+
+
+def _validate_current_sidecar_references(entry, canonical):
     refs = entry.get('references')
     require(isinstance(refs, list) and all(isinstance(ref, dict)
             and isinstance(ref.get('bucket'), str) and isinstance(ref.get('path'), str) for ref in refs),
@@ -204,6 +274,15 @@ def observe(store, client, config, metadata):
     require({(ref['bucket'], ref['path']) for ref in lifecycle.sidecar_references(canonical)}
             <= {(ref['bucket'], ref['path']) for ref in refs},
             'current legacy references do not cover canonical sidecar')
+
+
+def observe(store, client, config, metadata):
+    intent = reference_after(store, config)
+    pointer, catalog = publication.current(store)
+    require(pointer, 'current pinned Reader generation required')
+    canonical, projection = _pinned_projection(store, catalog)
+    observations = _verified_consumer_observations(store, client, pointer, catalog)
+    generation, base_digest = _current_legacy_catalog(store, canonical)
     verify_replacements(store, config, intent, metadata, projection)
     require(publication.current(store)[0] == pointer, 'Reader pointer changed')
     return {'generation': generation, 'pointer': pointer, 'observations': observations,
@@ -260,23 +339,28 @@ class HandoffStore(ConditionalPageHistoryStore):
         return 'application/json'
 
 
-def apply(store, mutations, evidence, check_window, checkpoint, owner):
-    """One CAS per record, with durable checkpoints and exact readback; no retry."""
-    operation._window(check_window)
+def _preflight_mutation_tokens(store, mutations):
     tokens = []
-    for m in mutations:
-        raw, token = store.read_for_update(m['bucket'], m['path'])
-        require(raw == m['before'] and token is not None, 'processing record changed before intent')
+    for mutation in mutations:
+        raw, token = store.read_for_update(mutation['bucket'], mutation['path'])
+        require(raw == mutation['before'] and token is not None, 'processing record changed before intent')
         tokens.append(token)
+    return tokens
+
+
+def _handoff_intent(mutations, evidence, owner):
     intent = {'version': 1, 'kind': KIND, 'deletion_authorized': False, 'owner': owner,
-              'evidence': evidence, 'mutations': [operation._packed(m) for m in mutations]}
+              'evidence': evidence, 'mutations': [operation._packed(mutation) for mutation in mutations]}
     raw = publication.encode(intent)
     ref = {'bucket': ASSETS, 'path': INTENTS + proof(raw)['sha256'] + '.json', **proof(raw)}
     result = {'kind': 'reader-obsolete-pdf-processing-handoff-result', 'outcome': 'partial',
               'deletion_authorized': False, 'intent_ref': ref, 'intent_verified': False, 'owner': owner,
-              'roots': [{'bucket': m['bucket'], 'path': m['path'], 'outcome': 'not_attempted', 'cas_attempts': 0}
-                        for m in mutations]}
-    checkpoint(copy.deepcopy(result))
+              'roots': [{'bucket': mutation['bucket'], 'path': mutation['path'],
+                         'outcome': 'not_attempted', 'cas_attempts': 0} for mutation in mutations]}
+    return raw, ref, result
+
+
+def _persist_handoff_intent(store, check_window, ref, raw, result, checkpoint):
     try:
         operation._window(check_window)
         store.immutable_put(ASSETS, ref['path'], raw)
@@ -285,40 +369,75 @@ def apply(store, mutations, evidence, check_window, checkpoint, owner):
     except Exception as error:
         result['error'] = 'intent: ' + type(error).__name__
         checkpoint(copy.deepcopy(result))
+        return False
+    return True
+
+
+def _classify_root_before_write(store, mutation, token, outcome):
+    try:
+        current, latest = store.read_for_update(mutation['bucket'], mutation['path'])
+        if current != mutation['before'] or latest != token:
+            outcome['outcome'] = 'conflict'
+            return False
+    except Exception as error:
+        outcome.update(outcome='unknown', error=type(error).__name__)
+        return False
+    return True
+
+
+def _revalidate_root_before_write(store, check_window, ref, raw, mutation, token, outcome):
+    try:
+        require(store.read_bytes(ASSETS, ref['path']) == raw, 'intent changed after checkpoint')
+        current, latest = store.read_for_update(mutation['bucket'], mutation['path'])
+        require(current == mutation['before'] and latest == token, 'processing record changed after checkpoint')
+        operation._window(check_window)
+    except Exception as error:
+        outcome.update(outcome='unknown', cas_attempts=0, error=type(error).__name__)
+        return False
+    return True
+
+
+def _write_root_once(store, mutation, token, outcome):
+    try:
+        store.put_if_match(mutation['bucket'], mutation['path'], mutation['after'], token)
+    except Exception as error:
+        outcome['cas_error'] = type(error).__name__
+
+
+def _read_root_outcome(store, mutation, outcome):
+    try:
+        actual, _ = store.read_for_update(mutation['bucket'], mutation['path'])
+        outcome['outcome'] = ('applied' if actual == mutation['after'] else
+                              'unknown' if actual == mutation['before'] else 'conflict')
+    except Exception as error:
+        outcome.update(outcome='unknown', error=type(error).__name__)
+
+
+def _apply_one_root(store, mutation, token, outcome, check_window, ref, raw, result, checkpoint):
+    if not _classify_root_before_write(store, mutation, token, outcome):
+        return False
+    outcome.update(outcome='unknown', cas_attempts=1)
+    checkpoint(copy.deepcopy(result))
+    if not _revalidate_root_before_write(store, check_window, ref, raw, mutation, token, outcome):
+        return False
+    _write_root_once(store, mutation, token, outcome)
+    _read_root_outcome(store, mutation, outcome)
+    checkpoint(copy.deepcopy(result))
+    return outcome['outcome'] == 'applied'
+
+
+def apply(store, mutations, evidence, check_window, checkpoint, owner):
+    """One CAS per record, with durable checkpoints and exact readback; no retry."""
+    operation._window(check_window)
+    tokens = _preflight_mutation_tokens(store, mutations)
+    raw, ref, result = _handoff_intent(mutations, evidence, owner)
+    checkpoint(copy.deepcopy(result))
+    if not _persist_handoff_intent(store, check_window, ref, raw, result, checkpoint):
         return result
-    for m, token, outcome in zip(mutations, tokens, result['roots']):
-        try:
-            current, latest = store.read_for_update(m['bucket'], m['path'])
-            if current != m['before'] or latest != token:
-                outcome['outcome'] = 'conflict'
-                break
-        except Exception as error:
-            outcome.update(outcome='unknown', error=type(error).__name__)
+    for mutation, token, outcome in zip(mutations, tokens, result['roots']):
+        if not _apply_one_root(store, mutation, token, outcome, check_window, ref, raw, result, checkpoint):
             break
-        outcome.update(outcome='unknown', cas_attempts=1)
-        checkpoint(copy.deepcopy(result))
-        try:
-            require(store.read_bytes(ASSETS, ref['path']) == raw, 'intent changed after checkpoint')
-            current, latest = store.read_for_update(m['bucket'], m['path'])
-            require(current == m['before'] and latest == token, 'processing record changed after checkpoint')
-            operation._window(check_window)
-        except Exception as error:
-            outcome.update(outcome='unknown', cas_attempts=0, error=type(error).__name__)
-            break
-        try:
-            store.put_if_match(m['bucket'], m['path'], m['after'], token)
-        except Exception as error:
-            outcome['cas_error'] = type(error).__name__
-        try:
-            actual, _ = store.read_for_update(m['bucket'], m['path'])
-            outcome['outcome'] = ('applied' if actual == m['after'] else
-                                  'unknown' if actual == m['before'] else 'conflict')
-        except Exception as error:
-            outcome.update(outcome='unknown', error=type(error).__name__)
-        checkpoint(copy.deepcopy(result))
-        if outcome['outcome'] != 'applied':
-            break
-    if all(r['outcome'] == 'applied' for r in result['roots']):
+    if all(root['outcome'] == 'applied' for root in result['roots']):
         result['outcome'] = 'applied'
     checkpoint(copy.deepcopy(result))
     return result

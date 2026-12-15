@@ -95,6 +95,39 @@ class ReaderGcGraphTests(unittest.TestCase):
         self.assertFalse(report['graph_complete'])
         self.assertTrue(any('sidecar reconciliation is pending' in b for b in report['blockers']))
 
+    def test_pending_catalog_keeps_unacknowledged_rollback_and_reports_its_missing_edges(self):
+        store = MemoryStore()
+        snapshot = 'reader-index/snapshots/' + 'a' * 64 + '/reader_assets.json.gz'
+        acknowledged = 'reader-index/snapshots/' + 'b' * 64 + '/reader_assets.json.gz'
+        kept = 'objects/rollback/kept.pdf'
+        missing = 'objects/rollback/missing.pdf'
+        store.put(PDF, kept, b'rollback')
+        store.put(ASSETS, snapshot, {'v': 1, 'f': {
+            'kept': {'p': kept, 'b': PDF}, 'missing': {'p': missing, 'b': PDF}}})
+        # Do not let an acknowledged rollback snapshot introduce another missing edge.
+        rollback = {'withdrawal_reset_id': 'reset', 'replacement_generation': 'current'}
+        store.put(*gc.CATALOG_REF, {
+            'version': 1, 'kind': 'reader-catalog', 'current': {'generation': 'current'},
+            'generations': {'current': {'generation': 'current', 'status': 'current'}},
+            'redirect_sidecar_pending': None,
+            'retired_generations': {
+                'rollback': {**rollback, 'replacement_acks': {'hf': True, 'pages': False},
+                             'snapshot': {'bucket': ASSETS, 'path': snapshot}},
+                'acknowledged': {**rollback, 'replacement_acks': {'hf': True, 'pages': True},
+                                 'snapshot': {'bucket': ASSETS, 'path': acknowledged}},
+            },
+        })
+        graph = gc.ReferenceGraph(store)
+        report = graph.build()
+        self.assertFalse(report['graph_complete'])
+        self.assertEqual(report['blockers'], ['referenced objects are missing',
+                                             'sidecar reconciliation is pending; deletion is not authorized'])
+        self.assertEqual(report['missing'], [f'{PDF}:{missing}'])
+        self.assertIn((ASSETS, snapshot), graph.seen)
+        self.assertIn((PDF, kept), graph.references)
+        self.assertNotIn((ASSETS, acknowledged), graph.references)
+        self.assertTrue(all(not data['candidates'] for data in report['buckets'].values()))
+
     def test_deadline_returns_incomplete_report_without_waiting_for_inflight_reads(self):
         import time
         from threading import Event
@@ -342,6 +375,35 @@ class ReaderGcGraphTests(unittest.TestCase):
         report = gc.ReferenceGraph(store).build()
         self.assertTrue(report["graph_complete"], report["blockers"])
         self.assertTrue(all(not value["candidates"] for value in report["buckets"].values()))
+
+    def test_automation_keeps_pending_resources_but_not_unmaterialized_plans(self):
+        store = MemoryStore()
+        retired = 'reader-index/v3/candidates/' + 'a' * 64 + '.json'
+        store.put(ASSETS, retired, {'resources': []})
+        store.put(*gc.RETIREMENT_REF, {'version': 1, 'kind': 'reader-v3-retirement',
+            'resources': [], 'replacement_acks': {'hf': True, 'pages': True}, 'retired_paths': [retired]})
+        planned = 'objects/plan/absent.pdf'
+        materialized = 'objects/plan/present.pdf'
+        needed = 'objects/pending/needed.pdf'
+        store.put(PDF, materialized, b'planned primary')
+        store.put(ASSETS, 'reader-index/v3/automation.json', {
+            'version': 1, 'kind': 'reader-v3-automation', 'days': {}, 'tasks': {
+                'published': {'status': 'published', 'candidate': {'bucket': ASSETS, 'path': retired},
+                              'resources': [{'bucket': PDF, 'path': 'objects/published/obsolete.pdf'}]},
+                'pending': {'status': 'pending', 'spec': {
+                    'primary_source': {'repo': 'fixture'}, 'primary': {'bucket': PDF, 'path': planned},
+                    'resources': [{'bucket': PDF, 'path': needed}]}},
+                'uploaded': {'status': 'uploaded', 'spec': {
+                    'primary_source': {'repo': 'fixture'}, 'primary': {'bucket': PDF, 'path': materialized}}},
+            },
+        })
+        graph = gc.ReferenceGraph(store)
+        report = graph.build()
+        self.assertEqual(report['blockers'], ['referenced objects are missing'])
+        self.assertEqual(report['missing'], [f'{PDF}:{needed}'])
+        self.assertIn((PDF, materialized), graph.references)
+        self.assertNotIn((PDF, planned), graph.references)
+        self.assertEqual(report['buckets'][ASSETS]['retired'], [retired])
 
     def test_native_djvu_primary_and_historical_visuals_are_retained_until_separate_retirement(self):
         import hashlib, shutil, tempfile
@@ -600,6 +662,49 @@ class ReaderGcGraphTests(unittest.TestCase):
         report = gc.ReferenceGraph(store).build()
         self.assertTrue(report["graph_complete"], report["blockers"])
         self.assertTrue(all(not data["candidates"] for data in report["buckets"].values()))
+
+    def test_root_validation_preserves_kind_and_inherited_failure_precedence(self):
+        # A recognized kind wins over the sidecar filename, but it doesn't
+        # bypass the shared shape and per-entry checks on other collections.
+        payload = {'kind': 'reader-v3-retirement', 'version': 1,
+                   'replacement_acks': {'hf': True, 'pages': True}, 'retired_paths': [],
+                   'files': 'invalid', 'resources': [None], 'leases': 'invalid'}
+        cases = (
+            ({'version': 2}, 'invalid retirement state'),
+            ({}, 'invalid root entries'),
+            ({'files': {}}, 'invalid root entry'),
+            ({'files': {}, 'resources': []}, 'invalid root entries'),
+        )
+        ref = (ASSETS, SIDECAR)
+        for overrides, first_error in cases:
+            with self.subTest(overrides=overrides):
+                graph = gc.ReferenceGraph(MemoryStore())
+                graph.process(ref, {**payload, **overrides})
+                self.assertEqual(graph.blockers, {f'{first_error}: {ASSETS}:{SIDECAR}'})
+                self.assertEqual(graph.direct[ref], set())
+
+        graph = gc.ReferenceGraph(MemoryStore())
+        graph.expected_resources[ref] = {'role': 'runtime', 'sha256': 'a' * 64}
+        graph.loaded_digests[ref] = 'b' * 64
+        graph.process(ref, {**payload, 'version': 2})
+        self.assertEqual(graph.blockers, {f'retained resource checksum mismatch: {ASSETS}:{SIDECAR}'})
+        self.assertEqual(graph.direct[ref], set())
+
+    def test_manifest_validation_rejects_bad_shape_before_emitting_implicit_pages(self):
+        path = 'objects/book/stream/page-manifest.json'
+        payload = {'kind': 'pdf-pages', 'page_count': 1, 'codec': 'mixed',
+                   'source_format': 'djvu', 'images': [{'sha256': 'a' * 64, 'bytes': True, 'codec': 'png'}]}
+        cases = (
+            ({'page_count': True, 'codec': 'unknown'}, 'invalid page count'),
+            ({'codec': 'unknown'}, 'unknown page codec'),
+            ({}, 'invalid mixed DjVu page resources'),
+        )
+        for overrides, first_error in cases:
+            with self.subTest(overrides=overrides):
+                graph = gc.ReferenceGraph(MemoryStore())
+                graph.process((PDF, path), {**payload, **overrides})
+                self.assertEqual(graph.blockers, {f'{first_error}: {PDF}:{path}'})
+                self.assertEqual(graph.references, set())
 
     def test_missing_or_invalid_manifest_blocks_all_candidates(self):
         for raw in (None, b"invalid JSON", b'{"kind":"future-format"}'):

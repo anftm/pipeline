@@ -63,12 +63,15 @@ class ReaderProjectionSyncTests(unittest.TestCase):
         publish = next(item for item in steps if item.get('name') == 'Publish the pinned projection to Pages')
         ack = next(item for item in steps if item.get('id') == 'ack')
         for step in (publish, ack):
-            for operation in ('unify', 'withdraw', 'reset-documents', 'remove-route', 'restore-route', 'migrate-derived', 'resume-derived', 'redirect-derived', 'publish-generation'):
+            for operation in ('unify', 'withdraw', 'reset-documents', 'remove-route', 'restore-route',
+                              'migrate-derived', 'resume-derived', 'redirect-derived',
+                              'finalize-derived-redirects', 'publish-generation'):
                 self.assertTrue(condition(step['if'], operation=operation, changed='true'))
                 self.assertFalse(condition(step['if'], operation=operation, changed='true', apply='false'))
                 self.assertFalse(condition(step['if'], operation=operation, changed='false'))
             for operation in ('auto', 'correct', 'accept', 'promote', 'rollback',
                               'repair-gbk', 'retire', 'ack', 'inspect', 'verify-route', 'verify-generation', 'reconcile-derived-index',
+                              'replace-derived-history', 'refresh-reader-consumers', 'verify-pages-lane',
                               'reconcile-sidecar', 'compact-legacy-history'):
                 self.assertFalse(condition(step['if'], operation=operation, changed='true'))
         self.assertLess(steps.index(publish), steps.index(ack))
@@ -109,13 +112,29 @@ class ReaderProjectionSyncTests(unittest.TestCase):
                         publish['run'].index('publish_search_reader_index.py --pinned-only'))
         self.assertIn('GC_PRODUCER_TOKENS_JSON', publish['env'])
 
+    def verification_branch(self, script, condition):
+        # The finalization arm has its own pinned acknowledgment. These
+        # verification-only arms must exit before the ordinary acknowledgment.
+        ordinary_ack = '\npython scripts/publish_reader_v3.py ack-all --apply '
+        self.assertEqual(script.count(ordinary_ack), 1)
+        before_ack = script.split(ordinary_ack, 1)[0]
+        header = f'\nif [[ {condition} ]]; then\n'
+        self.assertEqual(before_ack.count(header), 1)
+        branch, end, _ = before_ack.split(header, 1)[1].partition('\nfi')
+        self.assertTrue(end)
+        self.assertEqual(branch.splitlines()[-1].strip(), 'exit 0')
+        for write in ('ack-all', 'acknowledge-legacy', 'compact-legacy'):
+            self.assertNotIn(write, branch)
+        return branch
+
     def test_redirect_audited_unify_verifies_without_compaction_or_ack(self):
         workflow = self.workflow('reader-v3-publish.yml')
         steps = workflow['jobs']['publish']['steps']
         ack = next(step for step in steps if step.get('id') == 'ack')
         self.assertIn('REDIRECT_AUDITED', ack['env'])
-        branch = ack['run'].split('if [[ "$OPERATION" == unify && "$REDIRECT_AUDITED" == true ]]; then', 1)[1].split('\nfi', 1)[0]
+        branch = self.verification_branch(ack['run'], '"$OPERATION" == unify && "$REDIRECT_AUDITED" == true')
         self.assertIn('verify-generation', branch)
+        self.assertIn('verify-generation --expected-parent "$generation"', branch)
         self.assertIn('exit 0', branch)
         self.assertNotIn('ack-all', branch)
         self.assertNotIn('compact-legacy', branch)
@@ -127,14 +146,12 @@ class ReaderProjectionSyncTests(unittest.TestCase):
         publish = next(step for step in steps if step.get('name') == 'Publish the pinned projection to Pages')
         ack = next(step for step in steps if step.get('id') == 'ack')
         self.assertIn('--pinned-only', publish['run'])
-        branch = ack['run'].split('if [[ "$OPERATION" == remove-route || "$OPERATION" == restore-route ]]; then', 1)[1].split('\nfi', 1)[0]
+        branch = self.verification_branch(ack['run'], '"$OPERATION" == remove-route || "$OPERATION" == restore-route')
         self.assertIn('verify-route', branch)
         self.assertIn('--route-action "$OPERATION"', branch)
+        self.assertIn('verify-route --resource-json "$RESOURCE_JSON"', branch)
+        self.assertIn('--expected-parent "$generation" --route-action "$OPERATION"', branch)
         self.assertIn('--wait-seconds 1200', branch)
-        self.assertIn('exit 0', branch)
-        self.assertNotIn('ack-all', branch)
-        self.assertNotIn('acknowledge-legacy', branch)
-        self.assertNotIn('compact-legacy', branch)
 
     def test_unify_and_retirement_have_no_remote_ocr_progress_scan(self):
         workflow = self.workflow('reader-v3-publish.yml')

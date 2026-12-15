@@ -45,32 +45,45 @@ def _timestamp(value: str) -> datetime:
         raise ValueError("invalid UTC timestamp") from error
 
 
+def _matching_runs(runs: list, name: str) -> dict | None:
+    if not isinstance(runs, list):
+        raise TypeError("invalid Pages run list")
+    matches = [run for run in runs if isinstance(run, dict) and run.get("display_title") == name]
+    if len(matches) > 1:
+        raise ValueError("duplicate Pages runs for one operation; inspect before recovery")
+    return matches[0] if matches else None
+
+
+def _run_matches_identity(run: dict, path, expected_sha: str) -> bool:
+    return not (
+        type(run.get("id")) is not int or run["id"] <= 0
+        or type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
+        or run.get("event") != "workflow_dispatch"
+        or run.get("head_branch") != "main" or run.get("head_sha") != expected_sha
+        or not isinstance(path, str) or path.split("@", 1)[0] != ".github/workflows/static.yml"
+    )
+
+
+def _validate_run_status(run: dict) -> None:
+    if run.get("status") not in {"requested", "queued", "waiting", "pending", "in_progress", "completed"}:
+        raise ValueError("unknown Pages run status")
+    if run["status"] == "completed" and not isinstance(run.get("conclusion"), str):
+        raise ValueError("completed Pages run has no conclusion")
+
+
 def matching_run(runs: list, *, operation: str, not_before: str, expected_sha: str) -> dict | None:
     """Fail closed on duplicate, malformed, stale or differently pinned runs."""
     name = run_name(operation)
     start = _timestamp(not_before)
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise ValueError("invalid expected Pages revision")
-    if not isinstance(runs, list):
-        raise TypeError("invalid Pages run list")
-    matches = [run for run in runs if isinstance(run, dict) and run.get("display_title") == name]
-    if len(matches) > 1:
-        raise ValueError("duplicate Pages runs for one operation; inspect before recovery")
-    if not matches:
+    run = _matching_runs(runs, name)
+    if run is None:
         return None
-    run = matches[0]
     path = run.get("path")
-    if (type(run.get("id")) is not int or run["id"] <= 0
-            or type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
-            or run.get("event") != "workflow_dispatch"
-            or run.get("head_branch") != "main" or run.get("head_sha") != expected_sha
-            or not isinstance(path, str) or path.split("@", 1)[0] != ".github/workflows/static.yml"
-            or _timestamp(run.get("created_at")) < start):
+    if not _run_matches_identity(run, path, expected_sha) or _timestamp(run.get("created_at")) < start:
         raise ValueError("Pages run does not match its operation intent")
-    if run.get("status") not in {"requested", "queued", "waiting", "pending", "in_progress", "completed"}:
-        raise ValueError("unknown Pages run status")
-    if run["status"] == "completed" and not isinstance(run.get("conclusion"), str):
-        raise ValueError("completed Pages run has no conclusion")
+    _validate_run_status(run)
     return run
 
 
@@ -97,12 +110,15 @@ def assert_idle(session) -> None:
             raise ValueError("Pages deployment is active, queued or incomplete to inspect")
 
 
-def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
-    """Accept only the known pinned workflow and an unstarted deployment job."""
+def _validate_failed_run_identity(run: dict, expected_sha: str) -> int:
     run_id = run.get('id') if isinstance(run, dict) else None
     if (type(run_id) is not int or run_id <= 0 or run.get('run_attempt') != 1
             or not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha)):
         raise ValueError('invalid failed Pages run identity')
+    return run_id
+
+
+def _reviewed_workflow_preparation(session, expected_sha: str) -> str:
     # Job names alone do not prove the topology: another workflow version could
     # deploy from a different job. Refuse new revisions until independently
     # reviewed and explicitly added; never execute or evaluate remote YAML.
@@ -119,6 +135,10 @@ def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
         preparation = 'prepare'
     else:
         raise ValueError('Pages workflow topology is not reviewed for failed-run recovery')
+    return preparation
+
+
+def _failed_run_jobs(session, run_id: int) -> list:
     response = session.get(f'{BASE}/actions/runs/{run_id}/attempts/1/jobs', params={'per_page': 100}, timeout=20)
     response.raise_for_status()
     body = response.json()
@@ -126,18 +146,34 @@ def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
             or type(body.get('total_count')) is not int or body['total_count'] != len(body['jobs'])
             or getattr(response, 'links', {}).get('next')):
         raise ValueError('Pages failed-run job list is incomplete')
-    jobs = body['jobs']
+    return body['jobs']
+
+
+def _failed_run_deployment_jobs(jobs: list, preparation: str) -> tuple[dict, dict]:
     if (len(jobs) != 2 or any(not isinstance(job, dict) for job in jobs)
             or {job.get('name') for job in jobs} != {preparation, 'deploy'}):
         raise ValueError('Pages failed-run jobs differ from the pinned workflow')
     source = next(job for job in jobs if job['name'] == preparation)
     deployment = next(job for job in jobs if job['name'] == 'deploy')
+    return source, deployment
+
+
+def _validate_skipped_deployment(source: dict, deployment: dict) -> None:
     if (source.get('status') != 'completed' or source.get('conclusion') not in {'failure', 'cancelled', 'timed_out'}
             or deployment.get('status') != 'completed' or deployment.get('conclusion') != 'skipped'):
         raise ValueError('Pages deployment may have started; keep intent pending')
     steps = deployment.get('steps')
     if not isinstance(steps, list) or any(not isinstance(step, dict) or step.get('conclusion') != 'skipped' for step in steps):
         raise ValueError('Pages deploy step status is unknown; keep intent pending')
+
+
+def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
+    """Accept only the known pinned workflow and an unstarted deployment job."""
+    run_id = _validate_failed_run_identity(run, expected_sha)
+    preparation = _reviewed_workflow_preparation(session, expected_sha)
+    jobs = _failed_run_jobs(session, run_id)
+    source, deployment = _failed_run_deployment_jobs(jobs, preparation)
+    _validate_skipped_deployment(source, deployment)
 
 
 def inspect_runs(session, *, operation: str, not_before: str, expected_sha: str) -> dict | None:

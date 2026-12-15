@@ -41,6 +41,29 @@ def key(operation,kind,value=None):
 def _decode(raw):return staging._canonical(raw,MAX)
 
 
+def _intent_indexes(value):
+    parent = value['parent_canonical']
+    candidate = value['candidate']
+    keys = value['selected_keys']
+    prior = value['previous_rows']
+    if (not isinstance(parent, dict) or digest(parent) != value['parent_canonical_sha256']
+            or not isinstance(candidate, dict) or digest(candidate) != value['candidate_sha256']
+            or candidate.get('checkpoint_operation') != value['operation']
+            or not isinstance(keys, list) or not keys or keys != sorted(keys) or len(keys) != len(set(keys))
+            or not isinstance(prior, dict) or set(prior) != set(keys)):
+        raise ValueError('EPUB canonical transaction identity differs')
+    return parent, candidate, keys, prior
+
+
+def _verify_candidate_changes(parent, candidate, keys, prior):
+    before = {row['key']: row for row in parent['files']}
+    after = {row['key']: row for row in candidate['files']}
+    if ({k for k in set(before) | set(after) if before.get(k) != after.get(k)} != set(keys)
+            or any(prior[k] != before.get(k) for k in keys)
+            or candidate.get('failures', []) != parent.get('failures', [])):
+        raise ValueError('EPUB canonical candidate changes unrelated rows')
+
+
 def _intent(value):
     fields={'version','kind','operation','stage_record_sha256','stage_intent_sha256','shard_record_sha256',
             'shard_intent_sha256','shard','shard_path','shard_candidate_sha256','parent_canonical_sha256',
@@ -54,20 +77,10 @@ def _intent(value):
     for name in ('stage_record_sha256','stage_intent_sha256','shard_record_sha256','shard_intent_sha256',
                  'shard_candidate_sha256','parent_canonical_sha256','parent_raw_sha256','parent_etag_sha256','candidate_sha256'):
         staging._sha(value[name])
-    parent=value['parent_canonical'];candidate=value['candidate'];keys=value['selected_keys'];prior=value['previous_rows']
-    if (not isinstance(parent,dict) or digest(parent)!=value['parent_canonical_sha256']
-            or not isinstance(candidate,dict) or digest(candidate)!=value['candidate_sha256']
-            or candidate.get('checkpoint_operation')!=value['operation']
-            or not isinstance(keys,list) or not keys or keys!=sorted(keys) or len(keys)!=len(set(keys))
-            or not isinstance(prior,dict) or set(prior)!=set(keys)):
-        raise ValueError('EPUB canonical transaction identity differs')
+    parent, candidate, keys, prior = _intent_indexes(value)
     for index in (parent,candidate):
         cas._index((json.dumps(index,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode('utf8'))
-    before={row['key']:row for row in parent['files']};after={row['key']:row for row in candidate['files']}
-    if ({k for k in set(before)|set(after) if before.get(k)!=after.get(k)}!=set(keys)
-            or any(prior[k]!=before.get(k) for k in keys)
-            or candidate.get('failures',[])!=parent.get('failures',[])):
-        raise ValueError('EPUB canonical candidate changes unrelated rows')
+    _verify_candidate_changes(parent, candidate, keys, prior)
     return value
 
 
@@ -78,7 +91,7 @@ def _active(store,current):
     return active
 
 
-def _bind(stage_current,shard_current,intent):
+def _verify_journal_binding(stage_current,shard_current,intent):
     if (stage_current is None or stage_current.record['state']!='staged'
             or stage_current.head['record']!=intent['stage_record_sha256']
             or stage_current.record['intent_sha256']!=intent['stage_intent_sha256']
@@ -88,6 +101,10 @@ def _bind(stage_current,shard_current,intent):
             or shard_current['intent']['candidate_sha256']!=intent['shard_candidate_sha256']
             or shard_current['intent']['shard_path']!=intent['shard_path']):
         raise ValueError('EPUB staged or observed shard journal changed')
+
+
+def _bind(stage_current,shard_current,intent):
+    _verify_journal_binding(stage_current, shard_current, intent)
     selected={row['key'] for row in stage_current.intent['plan']['sources']}
     if selected!=set(intent['selected_keys']):raise ValueError('EPUB canonical selected sources differ')
     shard_rows={row['key']:row for row in shard_current['intent']['candidate']['files']}
@@ -139,6 +156,14 @@ def _commit(store,operation,record,current):
     return after
 
 
+def _verify_preview_attestation(artifact):
+    if (artifact.get('remote_writes') != 0 or artifact.get('index_written') is not False
+            or artifact.get('sidecar_written') is not False or artifact.get('pointer_written') is not False
+            or artifact.get('publication_ready') is not False or artifact.get('external_writers_verified') is not False
+            or artifact.get('preview_sha256') != digest({k: v for k, v in artifact.items() if k != 'preview_sha256'})):
+        raise ValueError('EPUB canonical preview differs from staged source')
+
+
 def begin(store,stage_current,shard_current,artifact,canonical_snapshot):
     if not isinstance(canonical_snapshot,cas.Snapshot) or canonical_snapshot.value is None:
         raise ValueError('exact EPUB canonical snapshot required')
@@ -148,12 +173,9 @@ def begin(store,stage_current,shard_current,artifact,canonical_snapshot):
     if (not isinstance(artifact,dict) or artifact.get('kind')!='reader-epub-canonical-preview'
             or artifact.get('operation')!=operation or artifact.get('stage_record_sha256')!=stage_current.head['record']
             or artifact.get('index_record_sha256')!=shard_current['head']['record']
-            or artifact.get('parent_canonical_sha256')!=digest(canonical_snapshot.value)
-            or artifact.get('remote_writes')!=0 or artifact.get('index_written') is not False
-            or artifact.get('sidecar_written') is not False or artifact.get('pointer_written') is not False
-            or artifact.get('publication_ready') is not False or artifact.get('external_writers_verified') is not False
-            or artifact.get('preview_sha256')!=digest({k:v for k,v in artifact.items() if k!='preview_sha256'})):
+            or artifact.get('parent_canonical_sha256')!=digest(canonical_snapshot.value)):
         raise ValueError('EPUB canonical preview differs from staged source')
+    _verify_preview_attestation(artifact)
     intent={'version':1,'kind':'reader-epub-canonical-intent','operation':operation,
             'stage_record_sha256':stage_current.head['record'],'stage_intent_sha256':stage_current.record['intent_sha256'],
             'shard_record_sha256':shard_current['head']['record'],'shard_intent_sha256':shard_current['record']['intent_sha256'],

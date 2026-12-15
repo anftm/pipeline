@@ -66,6 +66,48 @@ def live_controls(store, fence, client, plan, updates, root):
     preflight.safety.observe_planned_projection(store, client, plan)
 
 
+def _verify_target_observations(store, traversal, rows, old, subset_plan, state):
+    expected_absent = {path for receipt in old + state['receipts'] for path in receipt['paths']}
+    pending = set((state.get('pending') or {}).get('paths', []))
+    missing = {row['path'] for row in rows if row['path'] not in traversal.files[row['bucket']]}
+    if not expected_absent <= missing or not missing <= expected_absent | pending:
+        raise ValueError('actual graph target presence differs from receipts and pending intent')
+    observed = observe(store, rows, old, subset_plan, state)
+    absent_now = {item['path'] for item in observed['results'] if item['status'].endswith('-absent')}
+    if missing != absent_now:
+        raise ValueError('graph target inventory and GET observations differ')
+    return pending
+
+
+def _verify_graph_protection(traversal, rows, subset_plan, root):
+    all_refs = {(row['bucket'], row['path']) for row in rows}
+    retained = all_refs & traversal.references
+    if retained != {(row['bucket'], row['path']) for row in subset_plan['withheld']}:
+        raise ValueError('actual graph does not protect exactly the 20 withheld EPUBs')
+    root_ref = (preflight.chm.ASSETS, root['path'])
+    if (traversal.root_hashes.get(root_ref) != root['sha256']
+            or traversal.loaded_digests.get(root_ref) != root['sha256']):
+        raise ValueError('actual graph did not traverse the fixed protection root')
+    return retained
+
+
+def _pending_overlay_proof(traversal, retained):
+    # For recovery compare against the original closure without inventing a
+    # receipt for an absent pending object.
+    members = {(bucket, path) for bucket, files in traversal.files.items()
+               for path in files if graph.is_root(path, bucket)}
+    return {'mode': 'hypothetical-overlay', 'graph_complete': True, 'blockers': [], 'ambiguous_paths': [],
+            'retained_target_paths': [{'bucket': bucket, 'path': path} for bucket, path in sorted(retained)],
+            'root_members': [{'bucket': bucket, 'path': path} for bucket, path in sorted(members)],
+            'root_sha256': [{'bucket': b, 'path': p, 'sha256': sha}
+                            for (b, p), sha in sorted(traversal.root_hashes.items())],
+            'closure_sha256': [{'bucket': b, 'path': p, 'sha256': sha}
+                               for (b, p), sha in sorted(traversal.loaded_digests.items())],
+            'retired_roots': [{'bucket': b, 'path': p} for b, p in sorted(traversal.retired_roots)],
+            'root_recheck_complete': True, 'reader_acceptance_complete': True,
+            'remote_mutations': 0, 'deletion_authorized': False}
+
+
 def build_graph(store, fence, client, rows, old, subset_plan, original_plan, updates, progress, state, root):
     """Build a real graph; pending-absent paths are observed, not receipts."""
     live_controls(store, fence, client, original_plan, updates, root)
@@ -78,23 +120,8 @@ def build_graph(store, fence, client, rows, old, subset_plan, original_plan, upd
             or report.get('missing') != [] or report.get('ambiguous_paths') != []
             or set(traversal.files) != set(graph.BUCKETS)):
         raise ValueError('actual four-bucket graph is incomplete')
-    expected_absent = {path for receipt in old + state['receipts'] for path in receipt['paths']}
-    pending = set((state.get('pending') or {}).get('paths', []))
-    missing = {row['path'] for row in rows if row['path'] not in traversal.files[row['bucket']]}
-    if not expected_absent <= missing or not missing <= expected_absent | pending:
-        raise ValueError('actual graph target presence differs from receipts and pending intent')
-    observed = observe(store, rows, old, subset_plan, state)
-    absent_now = {item['path'] for item in observed['results'] if item['status'].endswith('-absent')}
-    if missing != absent_now:
-        raise ValueError('graph target inventory and GET observations differ')
-    all_refs = {(row['bucket'], row['path']) for row in rows}
-    retained = all_refs & traversal.references
-    if retained != {(row['bucket'], row['path']) for row in subset_plan['withheld']}:
-        raise ValueError('actual graph does not protect exactly the 20 withheld EPUBs')
-    root_ref = (preflight.chm.ASSETS, root['path'])
-    if (traversal.root_hashes.get(root_ref) != root['sha256']
-            or traversal.loaded_digests.get(root_ref) != root['sha256']):
-        raise ValueError('actual graph did not traverse the fixed protection root')
+    pending = _verify_target_observations(store, traversal, rows, old, subset_plan, state)
+    retained = _verify_graph_protection(traversal, rows, subset_plan, root)
     collector.verify_roots(store.reader, traversal)
     versions = preflight.safety.capture_graph_versions(store.reader, traversal)
     live_controls(store, fence, client, original_plan, updates, root)
@@ -106,20 +133,7 @@ def build_graph(store, fence, client, rows, old, subset_plan, original_plan, upd
                                subset_receipts=state['receipts'], root_rechecked=True, consumers_checked=True)
         actual.compare_original(progress['actual_graph'], proof, subset_plan['withheld'], locked.IDENTITY, root['raw'])
     else:
-        # For recovery compare against the original closure without inventing a
-        # receipt for an absent pending object.
-        members = {(bucket, path) for bucket, files in traversal.files.items()
-                   for path in files if graph.is_root(path, bucket)}
-        proof = {'mode': 'hypothetical-overlay', 'graph_complete': True, 'blockers': [], 'ambiguous_paths': [],
-                 'retained_target_paths': [{'bucket': bucket, 'path': path} for bucket, path in sorted(retained)],
-                 'root_members': [{'bucket': bucket, 'path': path} for bucket, path in sorted(members)],
-                 'root_sha256': [{'bucket': b, 'path': p, 'sha256': sha}
-                                 for (b, p), sha in sorted(traversal.root_hashes.items())],
-                 'closure_sha256': [{'bucket': b, 'path': p, 'sha256': sha}
-                                    for (b, p), sha in sorted(traversal.loaded_digests.items())],
-                 'retired_roots': [{'bucket': b, 'path': p} for b, p in sorted(traversal.retired_roots)],
-                 'root_recheck_complete': True, 'reader_acceptance_complete': True,
-                 'remote_mutations': 0, 'deletion_authorized': False}
+        proof = _pending_overlay_proof(traversal, retained)
         isolated.compare(progress['actual_graph'], proof, isolated_path=root['path'], isolated_raw=root['raw'],
                          withheld=subset_plan['withheld'], identity=locked.IDENTITY)
     return traversal, versions

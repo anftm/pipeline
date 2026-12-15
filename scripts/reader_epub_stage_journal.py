@@ -70,24 +70,32 @@ def _head(value):
     return value
 
 
-def _record(value):
-    keys={'version','kind','operation','sequence','state','prior','intent_sha256','claim_id','receipt_sha256'}
-    if (not isinstance(value, dict) or set(value) != keys or type(value['version']) is not int
-            or value['version'] != 1 or value['kind'] != 'reader-epub-staging-record'
+def _validate_record_shape(value,keys):
+    if (not isinstance(value,dict) or set(value)!=keys or type(value['version']) is not int
+            or value['version']!=1 or value['kind']!='reader-epub-staging-record'
             or type(value['sequence']) is not int or value['sequence'] not in (0,1,2)):
         raise ValueError('invalid EPUB staging record')
-    _operation(value['operation']);_sha(value['intent_sha256'])
-    expected={0:'prepared',1:'write-intent',2:'staged'}[value['sequence']]
-    if value['state'] != expected:
-        raise ValueError('EPUB staging state and sequence differ')
+
+
+def _validate_record_successor(value):
     if value['sequence']==0:
         if value['prior'] is not None or value['claim_id'] is not None or value['receipt_sha256'] is not None:
             raise ValueError('EPUB prepared record has unexpected successor data')
-    else:
-        _sha(value['prior']);_operation(value['claim_id'])
-        if value['sequence']==1 and value['receipt_sha256'] is not None:
-            raise ValueError('EPUB receipt precedes staged state')
-        if value['sequence']==2:_sha(value['receipt_sha256'])
+        return
+    _sha(value['prior']);_operation(value['claim_id'])
+    if value['sequence']==1 and value['receipt_sha256'] is not None:
+        raise ValueError('EPUB receipt precedes staged state')
+    if value['sequence']==2:_sha(value['receipt_sha256'])
+
+
+def _record(value):
+    keys={'version','kind','operation','sequence','state','prior','intent_sha256','claim_id','receipt_sha256'}
+    _validate_record_shape(value,keys)
+    _operation(value['operation']);_sha(value['intent_sha256'])
+    expected={0:'prepared',1:'write-intent',2:'staged'}[value['sequence']]
+    if value['state']!=expected:
+        raise ValueError('EPUB staging state and sequence differ')
+    _validate_record_successor(value)
     return value
 
 
@@ -99,59 +107,100 @@ def _transition(previous, current, prior_digest):
         raise ValueError('EPUB staging claim identity changed')
 
 
-def _intent(raw):
-    value = _canonical(raw, MAX_INTENT)
-    if (set(value) != {'version','kind','operation','created_at','plan','preview'}
-            or type(value['version']) is not int or value['version'] != 1
-            or value['kind'] != 'reader-epub-staging-intent'):
+def _validate_intent_shape(value):
+    if (set(value)!={'version','kind','operation','created_at','plan','preview'}
+            or type(value['version']) is not int or value['version']!=1
+            or value['kind']!='reader-epub-staging-intent'):
         raise ValueError('invalid EPUB staging intent')
-    op = _operation(value['operation'])
-    plan = shadow._verify_plan(value['plan'])
-    preview = value['preview']
-    if (plan['operation'] != op or not isinstance(preview, dict)
-            or preview.get('version') != 1 or preview.get('kind') != 'reader-epub-immutable-staging-preview'
-            or preview.get('operation') != op or preview.get('plan_sha256') != plan['plan_sha256']
-            or preview.get('search_generation') != plan['search_generation']
-            or preview.get('reader_generation') != plan['reader_generation']
-            or preview.get('remote_writes') != 0 or preview.get('index_written') is not False
-            or preview.get('publication_ready') is not False or preview.get('external_writers_verified') is not False
-            or not isinstance(preview.get('actions'), list) or len(preview['actions']) != len(plan['sources'])):
+
+
+def _validate_preview_metadata(plan,preview,op):
+    if (plan['operation']!=op or not isinstance(preview,dict)
+            or preview.get('version')!=1 or preview.get('kind')!='reader-epub-immutable-staging-preview'
+            or preview.get('operation')!=op or preview.get('plan_sha256')!=plan['plan_sha256']
+            or preview.get('search_generation')!=plan['search_generation']
+            or preview.get('reader_generation')!=plan['reader_generation']):
         raise ValueError('EPUB staging preview differs from plan')
-    if hashlib.sha256(search_snapshot.canonical({k:v for k,v in preview.items() if k!='staging_sha256'})).hexdigest() != preview.get('staging_sha256'):
+
+
+def _validate_preview_outcomes(plan,preview):
+    if (preview.get('remote_writes')!=0 or preview.get('index_written') is not False
+            or preview.get('publication_ready') is not False or preview.get('external_writers_verified') is not False
+            or not isinstance(preview.get('actions'),list) or len(preview['actions'])!=len(plan['sources'])):
+        raise ValueError('EPUB staging preview differs from plan')
+
+
+def _validate_preview_identity(plan,preview,op):
+    _validate_preview_metadata(plan,preview,op)
+    _validate_preview_outcomes(plan,preview)
+
+
+def _validate_preview_digest(preview):
+    digest=hashlib.sha256(search_snapshot.canonical(
+        {k:v for k,v in preview.items() if k!='staging_sha256'})).hexdigest()
+    if digest!=preview.get('staging_sha256'):
         raise ValueError('EPUB staging preview digest differs')
+
+
+def _validate_preview_plan(plan,preview,op):
+    _validate_preview_identity(plan,preview,op)
+    _validate_preview_digest(preview)
+
+
+def _validate_action_identity(action,source):
+    if (not isinstance(action,dict) or set(action)!={'key','source_revision','source_sha256','previous_manifest','root','protection_path','files'}
+            or action.get('key')!=source['key']
+            or action.get('source_revision')!=source['source_revision']
+            or action.get('previous_manifest')!=source['previous_manifest']
+            or not isinstance(action.get('source_sha256'),str) or not HEX64.fullmatch(action['source_sha256'])
+            or not isinstance(action.get('files'),list) or not action['files']):
+        raise ValueError('EPUB staging action differs from source intent')
+
+
+def _validate_action_root(action,source,plan,op,number,created_at):
+    root=immutable._root(action.get('root'))
+    if root.split('/')[3]!=action['source_sha256']:
+        raise ValueError('EPUB staging root differs from source digest')
+    if source['proof'] in {'current-lfs-sha256','unmapped-lfs-sha256'} and action['source_sha256']!=source['current_source_sha256']:
+        raise ValueError('EPUB staged source digest differs from LFS proof')
+    path=f'reader-index/processing/epub-exact-{op}-{number:02d}.json'
+    if action.get('protection_path')!=path:
+        raise ValueError('EPUB staging protection path differs')
+    protection.make_record(op,plan['plan_sha256'],root,created_at)
+    return root
+
+
+def _validate_action_members(action,root,paths):
+    for item in action['files']:
+        if not isinstance(item,dict) or set(item)!={'path','bytes','sha256','remote'}:
+            raise ValueError('invalid EPUB staging member')
+        immutable._expected({'sha256':item['sha256'],'bytes':item['bytes']})
+        remote=immutable._key(root,item['path'])
+        if item['remote']!=remote or remote in paths:
+            raise ValueError('duplicate or foreign EPUB staging member')
+        paths.add(remote)
+
+
+def _validate_intent_actions(value,plan,preview,op):
     paths=set()
-    for number, (source,action) in enumerate(zip(plan['sources'],preview['actions'])):
-        if (not isinstance(action,dict) or set(action)!={'key','source_revision','source_sha256','previous_manifest','root','protection_path','files'}
-                or action.get('key') != source['key']
-                or action.get('source_revision') != source['source_revision']
-                or action.get('previous_manifest') != source['previous_manifest']
-                or not isinstance(action.get('source_sha256'),str) or not HEX64.fullmatch(action['source_sha256'])
-                or not isinstance(action.get('files'),list) or not action['files']):
-            raise ValueError('EPUB staging action differs from source intent')
-        root=immutable._root(action.get('root'))
-        if root.split('/')[3] != action['source_sha256']:
-            raise ValueError('EPUB staging root differs from source digest')
-        if source['proof'] in {'current-lfs-sha256', 'unmapped-lfs-sha256'} and action['source_sha256']!=source['current_source_sha256']:
-            raise ValueError('EPUB staged source digest differs from LFS proof')
-        path=f'reader-index/processing/epub-exact-{op}-{number:02d}.json'
-        if action.get('protection_path') != path:
-            raise ValueError('EPUB staging protection path differs')
-        protection.make_record(op,plan['plan_sha256'],root,value['created_at'])
-        for item in action['files']:
-            if not isinstance(item,dict) or set(item)!={'path','bytes','sha256','remote'}:
-                raise ValueError('invalid EPUB staging member')
-            immutable._expected({'sha256':item['sha256'],'bytes':item['bytes']})
-            remote=immutable._key(root,item['path'])
-            if item['remote']!=remote or remote in paths:
-                raise ValueError('duplicate or foreign EPUB staging member')
-            paths.add(remote)
+    for number,(source,action) in enumerate(zip(plan['sources'],preview['actions'])):
+        _validate_action_identity(action,source)
+        root=_validate_action_root(action,source,plan,op,number,value['created_at'])
+        _validate_action_members(action,root,paths)
+
+
+def _intent(raw):
+    value=_canonical(raw,MAX_INTENT)
+    _validate_intent_shape(value)
+    op=_operation(value['operation'])
+    plan=shadow._verify_plan(value['plan'])
+    preview=value['preview']
+    _validate_preview_plan(plan,preview,op)
+    _validate_intent_actions(value,plan,preview,op)
     return value
 
 
-def _receipt(raw, record, intent):
-    value=_canonical(raw,MAX_INTENT)
-    keys={'version','kind','operation','plan_sha256','staging_sha256','protected_sources','verified_objects',
-          'outcomes','index_written','pointer_written','publication_ready','external_writers_verified'}
+def _validate_receipt_identity(value,record,intent,keys):
     if (set(value)!=keys or type(value['version']) is not int or value['version']!=1
             or value['kind']!='reader-epub-protected-staging' or value['operation']!=record['operation']
             or value['plan_sha256']!=intent['plan']['plan_sha256']
@@ -159,20 +208,38 @@ def _receipt(raw, record, intent):
             or value['index_written'] is not False or value['pointer_written'] is not False
             or value['publication_ready'] is not False or value['external_writers_verified'] is not False):
         raise ValueError('EPUB staging receipt identity differs')
-    actions=intent['preview']['actions']; objects={x['remote'] for a in actions for x in a['files']}
-    protections={a['protection_path'] for a in actions}
+
+
+def _validate_receipt_coverage(value,protections,objects):
     if (type(value['protected_sources']) is not int or value['protected_sources']!=len(protections)
             or type(value['verified_objects']) is not int or value['verified_objects']!=len(objects)
             or not isinstance(value['outcomes'],list) or len(value['outcomes'])!=len(objects)+len(protections)):
         raise ValueError('EPUB staging receipt coverage differs')
+
+
+def _validate_receipt_outcome(row,protections,objects,seen):
+    if (not isinstance(row,dict) or set(row)!={'kind','path','status'}
+            or row['kind'] not in {'protection','object'}
+            or row['status'] not in {'written','already-present','written-response-unknown'}):
+        raise ValueError('invalid EPUB staging receipt member')
+    allowed=protections if row['kind']=='protection' else objects
+    identity=(row['kind'],row['path'])
+    if row['path'] not in allowed or identity in seen:
+        raise ValueError('invalid EPUB staging receipt member')
+    seen.add(identity)
+
+
+def _receipt(raw,record,intent):
+    value=_canonical(raw,MAX_INTENT)
+    keys={'version','kind','operation','plan_sha256','staging_sha256','protected_sources','verified_objects',
+          'outcomes','index_written','pointer_written','publication_ready','external_writers_verified'}
+    _validate_receipt_identity(value,record,intent,keys)
+    actions=intent['preview']['actions'];objects={x['remote'] for a in actions for x in a['files']}
+    protections={a['protection_path'] for a in actions}
+    _validate_receipt_coverage(value,protections,objects)
     seen=set()
     for row in value['outcomes']:
-        if (not isinstance(row,dict) or set(row)!={'kind','path','status'}
-                or row['kind'] not in {'protection','object'} or row['status'] not in {'written','already-present','written-response-unknown'}
-                or row['path'] not in (protections if row['kind']=='protection' else objects)
-                or (row['kind'],row['path']) in seen):
-            raise ValueError('invalid EPUB staging receipt member')
-        seen.add((row['kind'],row['path']))
+        _validate_receipt_outcome(row,protections,objects,seen)
     return value
 
 

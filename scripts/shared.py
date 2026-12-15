@@ -123,6 +123,36 @@ def bucket_upload_retry_delay(error: BaseException, attempt: int) -> float:
     return hf_retry_delay(attempt, cap=120, max_shift=7)
 
 
+def _resolve_bucket_status(status: int | None, text: str) -> int | None:
+    if status is None:
+        match = re.search(r"http status (?:client|server) error\s*\((\d{3})\b", text)
+        return int(match.group(1)) if match else None
+    return status
+
+
+def _retryable_bucket_error(error: BaseException, status: int | None, text: str) -> bool:
+    if status is not None:
+        return status in {408, 425, 429, 500, 502, 503, 504}
+    return ("too many requests" in text or "xet-write-token" in text
+            or "timeout" in text or isinstance(error, (ConnectionError, TimeoutError)))
+
+
+def _maybe_reset_xet_session(text: str, reset_xet_on_retry: bool) -> None:
+    if reset_xet_on_retry and ("xet-write-token" in text or "previous task error" in text):
+        from huggingface_hub.utils._xet import abort_xet_session
+        # The failed batch has returned; this caller explicitly owns
+        # all Xet operations in the process. A fresh session avoids
+        # replaying a poisoned runtime's "Previous task error" forever.
+        abort_xet_session()
+
+
+def _report_bucket_retry(error: BaseException, status: int | None, deletions: list[str] | None,
+                         delay: float, attempt: int, max_attempts: int) -> None:
+    action = 'delete' if deletions is not None else 'upload'
+    print(f"transient HF bucket {action} error ({status or type(error).__name__}); "
+          f"retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})", flush=True)
+
+
 def batch_bucket_files_with_retry(bucket: str, additions: list[tuple[str | Path | bytes, str]], token: str | None,
                                   *, max_attempts: int = 12, reset_xet_on_retry: bool = False,
                                   deletions: list[str] | None = None) -> None:
@@ -146,27 +176,13 @@ def batch_bucket_files_with_retry(bucket: str, additions: list[tuple[str | Path 
             response = getattr(error, "response", None)
             status = getattr(response, "status_code", None)
             text = str(error).lower()
-            if status is None:
-                match = re.search(r"http status (?:client|server) error\s*\((\d{3})\b", text)
-                status = int(match.group(1)) if match else None
-            retryable = (
-                status in {408, 425, 429, 500, 502, 503, 504}
-                or (status is None and (
-                    "too many requests" in text or "xet-write-token" in text
-                    or "timeout" in text or isinstance(error, (ConnectionError, TimeoutError))))
-            )
-            if not retryable or attempt + 1 == max_attempts:
+            status = _resolve_bucket_status(status, text)
+            if not _retryable_bucket_error(error, status, text) or attempt + 1 == max_attempts:
                 raise
-            if reset_xet_on_retry and ("xet-write-token" in text or "previous task error" in text):
-                from huggingface_hub.utils._xet import abort_xet_session
-                # The failed batch has returned; this caller explicitly owns
-                # all Xet operations in the process. A fresh session avoids
-                # replaying a poisoned runtime's "Previous task error" forever.
-                abort_xet_session()
+            _maybe_reset_xet_session(text, reset_xet_on_retry)
             delay = bucket_upload_retry_delay(error, attempt)
             delay = min(300, delay + random.uniform(0, 3))
-            print(f"transient HF bucket {'delete' if deletions is not None else 'upload'} error ({status or type(error).__name__}); "
-                  f"retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})", flush=True)
+            _report_bucket_retry(error, status, deletions, delay, attempt, max_attempts)
             time.sleep(delay)
 
 
@@ -198,56 +214,84 @@ def apply_pdf_pages_sidecar_entry(entry: dict, path: str, result: dict) -> dict:
     return entry
 
 
-def preserve_pdf_sidecar_entry(current: dict | None, result: dict) -> dict:
-    entry = dict(current or {})
-    if (result.get("status") != "ready"
-            or result.get('source_format') == 'djvu'
-            or not str(entry.get("p", "")).endswith(("/page-manifest.json", "/reading-manifest.json"))):
-        return entry
+def _preserved_document_route(entry: dict, result: dict) -> tuple[str, str]:
     document = result.get('reader_assets_path') or entry.get('pd')
     bucket = result.get('reader_assets_bucket') or entry.get('pdb') or PDF_PAGES_BUCKET
-    if document and str(document).endswith('/document.pdf'):
-        entry.update({"s": 2, "m": "p", "p": document, "b": bucket})
-        entry.pop('pd', None)
-        entry.pop('pdb', None)
-        if entry.get("o"):
-            entry["ob"] = PDF_PAGES_BUCKET
-        return entry
+    return document, bucket
+
+
+def _apply_preserved_document(entry: dict, document: str, bucket: str) -> dict | None:
+    if not document or not str(document).endswith('/document.pdf'):
+        return None
+    entry.update({"s": 2, "m": "p", "p": document, "b": bucket})
+    entry.pop('pd', None)
+    entry.pop('pdb', None)
+    if entry.get("o"):
+        entry["ob"] = PDF_PAGES_BUCKET
+    return entry
+
+
+def _preserved_fallback_entry(entry: dict) -> dict:
     if entry.get("o"):
         return {"s": 3, "m": "p", "o": entry["o"], "b": PDF_PAGES_BUCKET,
                 **({"om": entry["om"]} if entry.get("om") else {})}
     return {"s": 4}
 
 
+def preserve_pdf_sidecar_entry(current: dict | None, result: dict) -> dict:
+    entry = dict(current or {})
+    if (result.get("status") != "ready"
+            or result.get('source_format') == 'djvu'
+            or not str(entry.get("p", "")).endswith(("/page-manifest.json", "/reading-manifest.json"))):
+        return entry
+    document, bucket = _preserved_document_route(entry, result)
+    updated = _apply_preserved_document(entry, document, bucket)
+    if updated is not None:
+        return updated
+    return _preserved_fallback_entry(entry)
+
+
+def _merge_failed_ocr_entry(entry: dict, result: dict) -> dict:
+    if result.get("quality_status") in {"failed", "review"}:
+        for field in ("o", "om", "op", "ob"):
+            entry.pop(field, None)
+        entry.update(om="needs-review" if result["quality_status"] == "review" else "failed",
+                     oe=result.get("error", "OCR quality check failed"))
+        if not entry.get("p"):
+            entry["s"] = 4
+    return entry or {"s": 4, "om": "failed", "oe": result.get("error", "OCR failed")}
+
+
+def _mark_djvu_ready_route(entry: dict, result: dict) -> None:
+    # Document page images are historical, not a new Reader route. The
+    # separately published v3 projection owns DjVu primary availability.
+    if result.get('source_format') == 'djvu' and str(entry.get('p', '')).endswith('/page-manifest.json'):
+        for field in ('p', 'pd', 'pdb'):
+            entry.pop(field, None)
+        entry['s'] = 3
+
+
+def _apply_ready_ocr_route(entry: dict) -> None:
+    if entry.get("p") and str(entry["p"]).endswith("/page-manifest.json"):
+        entry["b"] = PDF_PAGES_BUCKET
+    elif entry.get("p"):
+        entry["ob"] = PDF_PAGES_BUCKET
+    else:
+        entry.update({"s": 3, "m": "p", "b": PDF_PAGES_BUCKET})
+
+
 def merge_pdf_ocr_sidecar_entry(current: dict | None, result: dict) -> dict | None:
     """Merge OCR metadata without losing an existing Reader asset mapping."""
     entry = preserve_pdf_sidecar_entry(current, result)
     if result.get("status") == "failed":
-        if result.get("quality_status") in {"failed", "review"}:
-            for field in ("o", "om", "op", "ob"):
-                entry.pop(field, None)
-            entry.update(om="needs-review" if result["quality_status"] == "review" else "failed",
-                         oe=result.get("error", "OCR quality check failed"))
-            if not entry.get("p"):
-                entry["s"] = 4
-        return entry or {"s": 4, "om": "failed", "oe": result.get("error", "OCR failed")}
+        return _merge_failed_ocr_entry(entry, result)
     if result.get("status") == "ready":
-        # Document page images are historical, not a new Reader route. The
-        # separately published v3 projection owns DjVu primary availability.
-        if result.get('source_format') == 'djvu' and str(entry.get('p', '')).endswith('/page-manifest.json'):
-            for field in ('p', 'pd', 'pdb'):
-                entry.pop(field, None)
-            entry['s'] = 3
+        _mark_djvu_ready_route(entry, result)
         entry.update({
             "o": result["ocr_manifest"],
             "om": result.get("classification", ""),
         })
-        if entry.get("p") and str(entry["p"]).endswith("/page-manifest.json"):
-            entry["b"] = PDF_PAGES_BUCKET
-        elif entry.get("p"):
-            entry["ob"] = PDF_PAGES_BUCKET
-        else:
-            entry.update({"s": 3, "m": "p", "b": PDF_PAGES_BUCKET})
+        _apply_ready_ocr_route(entry)
         return entry
     if entry.get("s") == 3:
         return None

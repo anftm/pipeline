@@ -46,10 +46,7 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, expected_generation, workers=4):
-    values = (expected_index, expected_sidecar, expected_catalog, expected_generation)
-    if any(not isinstance(value, str) or not audit.SHA.fullmatch(value) for value in values):
-        raise ValueError('exact PDF index, sidecar, catalog and v3 SHA-256 identities are required')
+def _audit_alignment(store, api, expected_index, expected_sidecar, expected_generation, workers):
     pointer, catalog = publication.current(store)
     if not pointer or pointer['generation'] != expected_generation:
         raise ValueError('v3 generation changed before sidecar alignment')
@@ -63,6 +60,10 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
     by_old = reconcile.validate_snapshot(snapshot, mapping)
     if any(row.get('index_location') != 'objects' for old, row in by_old.items() if old in mapping):
         raise ValueError('PDF canonical index must already point to every audited objects copy')
+    return pointer, catalog, mapping, snapshot, by_old
+
+
+def _read_alignment_roots(store, expected_sidecar, expected_catalog):
     sidecar_raw = store.read_bytes(audit.ASSETS, audit.SIDECAR)
     catalog_size = store.stat(audit.ASSETS, migration.CATALOG)
     if type(catalog_size) is not int or not 0 < catalog_size <= 48 * 1024 * 1024:
@@ -72,6 +73,10 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
         raise ValueError('legacy catalog size changed during sidecar alignment')
     if sha(sidecar_raw) != expected_sidecar or sha(catalog_raw) != expected_catalog:
         raise ValueError('sidecar or legacy catalog changed after audit')
+    return sidecar_raw, catalog_raw
+
+
+def _rewrite_active_routes(store, sidecar_raw, catalog, mapping, by_old):
     base = audit.decode_sidecar(sidecar_raw)
     if any(row['key'] in catalog.get('files', {}) for old, row in by_old.items() if old in mapping):
         raise ValueError('a redirected PDF has an active v3 override')
@@ -80,6 +85,10 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
     if any(revised['f'].get(row['key']) != pinned['f'].get(row['key'])
            for old, row in by_old.items() if old in mapping and row['key'] not in catalog.get('suppressed_sources', [])):
         raise ValueError('reconciled canonical routes differ from the active pinned projection')
+    return base, revised, changed
+
+
+def _legacy_catalog_entry(catalog_raw, base, changed):
     before = json.loads(catalog_raw)
     if 'redirect_sidecar_pending' in before:
         raise ValueError('legacy catalog already has an unfinished sidecar reconciliation')
@@ -91,9 +100,19 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
     if not changed:
         raise ValueError('canonical sidecar has no legacy redirect paths to reconcile')
     old_refs = entry.get('references')
-    if not isinstance(old_refs, list) or any(not isinstance(ref, dict)
-            or not isinstance(ref.get('bucket'), str) or not isinstance(ref.get('path'), str) for ref in old_refs):
+    if not _valid_references(old_refs):
         raise ValueError('legacy catalog references are invalid')
+    return before, current, old_refs
+
+
+def _valid_references(refs):
+    return isinstance(refs, list) and not any(
+        not isinstance(ref, dict) or not isinstance(ref.get('bucket'), str) or not isinstance(ref.get('path'), str)
+        for ref in refs)
+
+
+def _next_legacy_catalog(store, pointer, catalog_raw, base, revised, changed, mapping):
+    before, current, old_refs = _legacy_catalog_entry(catalog_raw, base, changed)
     carried = [dict(ref, path=mapping[ref['path']]) if ref['bucket'] == audit.BUCKET and ref['path'] in mapping
                else dict(ref) for ref in old_refs]
     normalized = sorted({(ref['bucket'], ref['path']) for ref in [*carried, *lifecycle.sidecar_references(revised)]})
@@ -128,6 +147,19 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
     # root moves. In particular, old paths remain roots in every old generation.
     if not {(ref['bucket'], ref['path']) for ref in lifecycle.sidecar_references(revised)} <= set(normalized):
         raise ValueError('new legacy generation does not cover canonical sidecar references')
+    return updated, generation, snapshot_path, packed
+
+
+def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, expected_generation, workers=4):
+    values = (expected_index, expected_sidecar, expected_catalog, expected_generation)
+    if any(not isinstance(value, str) or not audit.SHA.fullmatch(value) for value in values):
+        raise ValueError('exact PDF index, sidecar, catalog and v3 SHA-256 identities are required')
+    pointer, catalog, mapping, snapshot, by_old = _audit_alignment(
+        store, api, expected_index, expected_sidecar, expected_generation, workers)
+    sidecar_raw, catalog_raw = _read_alignment_roots(store, expected_sidecar, expected_catalog)
+    base, revised, changed = _rewrite_active_routes(store, sidecar_raw, catalog, mapping, by_old)
+    updated, generation, snapshot_path, packed = _next_legacy_catalog(
+        store, pointer, catalog_raw, base, revised, changed, mapping)
     if (publication.current(store)[0] != pointer or sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != expected_index
             or store.read_bytes(audit.ASSETS, audit.SIDECAR) != sidecar_raw
             or store.read_bytes(audit.ASSETS, migration.CATALOG) != catalog_raw):
@@ -144,7 +176,7 @@ def prepare(store, api, *, expected_index, expected_sidecar, expected_catalog, e
     return result
 
 
-def validate(value):
+def _validate_journal_header(value):
     if (not isinstance(value, dict) or value.get('version') != 1 or value.get('kind') != 'reader-sidecar-reconciliation'
             or value.get('objects_deleted') is not False or value.get('deletion_authorized') is not False
             or not isinstance(value.get('pointer'), dict) or not audit.SHA.fullmatch(str(value['pointer'].get('generation', '')))
@@ -152,6 +184,9 @@ def validate(value):
             or not re.fullmatch(r'[0-9a-f]{32}', str(value.get('base_generation', '')))
             or value.get('snapshot_path') != f"reader-index/generations/{value['base_generation']}/reader_assets.json.gz"):
         raise ValueError('invalid sidecar reconciliation journal')
+
+
+def _validate_journal_digests(value):
     for field in ('index_sha256', 'sidecar_before_sha256', 'catalog_before_sha256',
                   'sidecar_after_sha256', 'catalog_after_sha256'):
         if not audit.SHA.fullmatch(str(value.get(field, ''))):
@@ -163,48 +198,69 @@ def validate(value):
             raise ValueError('invalid sidecar reconciliation bytes') from None
         if sha(raw) != value[name + '_after_sha256']:
             raise ValueError('sidecar reconciliation bytes differ')
+
+
+def _validate_generation_references(catalog, entry, sidecar):
+    refs = entry.get('references')
+    if (not _valid_references(refs)
+            or not {(ref['bucket'], ref['path']) for ref in lifecycle.sidecar_references(sidecar)}
+                   <= {(ref['bucket'], ref['path']) for ref in refs}):
+        raise ValueError('sidecar reconciliation generation does not protect its sidecar')
+    parent = entry.get('parent_generation')
+    prior = catalog.get('generations', {}).get(parent)
+    if (not isinstance(prior, dict) or prior.get('generation') != parent
+            or prior.get('status') != 'superseded' or not isinstance(prior.get('references'), list)):
+        raise ValueError('sidecar reconciliation lost its prior generation')
+
+
+def _validate_journal_generation(value):
+    packed = base64.b64decode(value['sidecar_after_base64'], validate=True)
+    sidecar = audit.decode_sidecar(packed)
+    catalog = json.loads(base64.b64decode(value['catalog_after_base64'], validate=True))
+    generation = value['base_generation']
+    entry = catalog['generations'][generation]
+    snapshot = entry['snapshot']
+    if (catalog.get('version') != 1 or catalog.get('kind') != 'reader-catalog'
+            or catalog.get('current', {}).get('generation') != generation
+            or entry.get('status') != 'current' or entry.get('generation') != generation
+            or entry.get('sidecar_sha256') != sha(audit.encode(sidecar))
+            or snapshot != {'bucket': audit.ASSETS, 'path': value['snapshot_path'],
+                            'sha256': sha(packed), 'bytes': len(packed)}):
+        raise ValueError('invalid sidecar reconciliation generation')
+    pending = catalog.get('redirect_sidecar_pending')
+    if pending != {'version': 1, 'kind': 'reader-sidecar-reconciliation-pending',
+                   'pointer_generation': value['pointer']['generation'],
+                   'sidecar_sha256': value['sidecar_after_sha256'], 'base_generation': generation}:
+        raise ValueError('sidecar reconciliation pending marker differs')
+    _validate_generation_references(catalog, entry, sidecar)
+
+
+def _valid_journal_paths(row, old, new):
+    return (isinstance(old, str) and audit.OLD.fullmatch(old)
+            and isinstance(new, str) and audit.NEW.fullmatch(new)
+            and row.get('new_manifest') == new.rsplit('/', 1)[0] + '/derived-manifest.json')
+
+
+def _validate_journal_row(row, keys):
+    if not isinstance(row, dict):
+        raise ValueError('invalid sidecar reconciliation row')
+    old, new = row.get('old_path'), row.get('new_path')
+    if (not _valid_journal_paths(row, old, new)
+            or not audit.SHA.fullmatch(str(row.get('new_manifest_sha256', '')))
+            or not isinstance(row.get('old_xet_hash'), str) or not row['old_xet_hash']
+            or type(row.get('bytes')) is not int or row['bytes'] < 1 or old in keys):
+        raise ValueError('invalid sidecar reconciliation row')
+    keys.add(old)
+
+
+def validate(value):
+    _validate_journal_header(value)
+    _validate_journal_digests(value)
     try:
-        packed = base64.b64decode(value['sidecar_after_base64'], validate=True)
-        sidecar = audit.decode_sidecar(packed)
-        catalog = json.loads(base64.b64decode(value['catalog_after_base64'], validate=True))
-        generation = value['base_generation']
-        entry = catalog['generations'][generation]
-        snapshot = entry['snapshot']
-        if (catalog.get('version') != 1 or catalog.get('kind') != 'reader-catalog'
-                or catalog.get('current', {}).get('generation') != generation
-                or entry.get('status') != 'current' or entry.get('generation') != generation
-                or entry.get('sidecar_sha256') != sha(audit.encode(sidecar))
-                or snapshot != {'bucket': audit.ASSETS, 'path': value['snapshot_path'],
-                                'sha256': sha(packed), 'bytes': len(packed)}):
-            raise ValueError('invalid sidecar reconciliation generation')
-        pending = catalog.get('redirect_sidecar_pending')
-        if pending != {'version': 1, 'kind': 'reader-sidecar-reconciliation-pending',
-                       'pointer_generation': value['pointer']['generation'],
-                       'sidecar_sha256': value['sidecar_after_sha256'], 'base_generation': generation}:
-            raise ValueError('sidecar reconciliation pending marker differs')
-        refs = entry.get('references')
-        if (not isinstance(refs, list) or any(not isinstance(ref, dict) or not isinstance(ref.get('bucket'), str)
-                or not isinstance(ref.get('path'), str) for ref in refs)
-                or not {(ref['bucket'], ref['path']) for ref in lifecycle.sidecar_references(sidecar)}
-                       <= {(ref['bucket'], ref['path']) for ref in refs}):
-            raise ValueError('sidecar reconciliation generation does not protect its sidecar')
-        parent = entry.get('parent_generation')
-        prior = catalog.get('generations', {}).get(parent)
-        if (not isinstance(prior, dict) or prior.get('generation') != parent
-                or prior.get('status') != 'superseded' or not isinstance(prior.get('references'), list)):
-            raise ValueError('sidecar reconciliation lost its prior generation')
+        _validate_journal_generation(value)
         keys = set()
         for row in value['rows']:
-            old = row.get('old_path') if isinstance(row, dict) else None
-            new = row.get('new_path') if isinstance(row, dict) else None
-            if (not isinstance(old, str) or not audit.OLD.fullmatch(old)
-                    or not isinstance(new, str) or not audit.NEW.fullmatch(new)
-                    or row.get('new_manifest') != new.rsplit('/', 1)[0] + '/derived-manifest.json'
-                    or not audit.SHA.fullmatch(str(row.get('new_manifest_sha256', '')))
-                    or not isinstance(row.get('old_xet_hash'), str) or not row['old_xet_hash']
-                    or type(row.get('bytes')) is not int or row['bytes'] < 1 or old in keys):
-                raise ValueError('invalid sidecar reconciliation row')
-            keys.add(old)
+            _validate_journal_row(row, keys)
         if type(value.get('changed_routes')) is not int or value['changed_routes'] < 1:
             raise ValueError('invalid sidecar reconciliation route count')
     except (KeyError, TypeError, AttributeError, OSError) as error:
@@ -235,9 +291,7 @@ def persist(store, value):
     return tx
 
 
-def run(store, api, value):
-    require_writer_window(store)
-    validate(value)
+def _verify_journal_routes(store, value):
     pointer, current_catalog = publication.current(store)
     if pointer != value['pointer']:
         raise ValueError('v3 pointer changed during sidecar reconciliation')
@@ -252,19 +306,19 @@ def run(store, api, value):
             or any(after_sidecar['f'].get(by_old[old]['key']) != pinned['f'].get(by_old[old]['key'])
                    for old in mapping if by_old[old]['key'] not in current_catalog.get('suppressed_sources', []))):
         raise ValueError('journal routes differ from the active pinned projection')
+    return mapping, after_sidecar
+
+
+def _verify_persisted_journal(store, value):
     journal_path = PREFIX + identity(value) + '.json.gz'
     stored = store.read_bytes(audit.ASSETS, journal_path)
     with gzip.GzipFile(fileobj=io.BytesIO(stored)) as stream:
         expanded = stream.read(100 * 1024 * 1024 + 1)
     if len(expanded) > 100 * 1024 * 1024 or expanded != audit.encode(value):
         raise ValueError('sidecar reconciliation journal was not durably persisted')
-    migration.verify_copies(store, api, value['rows'])
-    if sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != value['index_sha256'] or publication.current(store)[0] != value['pointer']:
-        raise ValueError('PDF index or v3 pointer changed during sidecar reconciliation')
-    final_catalog = copy.deepcopy(json.loads(base64.b64decode(value['catalog_after_base64'], validate=True)))
-    final_catalog.pop('redirect_sidecar_pending')
-    final_raw = audit.encode(final_catalog)
-    items = [(migration.CATALOG, 'catalog'), (audit.SIDECAR, 'sidecar')]
+
+
+def _read_root_states(store, value, items, final_raw):
     states, observed_roots = [], {}
     for path, name in items:
         raw, _ = store.read_for_update(audit.ASSETS, path)
@@ -280,36 +334,39 @@ def run(store, api, value):
             raise ValueError('sidecar reconciliation root diverged: ' + path)
     if states in (['before', 'after'], ['final', 'before']):
         raise ValueError('sidecar reconciliation roots are in an impossible order')
-    if states == ['final', 'after']:
-        if (publication.current(store)[0] != value['pointer']
-                or sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != value['index_sha256']
-                or store.read_bytes(audit.ASSETS, migration.CATALOG) != final_raw
-                or sha(store.read_bytes(audit.ASSETS, audit.SIDECAR)) != value['sidecar_after_sha256']):
-            raise ValueError('Reader roots changed after sidecar finalization')
-        migration.verify_copies(store, api, value['rows'])
-        return {**preview(value), 'catalog_final_sha256': sha(final_raw),
-                'transaction_id': identity(value), 'applied': True}
+    return states, observed_roots
+
+
+def _verify_catalog_history(before_catalog, after_catalog):
+    old_id = before_catalog.get('current', {}).get('generation')
+    for generation, entry in before_catalog.get('generations', {}).items():
+        carried = after_catalog.get('generations', {}).get(generation)
+        if not isinstance(carried, dict) or any(carried.get(k) != v for k, v in entry.items()
+                if generation != old_id or k not in {'status', 'superseded_at'}):
+            raise ValueError('sidecar reconciliation would drop historical catalog data')
+    if after_catalog.get('retired_generations') != before_catalog.get('retired_generations'):
+        raise ValueError('sidecar reconciliation would drop retired catalog data')
+
+
+def _verify_root_changes(value, states, observed_roots, mapping, after_sidecar):
     after_catalog = json.loads(base64.b64decode(value['catalog_after_base64'], validate=True))
     if states[0] == 'before':
-        before_catalog = json.loads(observed_roots['catalog'])
-        old_id = before_catalog.get('current', {}).get('generation')
-        for generation, entry in before_catalog.get('generations', {}).items():
-            carried = after_catalog.get('generations', {}).get(generation)
-            if not isinstance(carried, dict) or any(carried.get(k) != v for k, v in entry.items()
-                    if generation != old_id or k not in {'status', 'superseded_at'}):
-                raise ValueError('sidecar reconciliation would drop historical catalog data')
-        if after_catalog.get('retired_generations') != before_catalog.get('retired_generations'):
-            raise ValueError('sidecar reconciliation would drop retired catalog data')
+        _verify_catalog_history(json.loads(observed_roots['catalog']), after_catalog)
     if states[1] == 'before':
         expected_sidecar, _ = redirects.rewrite(audit.decode_sidecar(observed_roots['sidecar']), mapping)
         if expected_sidecar != after_sidecar:
             raise ValueError('sidecar reconciliation would change unrelated canonical routes')
-    if states != ['after', 'after']:
-        import httpx
-        with httpx.Client(timeout=30, follow_redirects=True) as client:
-            publication.verify_generation(store, client, value['pointer']['generation'])
-        sidecar = base64.b64decode(value['sidecar_after_base64'], validate=True)
-        store.immutable_put(audit.ASSETS, value['snapshot_path'], sidecar)
+
+
+def _stage_sidecar_snapshot(store, value):
+    import httpx
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        publication.verify_generation(store, client, value['pointer']['generation'])
+    sidecar = base64.b64decode(value['sidecar_after_base64'], validate=True)
+    store.immutable_put(audit.ASSETS, value['snapshot_path'], sidecar)
+
+
+def _write_pending_roots(store, value, items, states):
     for (path, name), state in zip(items, states):
         require_writer_window(store)
         current, etag = store.read_for_update(audit.ASSETS, path)
@@ -327,7 +384,9 @@ def run(store, api, value):
             or sha(store.read_bytes(audit.ASSETS, audit.SIDECAR)) != value['sidecar_after_sha256']
             or sha(store.read_bytes(audit.ASSETS, migration.CATALOG)) != value['catalog_after_sha256']):
         raise ValueError('Reader roots changed after sidecar reconciliation')
-    migration.verify_copies(store, api, value['rows'])
+
+
+def _finalize_catalog(store, value, final_raw):
     require_writer_window(store)
     current, etag = store.read_for_update(audit.ASSETS, migration.CATALOG)
     if sha(current) != value['catalog_after_sha256']:
@@ -340,6 +399,39 @@ def run(store, api, value):
             or sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != value['index_sha256']
             or sha(store.read_bytes(audit.ASSETS, audit.SIDECAR)) != value['sidecar_after_sha256']):
         raise ValueError('Reader roots changed after sidecar finalization')
+
+
+def _verify_finalized_roots(store, value, final_raw):
+    if (publication.current(store)[0] != value['pointer']
+            or sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != value['index_sha256']
+            or store.read_bytes(audit.ASSETS, migration.CATALOG) != final_raw
+            or sha(store.read_bytes(audit.ASSETS, audit.SIDECAR)) != value['sidecar_after_sha256']):
+        raise ValueError('Reader roots changed after sidecar finalization')
+
+
+def run(store, api, value):
+    require_writer_window(store)
+    validate(value)
+    mapping, after_sidecar = _verify_journal_routes(store, value)
+    _verify_persisted_journal(store, value)
+    migration.verify_copies(store, api, value['rows'])
+    if sha(store.read_bytes(audit.BUCKET, audit.INDEX)) != value['index_sha256'] or publication.current(store)[0] != value['pointer']:
+        raise ValueError('PDF index or v3 pointer changed during sidecar reconciliation')
+    final_catalog = copy.deepcopy(json.loads(base64.b64decode(value['catalog_after_base64'], validate=True)))
+    final_catalog.pop('redirect_sidecar_pending')
+    final_raw = audit.encode(final_catalog)
+    items = [(migration.CATALOG, 'catalog'), (audit.SIDECAR, 'sidecar')]
+    states, observed_roots = _read_root_states(store, value, items, final_raw)
+    if states == ['final', 'after']:
+        _verify_finalized_roots(store, value, final_raw)
+        migration.verify_copies(store, api, value['rows'])
+    else:
+        _verify_root_changes(value, states, observed_roots, mapping, after_sidecar)
+        if states != ['after', 'after']:
+            _stage_sidecar_snapshot(store, value)
+        _write_pending_roots(store, value, items, states)
+        migration.verify_copies(store, api, value['rows'])
+        _finalize_catalog(store, value, final_raw)
     return {**preview(value), 'catalog_final_sha256': sha(final_raw),
             'transaction_id': identity(value), 'applied': True}
 

@@ -77,55 +77,85 @@ def office_sources(search_data: dict, revisions: dict) -> list[dict]:
     return [sources[key] for key in sorted(sources)]
 
 
-def _usable_mapping(entry: dict, source: dict) -> bool:
+def _usable_mapping_identity(entry: dict, source: dict) -> bool:
     return (entry.get("profile") == OFFICE_PROFILE
             and entry.get("bucket") == TARGET_BUCKET
             and entry.get("source_extension") == source["extension"]
-            and entry.get("extension") == "epub"
-            and isinstance(entry.get("root"), str)
+            and entry.get("extension") == "epub")
+
+
+def _usable_mapping_paths(entry: dict) -> bool:
+    return (isinstance(entry.get("root"), str)
             and entry["root"].startswith(f"{OFFICE_ROOT}/")
             and isinstance(entry.get("manifest"), str)
             and entry["manifest"] == f"{entry['root']}/chapter-manifest.json"
             and isinstance(entry.get("search_index"), str)
-            and entry["search_index"] == f"{entry['root']}/epub-search-index.json.gz"
-            and type(entry.get("chapter_count")) is int and entry["chapter_count"] > 0
+            and entry["search_index"] == f"{entry['root']}/epub-search-index.json.gz")
+
+
+def _usable_mapping_metadata(entry: dict) -> bool:
+    return (type(entry.get("chapter_count")) is int and entry["chapter_count"] > 0
             and isinstance(entry.get("source_sha256"), str)
             and len(entry["source_sha256"]) == 64)
 
 
+def _usable_mapping(entry: dict, source: dict) -> bool:
+    return (_usable_mapping_identity(entry, source)
+            and _usable_mapping_paths(entry)
+            and _usable_mapping_metadata(entry))
+
+
+def _index_entries(index: dict, field: str) -> dict:
+    entries = {}
+    for item in index.get(field, []):
+        if isinstance(item, dict) and isinstance(item.get("key"), str):
+            entries[item["key"]] = item
+    return entries
+
+
+def _current_index_record(record, revision: str):
+    return (record if isinstance(record, dict)
+            and record.get("source_revision") == revision else None)
+
+
+def _source_status(source: dict, entry, current_entry, current_failure) -> str:
+    if not source["source_revision"]:
+        return "missing-revision"
+    if current_entry and _usable_mapping(current_entry, source):
+        return "mapped"
+    if current_entry:
+        return "invalid-mapping"
+    if current_failure:
+        return "failed"
+    if entry:
+        return "stale-mapping"
+    return "pending"
+
+
+def _summarize_source(source: dict, files: dict, failures: dict):
+    entry = files.get(source["key"])
+    failure = failures.get(source["key"])
+    current_entry = _current_index_record(entry, source["source_revision"])
+    current_failure = _current_index_record(failure, source["source_revision"])
+    status = _source_status(source, entry, current_entry, current_failure)
+    row = {**source, "status": status,
+           **({"manifest": current_entry.get("manifest"),
+               "chapter_count": current_entry.get("chapter_count"),
+               "source_sha256": current_entry.get("source_sha256")}
+              if current_entry else {}),
+           **({"error": current_failure.get("error", "")}
+              if current_failure else {})}
+    return status, row
+
+
 def summarize(sources: list[dict], index: dict) -> dict:
-    files = {item["key"]: item for item in index.get("files", [])
-             if isinstance(item, dict) and isinstance(item.get("key"), str)}
-    failures = {item["key"]: item for item in index.get("failures", [])
-                if isinstance(item, dict) and isinstance(item.get("key"), str)}
+    files = _index_entries(index, "files")
+    failures = _index_entries(index, "failures")
     rows, states = [], Counter()
     for source in sources:
-        entry = files.get(source["key"])
-        failure = failures.get(source["key"])
-        current_entry = (entry if isinstance(entry, dict)
-                         and entry.get("source_revision") == source["source_revision"] else None)
-        current_failure = (failure if isinstance(failure, dict)
-                           and failure.get("source_revision") == source["source_revision"] else None)
-        if not source["source_revision"]:
-            status = "missing-revision"
-        elif current_entry and _usable_mapping(current_entry, source):
-            status = "mapped"
-        elif current_entry:
-            status = "invalid-mapping"
-        elif current_failure:
-            status = "failed"
-        elif entry:
-            status = "stale-mapping"
-        else:
-            status = "pending"
+        status, row = _summarize_source(source, files, failures)
         states[(source["extension"], status)] += 1
-        rows.append({**source, "status": status,
-                     **({"manifest": current_entry.get("manifest"),
-                        "chapter_count": current_entry.get("chapter_count"),
-                        "source_sha256": current_entry.get("source_sha256")}
-                       if current_entry else {}),
-                     **({"error": current_failure.get("error", "")}
-                       if current_failure else {})})
+        rows.append(row)
     by_extension = {}
     for extension in sorted(OFFICE_EXTENSIONS):
         values = {status: states[(extension, status)] for status in
@@ -140,8 +170,7 @@ def summarize(sources: list[dict], index: dict) -> dict:
             "totals": totals, "by_extension": by_extension, "sources": rows}
 
 
-def verify_bundle_payload(entry: dict, manifest_raw: bytes, search_raw: bytes,
-                          first_chapter_raw: bytes) -> dict:
+def _validate_bundle_manifest(entry: dict, manifest_raw: bytes):
     manifest = validate_chapter_manifest(json.loads(manifest_raw.decode("utf-8")))
     if (manifest.get("kind") != "epub-chapters"
             or len(manifest["chapters"]) != entry.get("chapter_count")):
@@ -149,6 +178,10 @@ def verify_bundle_payload(entry: dict, manifest_raw: bytes, search_raw: bytes,
     search_ref = manifest.get("search_index")
     if not isinstance(search_ref, dict):
         raise ValueError("chapter manifest has no complete search index")
+    return manifest, search_ref
+
+
+def _load_bundle_search_index(search_raw: bytes, search_ref: dict) -> dict:
     if (len(search_raw) != search_ref.get("bytes")
             or hashlib.sha256(search_raw).hexdigest() != search_ref.get("sha256")):
         raise ValueError("search-index size or checksum mismatch")
@@ -159,15 +192,26 @@ def verify_bundle_payload(entry: dict, manifest_raw: bytes, search_raw: bytes,
     search = json.loads(expanded.decode("utf-8"))
     if not isinstance(search, dict):
         raise ValueError("search index is not a JSON object")
+    return search
+
+
+def _validate_bundle_search_chapters(search: dict, chapters: list) -> None:
     search_chapters = search.get("chapters")
     if (search.get("version") != 1 or search.get("kind") != "epub-search-index"
             or not isinstance(search_chapters, list)
-            or len(search_chapters) != len(manifest["chapters"])):
+            or len(search_chapters) != len(chapters)):
         raise ValueError("search index does not contain the complete chapter set")
-    for chapter, indexed in zip(manifest["chapters"], search_chapters):
+    for chapter, indexed in zip(chapters, search_chapters):
         if (indexed.get("index") != chapter["index"] or indexed.get("path") != chapter["path"]
                 or indexed.get("title") != chapter["title"] or not isinstance(indexed.get("text"), str)):
             raise ValueError("search index chapter identity differs from the manifest")
+
+
+def verify_bundle_payload(entry: dict, manifest_raw: bytes, search_raw: bytes,
+                          first_chapter_raw: bytes) -> dict:
+    manifest, search_ref = _validate_bundle_manifest(entry, manifest_raw)
+    search = _load_bundle_search_index(search_raw, search_ref)
+    _validate_bundle_search_chapters(search, manifest["chapters"])
     first_chapter = manifest["chapters"][0]
     if (len(first_chapter_raw) != first_chapter["bytes"]
             or hashlib.sha256(first_chapter_raw).hexdigest() != first_chapter["sha256"]):

@@ -91,10 +91,36 @@ def retry_delay(error: HfHubHTTPError, attempt: int) -> float:
     return min(300.0, 30.0 * (2 ** attempt))
 
 
-def download(url: str, target: Path, token: str | None, *, exact_bytes: int | None = None) -> None:
-    from huggingface_hub.utils import get_session, hf_raise_for_status
+def _validate_exact_bytes(exact_bytes):
     if exact_bytes is not None and (type(exact_bytes) is not int or exact_bytes <= 0):
         raise ValueError("invalid pinned image source byte count")
+
+
+def _invalid_exact_response(response, exact_bytes):
+    return (exact_bytes is not None and
+            (response.status_code != 200 or response.headers.get("Content-Range")
+             or response.headers.get("Content-Encoding", "identity").lower() != "identity"))
+
+
+def _write_response_body(response, target, exact_bytes):
+    remaining = exact_bytes
+    with target.open("wb") as stream:
+        # Bound chunk size as well as total bytes written in canary mode.
+        chunks = (response.iter_bytes() if remaining is None else
+                  response.iter_raw(chunk_size=min(64 * 1024, remaining + 1)))
+        for chunk in chunks:
+            if remaining is not None:
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("image download exceeds pinned byte count")
+            stream.write(chunk)
+    if remaining not in (None, 0):
+        raise ValueError("image download is shorter than pinned byte count")
+
+
+def download(url: str, target: Path, token: str | None, *, exact_bytes: int | None = None) -> None:
+    from huggingface_hub.utils import get_session, hf_raise_for_status
+    _validate_exact_bytes(exact_bytes)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     if exact_bytes is not None:
         headers["Accept-Encoding"] = "identity"
@@ -103,22 +129,9 @@ def download(url: str, target: Path, token: str | None, *, exact_bytes: int | No
             with get_session().stream("GET", url, headers=headers,
                                       follow_redirects=True, timeout=120) as response:
                 hf_raise_for_status(response)
-                if exact_bytes is not None and (response.status_code != 200 or response.headers.get("Content-Range")
-                                                or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                if _invalid_exact_response(response, exact_bytes):
                     raise ValueError("expected a complete unencoded pinned image response")
-                remaining = exact_bytes
-                with target.open("wb") as stream:
-                    # Bound chunk size as well as total bytes written in canary mode.
-                    chunks = (response.iter_bytes() if remaining is None else
-                              response.iter_raw(chunk_size=min(64 * 1024, remaining + 1)))
-                    for chunk in chunks:
-                        if remaining is not None:
-                            remaining -= len(chunk)
-                            if remaining < 0:
-                                raise ValueError("image download exceeds pinned byte count")
-                        stream.write(chunk)
-                if remaining not in (None, 0):
-                    raise ValueError("image download is shorter than pinned byte count")
+                _write_response_body(response, target, exact_bytes)
             time.sleep(DOWNLOAD_INTERVAL_SECONDS)
             return
         except HfHubHTTPError as error:
@@ -131,29 +144,72 @@ def download(url: str, target: Path, token: str | None, *, exact_bytes: int | No
             time.sleep(delay)
 
 
+def _source_file_info(record):
+    extension = str(record.get("Extension") or "").lower().lstrip(".")
+    size = int(record.get("Size") or 0)
+    return extension, size
+
+
+def _source_in_scope(extension, size, max_bytes, extension_filter):
+    return not (extension not in SUPPORTED_EXTENSIONS
+                or (extension_filter != "all" and extension != extension_filter)
+                or size <= 0 or (max_bytes and size > max_bytes))
+
+
+def _selected_source_record(record, revisions, max_bytes, extension_filter):
+    extension, size = _source_file_info(record)
+    if not _source_in_scope(extension, size, max_bytes, extension_filter):
+        return None
+    repo = str(record.get("Repo") or "")
+    revision = str(revisions.get(repo) or "")
+    if not repo or not revision:
+        return None
+    return {
+        "repo": repo,
+        "path": relative_path(record),
+        "extension": extension,
+        "bytes": size,
+        "revision": revision,
+    }
+
+
 def source_records(path: Path, revisions: dict, max_bytes: int, extension_filter: str) -> list[dict]:
     records = decode_search_payload(json.loads(path.read_text(encoding="utf-8")))
     selected = []
     for record in records:
-        extension = str(record.get("Extension") or "").lower().lstrip(".")
-        size = int(record.get("Size") or 0)
-        if (extension not in SUPPORTED_EXTENSIONS
-                or (extension_filter != "all" and extension != extension_filter)
-                or size <= 0 or (max_bytes and size > max_bytes)):
-            continue
-        repo = str(record.get("Repo") or "")
-        revision = str(revisions.get(repo) or "")
-        if not repo or not revision:
-            continue
-        selected.append({
-            "repo": repo,
-            "path": relative_path(record),
-            "extension": extension,
-            "bytes": size,
-            "revision": revision,
-        })
+        item = _selected_source_record(record, revisions, max_bytes, extension_filter)
+        if item is not None:
+            selected.append(item)
     selected.sort(key=lambda item: (item["bytes"], item["repo"], item["path"]))
     return selected
+
+
+def _verify_source_pins(item, source, source_digest, raw=None, *, codec='webp'):
+    if item.get("source_sha256") and item["source_sha256"] != source_digest:
+        message = 'pinned identity' if codec == 'avif' else 'pinned repair identity'
+        raise ValueError(f'image source checksum differs from {message}')
+    size = len(raw) if raw is not None else source.stat().st_size
+    if item.get("bytes") and size != item["bytes"]:
+        raise ValueError("image source byte count differs from pinned metadata")
+    if codec == 'avif' and item.get('git_blob'):
+        git = hashlib.sha1(f'blob {len(raw)}\0'.encode())
+        git.update(raw)
+        if git.hexdigest() != item['git_blob']:
+            raise ValueError('image source differs from pinned Git blob')
+
+
+def _convert_frame(image, mode='RGB'):
+    converted = image.convert(mode)
+    if max(converted.size) > MAX_WEBP_EDGE:
+        scale = MAX_WEBP_EDGE / max(converted.size)
+        resized = converted.resize(
+            (max(1, round(converted.width * scale)),
+             max(1, round(converted.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        converted.close()
+        converted = resized
+    return converted
 
 
 def encode_frame(image, target, *, codec, webp_mode='RGB'):
@@ -161,14 +217,8 @@ def encode_frame(image, target, *, codec, webp_mode='RGB'):
     if codec == 'avif':
         alpha = any(band.lower() == 'a' for band in image.getbands()) or 'transparency' in image.info
         mode = 'RGBA' if alpha else 'RGB'
-    converted = image.convert(mode)
+    converted = _convert_frame(image, mode)
     try:
-        if max(converted.size) > MAX_WEBP_EDGE:
-            scale = MAX_WEBP_EDGE / max(converted.size)
-            resized = converted.resize(tuple(max(1, round(n * scale)) for n in converted.size),
-                                       Image.Resampling.LANCZOS)
-            converted.close()
-            converted = resized
         if codec == 'avif':
             import imagecodecs
             import numpy
@@ -183,54 +233,78 @@ def encode_frame(image, target, *, codec, webp_mode='RGB'):
         converted.close()
 
 
+def _write_static_webp(image, target, *, codec='webp'):
+    # GIF (and other animated inputs in the ordinary lane) keeps the
+    # production first-frame behavior, including transparent GIF palettes.
+    try:
+        image.seek(0)
+    except EOFError:
+        pass
+    mode = 'RGBA' if image.format == 'GIF' and 'transparency' in image.info else 'RGB'
+    encode_frame(image, target, codec=codec, webp_mode=mode)
+
+
+def _prepare_source(item, source, token, *, codec, boost_canary, previous_source_sha256):
+    options = {'exact_bytes': item['bytes']} if boost_canary or codec == 'avif' else {}
+    download(source_url(item['repo'], item['revision'], item['path']), source, token, **options)
+    raw = source.read_bytes()
+    source_digest = hashlib.sha256(raw).hexdigest()
+    _verify_source_pins(item, source, source_digest, raw, codec=codec)
+    del raw
+    if codec == 'avif' and source_digest == previous_source_sha256:
+        raise ValueError('source bytes are unchanged; historical profile conversion is disabled')
+    return source_digest
+
+
+def _validate_codec(extension, codec, legacy_source_addressed):
+    if codec != 'webp' and (codec != 'avif' or extension not in avif.FORMATS or legacy_source_addressed):
+        raise ValueError('AVIF requires a supported non-GIF image and an immutable root')
+
+
+def _validate_frame_format(image, extension, codec):
+    if codec == 'avif' and image.format != avif.FORMATS[extension]:
+        raise ValueError('decoded image format differs from canaried source extension')
+
+
+def _image_frames(image, extension, codec):
+    if extension in avif.TIFF or codec == 'avif':
+        return int(getattr(image, 'n_frames', 1) or 1)
+    return 1
+
+
+def _validate_avif_tiff_pages(codec, frames, max_tiff_pages):
+    if codec == 'avif' and frames > max_tiff_pages:
+        raise ValueError('AVIF TIFF exceeds the canary page count limit')
+
+
+def _validate_avif_still_frames(codec, frames):
+    if codec == 'avif' and frames != 1:
+        raise ValueError('animated images are outside the AVIF still-image canary')
+
+
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
               legacy_source_addressed: bool = False, boost_canary: bool = False,
               codec: str = 'webp', previous_source_sha256: str | None = None,
               max_tiff_pages: int = avif.MAX_PAGES) -> tuple[dict, dict[str, str]]:
     extension = item['extension']
-    if codec != 'webp' and (codec != 'avif' or extension not in avif.FORMATS or legacy_source_addressed):
-        raise ValueError('AVIF requires a supported non-GIF image and an immutable root')
+    _validate_codec(extension, codec, legacy_source_addressed)
     work.mkdir(parents=True, exist_ok=True)
     source = work / 'source'
-    options = {'exact_bytes': item['bytes']} if boost_canary or codec == 'avif' else {}
-    download(source_url(item['repo'], item['revision'], item['path']), source, token, **options)
-    raw = source.read_bytes()
-    source_digest = hashlib.sha256(raw).hexdigest()
-    if item.get('source_sha256') and item['source_sha256'] != source_digest:
-        message = 'pinned identity' if codec == 'avif' else 'pinned repair identity'
-        raise ValueError(f'image source checksum differs from {message}')
-    if item.get('bytes') and len(raw) != item['bytes']:
-        raise ValueError('image source byte count differs from pinned metadata')
-    if codec == 'avif' and item.get('git_blob'):
-        git = hashlib.sha1(f'blob {len(raw)}\0'.encode())
-        git.update(raw)
-        if git.hexdigest() != item['git_blob']:
-            raise ValueError('image source differs from pinned Git blob')
-    del raw
-    if codec == 'avif' and source_digest == previous_source_sha256:
-        raise ValueError('source bytes are unchanged; historical profile conversion is disabled')
+    source_digest = _prepare_source(item, source, token, codec=codec,
+                                    boost_canary=boost_canary,
+                                    previous_source_sha256=previous_source_sha256)
     output = work / f'document.{codec}'
     with Image.open(source) as image:
         if image.width < 1 or image.height < 1:
             raise ValueError("image has invalid dimensions")
-        if codec == 'avif' and image.format != avif.FORMATS[extension]:
-            raise ValueError('decoded image format differs from canaried source extension')
-        frames = int(getattr(image, 'n_frames', 1) or 1) if extension in avif.TIFF or codec == 'avif' else 1
+        _validate_frame_format(image, extension, codec)
+        frames = _image_frames(image, extension, codec)
         if extension in avif.TIFF and frames > 1:
-            if codec == 'avif' and frames > max_tiff_pages:
-                raise ValueError('AVIF TIFF exceeds the canary page count limit')
+            _validate_avif_tiff_pages(codec, frames, max_tiff_pages)
             return build_pages(item, source, image, work, extension, source_digest, bucket,
                                legacy_source_addressed=legacy_source_addressed, codec=codec)
-        if codec == 'avif' and frames != 1:
-            raise ValueError('animated images are outside the AVIF still-image canary')
-        # GIF (and other animated inputs in the ordinary lane) keeps the
-        # production first-frame behavior, including transparent GIF palettes.
-        try:
-            image.seek(0)
-        except EOFError:
-            pass
-        mode = 'RGBA' if image.format == 'GIF' and 'transparency' in image.info else 'RGB'
-        encode_frame(image, output, codec=codec, webp_mode=mode)
+        _validate_avif_still_frames(codec, frames)
+        _write_static_webp(image, output, codec=codec)
     data = output.read_bytes()
     checksum = hashlib.sha256(data).hexdigest()
     root = (f'{IMAGE_ROOT}/{extension}/{source_digest}' if legacy_source_addressed else
@@ -253,6 +327,12 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
         "page_count": 1,
         **({'profile': avif.PROFILE} if codec == 'avif' else {}),
     }, {remote: str(output)}
+
+
+def _validate_avif_manifest(codec, manifest_raw, total_bytes):
+    if codec == 'avif' and (len(manifest_raw) > avif.MAX_MANIFEST_BYTES
+                             or total_bytes + len(manifest_raw) > avif.MAX_BUNDLE_BYTES):
+        raise ValueError('AVIF TIFF manifest exceeds the Reader byte limit')
 
 
 def build_pages(item, source, image, work, extension, source_digest, bucket, *,
@@ -281,9 +361,7 @@ def build_pages(item, source, image, work, extension, source_digest, bucket, *,
                 **({'image_format': 'avif'} if codec == 'avif' else {})}
     manifest_file = work / "page-manifest.json"
     manifest_raw = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
-    if codec == 'avif' and (len(manifest_raw) > avif.MAX_MANIFEST_BYTES
-                             or total_bytes + len(manifest_raw) > avif.MAX_BUNDLE_BYTES):
-        raise ValueError('AVIF TIFF manifest exceeds the Reader byte limit')
+    _validate_avif_manifest(codec, manifest_raw, total_bytes)
     manifest_file.write_bytes(manifest_raw)
     identities = {entry['path']: entry['sha256'] for entry in entries}
     identities['page-manifest.json'] = hashlib.sha256(manifest_raw).hexdigest()
@@ -310,6 +388,30 @@ def existing_index(bucket: str, token: str | None, name: str) -> dict:
     return payload
 
 
+def _shard_replaces_canonical(old, entry):
+    if old is None or old == entry:
+        return True
+    if avif.keeps_existing_profile(old, entry):
+        return False
+    a, b = old.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
+    if not b:
+        if not a:
+            raise ValueError('ambiguous image shard and canonical mapping')
+        return False
+    if a and a == b:
+        raise ValueError('ambiguous image shard and canonical mapping')
+    if a and b < a:
+        return False
+    return True
+
+
+def _owned_shard_failures(shard, number, count):
+    failures = [e for e in shard.get('failures', []) if shard_for(e['key'], count) == number]
+    if len(failures) != len(shard.get('failures', [])):
+        raise ValueError('image shard contains a foreign failure')
+    return failures
+
+
 def shard_baseline(shard, canonical, number, count):
     """Keep canonical routes; never let an unversioned stale shard replace one."""
     validate_index(shard, 'image shard')
@@ -325,45 +427,29 @@ def shard_baseline(shard, canonical, number, count):
         if key in seen or shard_for(key, count) != number:
             raise ValueError('image shard contains a duplicate or foreign key')
         seen.add(key)
-        old = current.get(key)
-        if old is not None and old != entry:
-            if avif.keeps_existing_profile(old, entry):
-                continue
-            a, b = old.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
-            if not b:
-                if not a:
-                    raise ValueError('ambiguous image shard and canonical mapping')
-                continue
-            if a and a == b:
-                raise ValueError('ambiguous image shard and canonical mapping')
-            if a and b < a:
-                continue
-        current[key] = entry
-    failures = [e for e in shard.get('failures', []) if shard_for(e['key'], count) == number]
-    if len(failures) != len(shard.get('failures', [])):
-        raise ValueError('image shard contains a foreign failure')
+        if _shard_replaces_canonical(current.get(key), entry):
+            current[key] = entry
+    failures = _owned_shard_failures(shard, number, count)
     return {'version': 1, 'kind': 'image-stream-index',
             'files': [current[k] for k in sorted(current)], 'failures': failures}
 
 
-def main() -> int:
-    args = parse_args()
+def _validate_args(args):
     if args.limit < 0 or args.max_source_bytes < 0:
         raise ValueError("limit and max-source-bytes must be non-negative")
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid shard")
-    options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
-    token = os.environ.get("HF_TOKEN")
+
+
+def _load_plan_inputs(args):
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
     extension = args.extension.lower().lstrip(".")
     if extension != "all" and extension not in SUPPORTED_EXTENSIONS:
         raise ValueError(f"unsupported image extension: {extension}")
-    selected = source_records(args.search_data, revisions, args.max_source_bytes, extension)
-    index_name = INDEX_NAME if args.shard_count == 1 else f"{INDEX_PREFIX}-{args.shard_index:02d}.json"
-    shard = existing_index(args.bucket, token, index_name)
-    canonical = shard if args.shard_count == 1 else existing_index(args.bucket, token, INDEX_NAME)
-    previous = shard_baseline(shard, canonical, args.shard_index, args.shard_count)
-    retry_failures = getattr(args, 'retry_failures', False)
+    return revisions, extension
+
+
+def _completed_map(previous, retry_failures):
     completed = {entry['key']: entry.get('source_revision') for entry in previous['files']}
     if not retry_failures:
         completed.update({entry['key']: entry.get('source_revision') for entry in previous.get('failures', [])})
@@ -373,10 +459,17 @@ def main() -> int:
         # and worker, rather than silently turning into a no-op.
         for failure in previous.get('failures', []):
             completed.pop(failure['key'], None)
-    selected = [item for item in selected
-                if int.from_bytes(hashlib.sha256(
-                    f"{item['repo']}\0{item['path']}".encode()).digest()[:8], "big") % args.shard_count == args.shard_index
-                if completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
+    return completed
+
+
+def _pending_for_shard(selected, completed, shard_count, shard_index):
+    return [item for item in selected
+            if int.from_bytes(hashlib.sha256(
+                f"{item['repo']}\0{item['path']}".encode()).digest()[:8], "big") % shard_count == shard_index
+            if completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
+
+
+def _filter_reusable(selected, previous, token):
     # Dataset commits often advance because unrelated files changed. Reuse an
     # existing image only when the source's pinned LFS SHA-256 still matches;
     # absent/unknown hashes continue through normal download and conversion.
@@ -384,35 +477,65 @@ def main() -> int:
     reuse = {**previous, 'files': [e for e in previous['files'] if e['key'] not in failed_keys]}
     unchanged = unchanged_sources(selected, reuse, token)
     selected = [item for item in selected if f"{item['repo']}\0{item['path']}" not in unchanged]
-    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
-    if args.limit:
-        selected = selected[:args.limit]
-    if not selected:
-        print("no matching image sources")
-        return 0
+    return selected, unchanged
+
+
+def _build_item_entries(item, folder, token, bucket, **options):
+    try:
+        result, files = build_one(item, folder / 'bundle', token, bucket, **options)
+        return [result], [], files, True
+    except Exception as error:
+        failure = source_failure(item, error)
+        print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
+        return [], [failure], {}, False
+
+
+def _convert_selected(selected, args, token, index_name, previous):
     converted = failed = 0
+    options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
     existing_avif = {e['key']: e.get('source_sha256') for e in previous['files'] if avif.is_avif_entry(e)}
     with tempfile.TemporaryDirectory(prefix="reader-image-v2-") as directory:
         work_root = Path(directory)
         for number, item in enumerate(selected):
             folder = work_root / str(number)
             folder.mkdir()
-            try:
-                result, files = build_one(item, folder / 'bundle', token, args.bucket, **options)
+            entries, failures, files, success = _build_item_entries(item, folder, token, args.bucket, **options)
+            if success:
+                result = entries[0]
                 if result['key'] in existing_avif and result.get('source_sha256') == existing_avif[result['key']]:
                     # The LFS fast path is not available for pinned Git blobs.
                     # Confirmed equal bytes are not a reason to downgrade AVIF.
                     continue
-                entries, failures = [result], []
                 converted += 1
-            except Exception as error:
-                entries, failures, files = [], [source_failure(item, error)], {}
+            else:
                 failed += 1
-                print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
             previous = publish_checkpoint(args.bucket, f'{IMAGE_ROOT}/{index_name}', previous,
                                           entries, failures, files, folder, token,
                                           apply=args.apply, kind='image-stream-index')
         print(f'attempted={len(selected)} converted={converted} failures={failed} apply={args.apply}')
+    return failed
+
+
+def main() -> int:
+    args = parse_args()
+    _validate_args(args)
+    token = os.environ.get("HF_TOKEN")
+    revisions, extension = _load_plan_inputs(args)
+    selected = source_records(args.search_data, revisions, args.max_source_bytes, extension)
+    index_name = INDEX_NAME if args.shard_count == 1 else f"{INDEX_PREFIX}-{args.shard_index:02d}.json"
+    shard = existing_index(args.bucket, token, index_name)
+    canonical = shard if args.shard_count == 1 else existing_index(args.bucket, token, INDEX_NAME)
+    previous = shard_baseline(shard, canonical, args.shard_index, args.shard_count)
+    completed = _completed_map(previous, getattr(args, 'retry_failures', False))
+    selected = _pending_for_shard(selected, completed, args.shard_count, args.shard_index)
+    selected, unchanged = _filter_reusable(selected, previous, token)
+    print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
+    if args.limit:
+        selected = selected[:args.limit]
+    if not selected:
+        print("no matching image sources")
+        return 0
+    failed = _convert_selected(selected, args, token, index_name, previous)
     return 1 if args.strict and failed else 0
 
 

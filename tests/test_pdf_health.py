@@ -2,8 +2,9 @@ import json
 import requests
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from huggingface_hub.errors import HfHubHTTPError
 
@@ -137,6 +138,62 @@ class PdfHealthTests(unittest.TestCase):
         result = self.inspect_with_tools(text=(0, "private page contents"))
         self.assertEqual(result["diagnostics"], [])
         self.assertEqual(result["sample_pages"], [1, 2, 3])
+
+    def test_read_failure_stops_before_probing(self):
+        path = Path("unreadable.pdf")
+        message = "x" * (pdf_health.MAX_DIAGNOSTIC_CHARS + 1)
+        with (
+            patch.object(pdf_health.shared, "hash_file", side_effect=OSError(message)),
+            patch.object(pdf_health, "_run") as run,
+        ):
+            result = pdf_health.inspect_pdf(path, 10)
+        self.assertEqual(result, {"status": "download-failed", "reason": "read-failed",
+                                  "diagnostics": [message[:-1]]})
+        run.assert_not_called()
+
+    def test_tool_errors_stop_probes_and_keep_the_stage_specific_report(self):
+        payload = b"%PDF-1.7\n%%EOF\n\0\0"
+        timeout = 17
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "book.pdf"
+            path.write_bytes(payload)
+            commands = [
+                ["pdfinfo", str(path)],
+                ["qpdf", "--check", str(path)],
+                ["pdftotext", "-f", "1", "-l", "1", str(path), "-"],
+                ["pdftotext", "-f", "3", "-l", "3", str(path), "-"],
+            ]
+            prior_results = [(0, "Pages: 6\nEncrypted: yes"), (3, "qpdf warning"), (1, "first page failed")]
+            cases = [
+                (0, {"trailing_zero_bytes": 2}, []),
+                (1, {}, []),
+                (3, {"page_count": 6, "trailing_zero_bytes": 2}, ["qpdf warning", "first page failed"]),
+            ]
+            for stage, fields, diagnostics in cases:
+                for code, suffix in ((124, "timeout"), (127, "unavailable")):
+                    tool = commands[stage][0]
+                    with self.subTest(tool=tool, code=code):
+                        responses = prior_results[:stage] + [(code, " probe failed \n")]
+                        with patch.object(pdf_health, "_run", side_effect=responses) as run:
+                            result = pdf_health.inspect_pdf(path, len(payload), timeout)
+                        self.assertEqual(run.call_args_list, [call(args, timeout) for args in commands[:stage + 1]])
+                        self.assertEqual(result, {
+                            "status": "tool-error", "reason": f"{tool}-{suffix}",
+                            "sha256": sha256(payload).hexdigest(), "actual_bytes": len(payload),
+                            "declared_bytes": len(payload), **fields, "diagnostics": [*diagnostics, "probe failed"],
+                        })
+
+    def test_corruption_wins_and_preserves_the_order_of_all_reasons(self):
+        result = self.inspect_with_tools(
+            payload=b"not a PDF\n%%EOF\nunexpected suffix", info=(1, "Pages: 3"),
+            qpdf=(2, "broken xref"), text=(1, "extraction failed"),
+        )
+        self.assertEqual((result["status"], result["reason"]), ("corrupt", "missing-pdf-header"))
+        self.assertEqual(result["reasons"], [
+            "missing-pdf-header", "qpdf-check-failed", "non-zero-trailing-data", "pdfinfo-check-failed",
+            "structural-extraction-failed", "structural-extraction-failed", "structural-extraction-failed",
+        ])
+        self.assertEqual(result["diagnostics"], ["unexpected suffix", "Pages: 3", "broken xref", "extraction failed"])
 
     def test_publish_retries_parent_race_and_preserves_unrelated_entries(self):
         response = requests.Response()

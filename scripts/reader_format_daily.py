@@ -75,7 +75,7 @@ UNCERTAIN = ('source_identity_unknown', 'mapped_content_not_checked',
              'recorded_failure_current', 'pending_shard_checkpoint')
 
 
-def validate_summary(summary):
+def _summary_formats(summary):
     if (not isinstance(summary, dict) or summary.get('version') != 1
             or summary.get('kind') != 'reader-format-backlog'
             or type(summary.get('threshold')) is not int or summary['threshold'] != THRESHOLD):
@@ -86,8 +86,36 @@ def validate_summary(summary):
     rows = summary.get('formats')
     if not isinstance(rows, list) or not rows:
         raise ValueError('formats inventory is missing')
+    return rows
+
+
+def _validate_source_counts(row, ext, family):
+    for field in COUNTS:
+        if type(row.get(field)) is not int or not 0 <= row[field] <= row['sources']:
+            raise ValueError('invalid count: ' + ext + '/' + field)
+    if (row['definite_backlog'] != row['not_mapped'] + row['source_content_changed'] + row['profile_outdated']
+            or row['profile_outdated'] + row['profile_upgrade_deferred'] > row['source_content_unchanged']
+            or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook'})
+            or sum(row[k] for k in ('not_mapped', 'source_content_changed', 'source_content_unchanged',
+                                    'source_identity_unknown', 'mapped_content_not_checked')) != row['sources']):
+        raise ValueError('inconsistent source counts: ' + ext)
+
+
+def _validate_format_row(row, ext):
+    if ext not in FORMATS:
+        raise ValueError('unsupported format: ' + ext)
+    family, workflow, _limit = FORMATS[ext]
+    if row.get('family') != family or row.get('workflow') != workflow:
+        raise ValueError('format workflow differs from allowlist: ' + ext)
+    _validate_source_counts(row, ext, family)
+    for field in ('all_source_identities_checked', 'conversion_dependencies_checked'):
+        if type(row.get(field)) is not bool:
+            raise ValueError('missing verification flag: ' + ext + '/' + field)
+
+
+def validate_summary(summary):
     indexed = {}
-    for row in rows:
+    for row in _summary_formats(summary):
         if not isinstance(row, dict):
             raise ValueError('invalid format row')
         ext = row.get('extension')
@@ -97,23 +125,7 @@ def validate_summary(summary):
             # Dataset-primary policy; never a conversion target.
             indexed[ext] = row
             continue
-        if ext not in FORMATS:
-            raise ValueError('unsupported format: ' + ext)
-        family, workflow, _limit = FORMATS[ext]
-        if row.get('family') != family or row.get('workflow') != workflow:
-            raise ValueError('format workflow differs from allowlist: ' + ext)
-        for field in COUNTS:
-            if type(row.get(field)) is not int or not 0 <= row[field] <= row['sources']:
-                raise ValueError('invalid count: ' + ext + '/' + field)
-        if (row['definite_backlog'] != row['not_mapped'] + row['source_content_changed'] + row['profile_outdated']
-                or row['profile_outdated'] + row['profile_upgrade_deferred'] > row['source_content_unchanged']
-                or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook'})
-                or sum(row[k] for k in ('not_mapped', 'source_content_changed', 'source_content_unchanged',
-                                        'source_identity_unknown', 'mapped_content_not_checked')) != row['sources']):
-            raise ValueError('inconsistent source counts: ' + ext)
-        for field in ('all_source_identities_checked', 'conversion_dependencies_checked'):
-            if type(row.get(field)) is not bool:
-                raise ValueError('missing verification flag: ' + ext + '/' + field)
+        _validate_format_row(row, ext)
         indexed[ext] = row
     if not set(FORMATS).issubset(indexed):
         raise ValueError('formats inventory is incomplete')
@@ -124,13 +136,17 @@ def validate_summary(summary):
 SOURCE_CHANGE_SCOPES = frozenset({'explicit_source_changes', 'first_conversion_only','source_or_web_profile_upgrade'})
 
 
+def _supports_explicit_source_changes(ext):
+    return FORMATS[ext][0] == 'web' or ext in {'md', 'markdown'}
+
+
 def explicit_source_changes(row, *, triggered=False):
     """New and proven-changed sources recapture dependencies during conversion.
 
     Completion covers known source changes only. Dependency-only changes to
     unchanged mapped sources remain uncounted and are never implicitly retried.
     """
-    return ((FORMATS[row['extension']][0] == 'web' or row['extension'] in {'md', 'markdown'})
+    return (_supports_explicit_source_changes(row['extension'])
             and (row['definite_backlog'] > 0 or triggered)
             and row['all_source_identities_checked'] is True
             and not any(row[field] for field in UNCERTAIN))
@@ -148,14 +164,23 @@ def dependency_report(row):
                  if row['profile_outdated'] else 'Completion covers known source changes only, not all dependency changes.')])}
 
 
+def _uncertain_reasons(row):
+    return [field for field in UNCERTAIN if row[field]]
+
+
+def _dependency_blocked(row, triggered):
+    dependency_only_unknown = (row['definite_backlog'] == 0
+                               and _supports_explicit_source_changes(row['extension']))
+    return (row['sources'] and row['conversion_dependencies_checked'] is not True
+            and not dependency_only_unknown
+            and not explicit_source_changes(row, triggered=triggered))
+
+
 def blockers(row, *, source_changes_triggered=False, first_conversion_triggered=False):
-    reasons = [field for field in UNCERTAIN if row[field]]
+    reasons = _uncertain_reasons(row)
     if row['sources'] and row['all_source_identities_checked'] is not True:
         reasons.append('all_source_identities_checked is not true')
-    dependency_only_unknown = (row['definite_backlog'] == 0
-                               and (FORMATS[row['extension']][0] == 'web' or row['extension'] in {'md', 'markdown'}))
-    if (row['sources'] and row['conversion_dependencies_checked'] is not True and not dependency_only_unknown
-            and not explicit_source_changes(row, triggered=source_changes_triggered or first_conversion_triggered)):
+    if _dependency_blocked(row, source_changes_triggered or first_conversion_triggered):
         reasons.append('conversion_dependencies_checked is not true')
     if FORMATS[row['extension']][0] == 'ebook' and row['profile_outdated']:
         # Ordinary checkpoint writers publish directly to live shards. A
@@ -164,6 +189,26 @@ def blockers(row, *, source_changes_triggered=False, first_conversion_triggered=
     if FORMATS[row['extension']][1] is None:
         reasons.append('no automatic workflow')
     return reasons
+
+
+def _completion_scope(row):
+    if row['sources'] == 0:
+        return 'no_sources'
+    if FORMATS[row['extension']][0] == 'web' and row['profile_outdated']:
+        return 'source_or_web_profile_upgrade'
+    if not row['conversion_dependencies_checked'] and explicit_source_changes(row):
+        return 'explicit_source_changes'
+    return 'definite_backlog'
+
+
+def _plan_decision(ext, row):
+    reasons = blockers(row)
+    state = ('blocked' if reasons else 'triggered' if row['definite_backlog'] > 0
+             else 'complete')
+    return {'state': state, 'reasons': reasons,
+            'counts': {key: row[key] for key in COUNTS}, 'workflow': FORMATS[ext][1],
+            'completion_scope': _completion_scope(row),
+            **dependency_report(row)}
 
 
 def plan(summary, *, boost_canary=None):
@@ -176,20 +221,11 @@ def plan(summary, *, boost_canary=None):
         if boost_canary is not None and ext != boost_canary:
             decisions[ext] = {'state': 'excluded', 'reasons': ['outside the requested boost canary']}
             continue
-        reasons = blockers(row)
-        state = ('blocked' if reasons else 'triggered' if row['definite_backlog'] > 0
-                 else 'complete')
-        decisions[ext] = {'state': state, 'reasons': reasons,
-                          'counts': {key: row[key] for key in COUNTS}, 'workflow': FORMATS[ext][1],
-                          'completion_scope': ('no_sources' if row['sources'] == 0 else
-                                               'source_or_web_profile_upgrade' if FORMATS[ext][0]=='web' and row['profile_outdated'] else
-                                               'explicit_source_changes' if not row['conversion_dependencies_checked']
-                                               and explicit_source_changes(row) else 'definite_backlog'),
-                          **dependency_report(row)}
+        decisions[ext] = _plan_decision(ext, row)
     return {'version': 1, 'kind': 'reader-format-daily', 'mode': 'plan',
             'search_generation': summary['search_generation'], 'reader_generation': summary['reader_generation'],
-            'formats': decisions, 'blocked': {ext: row['reasons'] for ext, row in decisions.items()
-                                              if row['state'] == 'blocked'},
+            'formats': decisions, 'blocked': {ext: decision['reasons'] for ext, decision in decisions.items()
+                                              if decision['state'] == 'blocked'},
             'batches': 0, 'operation_ids': [], 'operations': [], 'status': 'planned'}
 
 
@@ -248,6 +284,23 @@ class DispatchRejected(RuntimeError):
     """A definitive client rejection cannot be reported as an accepted continuation."""
 
 
+def _github_response(method, response):
+    if not 200 <= response.status_code < 300:
+        if method == 'POST' and response.status_code in {400, 401, 403, 404, 405, 409, 422}:
+            raise DispatchRejected('GitHub POST rejected: ' + str(response.status_code))
+        raise RuntimeError('GitHub ' + method + ' returned ' + str(response.status_code))
+    return response.json() if response.status_code != 204 else None
+
+
+def _web_profile_evidence(operation, publication):
+    profile = publication.get('profile')
+    if (not isinstance(profile, dict) or profile.get('extension') != operation['extension'] or
+            any(type(profile.get(k)) is not int or profile[k] < 0 for k in ('converted', 'identical', 'held')) or
+            not 1 <= sum(profile[k] for k in ('converted', 'identical', 'held')) <= WEB_PROFILE_BATCH_ROWS):
+        raise ValueError('invalid web profile outcome')
+    return {k: profile[k] for k in ('converted', 'identical', 'held')}
+
+
 class GitHub:
     """No POST retries. Every ambiguous dispatch is resolved only by observation."""
     def __init__(self, token, *, repository=REPOSITORY, session=None, local_head=None):
@@ -278,11 +331,7 @@ class GitHub:
                         and attempt < 2):
                     response.close()
                 else:
-                    if not 200 <= response.status_code < 300:
-                        if method == 'POST' and response.status_code in {400, 401, 403, 404, 405, 409, 422}:
-                            raise DispatchRejected('GitHub POST rejected: ' + str(response.status_code))
-                        raise RuntimeError('GitHub ' + method + ' returned ' + str(response.status_code))
-                    return response.json() if response.status_code != 204 else None
+                    return _github_response(method, response)
             time.sleep(0.5 * (2 ** attempt))
 
     def check_main(self, expected_sha):
@@ -300,32 +349,38 @@ class GitHub:
         for attempt in range(6):
             if attempt:
                 time.sleep(min(2 ** attempt, 16))
-            observation = uuid.uuid4().hex
-            result = {}
-            expected_total = None
-            for page in range(1, 11):
-                data = self.request('GET', path,
-                                    params={**params, 'per_page': 100, 'page': page,
-                                            '_observation': observation},
-                                    headers={'Cache-Control': 'no-cache'})
-                rows, total = data.get('workflow_runs'), data.get('total_count')
-                if not isinstance(rows, list) or type(total) is not int or not 0 <= total <= 1000:
-                    raise RuntimeError('run inventory incomplete or exceeds observation bound')
-                last_observation = {'page': page, 'total': total, 'rows': len(rows),
-                                    'previous_total': expected_total, 'unique_before': len(result)}
-                if expected_total is None:
-                    expected_total = total
-                elif expected_total != total:
-                    break
-                for row in rows:
-                    result[row['id']] = row
-                if page * 100 >= total:
-                    if len(result) == total:
-                        return list(result.values())
-                    break
+            rows, last_observation = self._observe_runs(path, params)
+            if rows is not None:
+                return rows
         raise RuntimeError('run inventory changed or is incomplete after bounded reads: '
                            + json.dumps({'workflow': workflow, 'filters': params,
                                          'last_observation': last_observation}, sort_keys=True))
+
+    def _observe_runs(self, path, params):
+        observation = uuid.uuid4().hex
+        result = {}
+        expected_total = last_observation = None
+        for page in range(1, 11):
+            data = self.request('GET', path,
+                                params={**params, 'per_page': 100, 'page': page,
+                                        '_observation': observation},
+                                headers={'Cache-Control': 'no-cache'})
+            rows, total = data.get('workflow_runs'), data.get('total_count')
+            if not isinstance(rows, list) or type(total) is not int or not 0 <= total <= 1000:
+                raise RuntimeError('run inventory incomplete or exceeds observation bound')
+            last_observation = {'page': page, 'total': total, 'rows': len(rows),
+                                'previous_total': expected_total, 'unique_before': len(result)}
+            if expected_total is None:
+                expected_total = total
+            elif expected_total != total:
+                break
+            for row in rows:
+                result[row['id']] = row
+            if page * 100 >= total:
+                if len(result) == total:
+                    return list(result.values()), last_observation
+                break
+        return None, last_observation
 
     def active_children(self, parent_run_id=None):
         active = {}
@@ -336,24 +391,27 @@ class GitHub:
                         and (name.startswith(('reader-', 'search-daily-', 'search-promotion-'))
                              or name == 'pdf-account-worker.yml')
                         and row.get('status') != 'completed'):
-                    if (row.get('status') in {'pending', 'queued'}
-                            and name in {DAILY, 'reader-backlog-monitor.yml', 'reader-maintenance.yml'}):
-                        # These workflows share reader-format-daily concurrency.
-                        # Only a job that has not started is a waiting successor,
-                        # not a concurrently executing producer or observer.
-                        jobs = self.request('GET', f'/actions/runs/{row["id"]}/jobs', params={'per_page': 100})
-                        entries = jobs.get('jobs')
-                        if (isinstance(entries, list) and type(jobs.get('total_count')) is int
-                                and jobs['total_count'] == len(entries)
-                                and all(j.get('status') in {'queued', 'pending', 'waiting'}
-                                        and not j.get('steps') and not j.get('started_at') for j in entries)):
-                            continue
+                    if self._waiting_daily_successor(row, name):
+                        continue
                     if row.get('status') == 'queued':
                         jobs = self.request('GET', f'/actions/runs/{row["id"]}/jobs', params={'per_page': 1})
                         if isinstance(jobs, dict) and jobs.get('total_count') == 0 and jobs.get('jobs') == []:
                             continue
                     active[row['id']] = row
         return list(active.values())
+
+    def _waiting_daily_successor(self, row, name):
+        # These workflows share reader-format-daily concurrency. A successor
+        # only waits for the group if none of its jobs have started.
+        if (row.get('status') not in {'pending', 'queued'}
+                or name not in {DAILY, 'reader-backlog-monitor.yml', 'reader-maintenance.yml'}):
+            return False
+        jobs = self.request('GET', f'/actions/runs/{row["id"]}/jobs', params={'per_page': 100})
+        entries = jobs.get('jobs')
+        return (isinstance(entries, list) and type(jobs.get('total_count')) is int
+                and jobs['total_count'] == len(entries)
+                and all(j.get('status') in {'queued', 'pending', 'waiting'}
+                        and not j.get('steps') and not j.get('started_at') for j in entries))
 
     def dispatch(self, workflow, inputs):
         return self.request('POST', '/actions/workflows/' + workflow + '/dispatches',
@@ -415,17 +473,11 @@ class GitHub:
         evidence = {'generation': generation, 'verification': verification,
                 'artifact_id': artifact['id'], 'artifact_digest': digest,
                 'run_id': run_id, 'run_attempt': 1, 'automation_id': operation['automation_id']}
-        if operation.get('phase')=='web-profile':
-            profile=publication.get('profile')
-            if (not isinstance(profile,dict) or profile.get('extension')!=operation['extension'] or
-                    any(type(profile.get(k)) is not int or profile[k]<0 for k in ('converted','identical','held')) or
-                    not 1<=sum(profile[k] for k in ('converted','identical','held'))<=WEB_PROFILE_BATCH_ROWS):
-                raise ValueError('invalid web profile outcome')
-            evidence['profile']={k:profile[k] for k in ('converted','identical','held')}
+        if operation.get('phase') == 'web-profile':
+            evidence['profile'] = _web_profile_evidence(operation, publication)
         return evidence
 
-    def report_artifact(self, run, name, expected_sha):
-        run_id = run['id']
+    def _find_report_artifact(self, run_id, name):
         inventory = self.request('GET', f'/actions/runs/{run_id}/artifacts', params={'per_page': 100})
         artifacts, total = inventory.get('artifacts'), inventory.get('total_count')
         if (not isinstance(artifacts, list) or type(total) is not int
@@ -434,7 +486,11 @@ class GitHub:
         matches = [item for item in artifacts if item.get('name') == name]
         if len(matches) != 1:
             raise RuntimeError('requires one unique ' + name + ' artifact')
-        artifact = matches[0]
+        return matches[0]
+
+    def report_artifact(self, run, name, expected_sha):
+        run_id = run['id']
+        artifact = self._find_report_artifact(run_id, name)
         origin = artifact.get('workflow_run', {})
         if (type(artifact.get('id')) is not int or artifact['id'] <= 0
                 or artifact.get('expired') is not False
@@ -493,6 +549,30 @@ def read_publication_archive(raw):
     return reports['publication.json'], reports['format-automation-verification.json']
 
 
+def _archive_member_name(item, seen, root=''):
+    name = item.filename.removeprefix(root)
+    # upload-artifact chooses a common parent across upload patterns. The
+    # publication artifact can be flat or rooted at the literal v3/ folder.
+    # Do not strip arbitrary directories or accept mixed layouts.
+    if (item.filename != root + name or not re.fullmatch(r'[A-Za-z0-9_-]+\.jsonl?', name) or name in seen
+            or item.orig_filename != item.filename or item.is_dir() or item.flag_bits & 1
+            or (item.external_attr >> 16) & 0o170000 not in (0, 0o100000)
+            or not 0 < item.file_size <= MAX_REPORT):
+        raise ValueError('unsafe, duplicate or oversized publication archive member')
+    return name
+
+
+def _read_archive_report(archive, item):
+    with archive.open(item) as stream:
+        payload = stream.read(MAX_REPORT + 1)
+    if len(payload) != item.file_size or len(payload) > MAX_REPORT:
+        raise ValueError('publication report size differs')
+    value = json.loads(payload)
+    if not isinstance(value, dict):
+        raise ValueError('publication report must be an object')
+    return value
+
+
 def read_report_archive(raw, required, *, optional_root=''):
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ARCHIVE:
         raise ValueError('invalid publication archive size')
@@ -507,22 +587,10 @@ def read_report_archive(raw, required, *, optional_root=''):
         # Do not strip arbitrary directories or accept mixed layouts.
         root = optional_root if optional_root and members[0].filename.startswith(optional_root) else ''
         for item in members:
-            name = item.filename.removeprefix(root)
-            if (item.filename != root + name or not re.fullmatch(r'[A-Za-z0-9_-]+\.jsonl?', name) or name in seen
-                    or item.orig_filename != item.filename or item.is_dir() or item.flag_bits & 1
-                    or (item.external_attr >> 16) & 0o170000 not in (0, 0o100000)
-                    or not 0 < item.file_size <= MAX_REPORT):
-                raise ValueError('unsafe, duplicate or oversized publication archive member')
+            name = _archive_member_name(item, seen, root)
             seen.add(name)
             if name in required:
-                with archive.open(item) as stream:
-                    payload = stream.read(MAX_REPORT + 1)
-                if len(payload) != item.file_size or len(payload) > MAX_REPORT:
-                    raise ValueError('publication report size differs')
-                value = json.loads(payload)
-                if not isinstance(value, dict):
-                    raise ValueError('publication report must be an object')
-                reports[name] = value
+                reports[name] = _read_archive_report(archive, item)
     if set(reports) != required:
         raise ValueError('publication or automation verification report missing')
     return reports
@@ -549,22 +617,28 @@ def validate_run(run, operation, expected_sha):
         raise RuntimeError('child run identity/attempt differs from the dispatch contract')
 
 
+def _valid_daily_title(run, event, title):
+    return (isinstance(title, str) and (title == 'Reader format backlog / ' + str(event)
+            or (event == 'workflow_dispatch' and re.fullmatch(r'reader-format-continuation/[0-9a-f]{32}', title))
+            or (event == 'workflow_dispatch' and run.get('actor', {}).get('login') == 'github-actions[bot]'
+                and re.fullmatch(r'reader-search-handoff/[1-9][0-9]{0,19}', title))))
+
+
+def _invalid_daily_attempt(run, completed):
+    return (type(run.get('run_attempt')) is not int or run['run_attempt'] != 1
+            or (completed and (run.get('status') != 'completed' or run.get('conclusion') != 'success')))
+
+
 def validate_daily_run(run, expected_sha, *, completed=False):
     # GitHub run.name can be the evaluated run-name, not workflow.name.
     # The exact workflow path and revision remain the authoritative binding.
     event = run.get('event')
     title = run.get('display_title')
-    valid_title = (isinstance(title, str) and (title == 'Reader format backlog / ' + str(event)
-                   or (event == 'workflow_dispatch' and re.fullmatch(r'reader-format-continuation/[0-9a-f]{32}', title))
-                   or (event == 'workflow_dispatch' and run.get('actor', {}).get('login') == 'github-actions[bot]'
-                       and re.fullmatch(r'reader-search-handoff/[1-9][0-9]{0,19}', title))))
-    if (not valid_title or run.get('name') not in {DAILY_NAME, title}
+    if (not _valid_daily_title(run, event, title) or run.get('name') not in {DAILY_NAME, title}
             or run.get('path') != '.github/workflows/' + DAILY
             or run.get('event') not in {'workflow_dispatch', 'workflow_run', 'schedule','push'}
             or run.get('head_branch') != 'main' or run.get('head_sha') != expected_sha
-            or type(run.get('id')) is not int or type(run.get('run_attempt')) is not int
-            or run['run_attempt'] != 1
-            or (completed and (run.get('status') != 'completed' or run.get('conclusion') != 'success'))):
+            or type(run.get('id')) is not int or _invalid_daily_attempt(run, completed)):
         raise RuntimeError('daily run identity, attempt or successful completion differs')
 
 
@@ -573,7 +647,7 @@ def continuation_operation(continuation):
             'created_after': continuation['created_after']}
 
 
-def validate_continuation(result, expected_sha, previous_run_id):
+def _validate_continuation_identity(result, expected_sha, previous_run_id):
     if (result.get('kind') != 'reader-format-daily' or result.get('status') != 'continuation_required'
             or result.get('expected_sha') != expected_sha
             or str(result.get('parent_run_id')) != str(previous_run_id)
@@ -585,15 +659,18 @@ def validate_continuation(result, expected_sha, previous_run_id):
             or continuation.get('state') != 'prepared'
             or not isinstance(continuation.get('created_after'), str)):
         raise ValueError('invalid continuation intent')
-    rows = validate_summary(result['current_summary'])
-    for field in ('search_generation', 'reader_generation'):
-        if result.get(field) != result['current_summary'][field]:
-            raise ValueError('continuation generation differs from saved summary')
+
+
+def _continuation_formats(result):
     pending, triggered = result.get('remaining_formats'), result.get('triggered_formats')
     if (not isinstance(pending, list) or not pending or len(set(pending)) != len(pending)
             or not isinstance(triggered, list) or len(set(triggered)) != len(triggered)
             or not set(pending) <= set(triggered) or not set(triggered) <= set(FORMATS)):
         raise ValueError('invalid continuation format queue')
+    return pending, triggered
+
+
+def _validate_triggered_formats(result, rows, pending, triggered):
     for ext in triggered:
         decision = result['formats'][ext]
         reasons = blockers(rows[ext], source_changes_triggered=
@@ -603,44 +680,109 @@ def validate_continuation(result, expected_sha, previous_run_id):
             raise ValueError('continuation contains blocked or inconsistent triggered formats')
     if any(rows[ext][field] for ext in FORMATS for field in UNCERTAIN):
         raise ValueError('continuation contains pending, failure or unknown source state')
+
+
+def _operation_completed(operation, phase, expected_sha):
+    return (operation.get('phase') == phase and operation.get('expected_sha') == expected_sha
+            and operation.get('status') == 'completed' and operation.get('conclusion') == 'success')
+
+
+def _validate_operation_sequence(operation, pending_producer):
+    ext = operation.get('extension')
+    phase = operation.get('phase')
+    if phase == 'web-profile':
+        if (pending_producer is not None or FORMATS.get(ext, (None,))[0] != 'web'
+                or operation.get('inputs', {}).get('operation') != 'upgrade-web-profile'):
+            raise ValueError('continuation has a malformed standalone web profile batch')
+        return None
+    if phase == 'producer' and pending_producer is None:
+        return ext
+    if phase == 'unify' and pending_producer == ext:
+        return None
+    raise ValueError('continuation operation pair differs')
+
+
+def _validate_continuation_operation(operation, triggered, expected_sha, ids, run_ids):
+    identifier = operation.get('automation_id', '')
+    ext = operation.get('extension')
+    phase = operation.get('phase')
+    expected_workflow = FORMATS.get(ext, (None, None))[1] if phase == 'producer' else PUBLISH
+    if (not OPERATION_ID.fullmatch(identifier) or identifier in ids
+            or type(operation.get('run_id')) is not int or operation['run_id'] in run_ids
+            or operation.get('run_name') != 'reader-auto/' + identifier
+            or ext not in triggered or expected_workflow is None
+            or operation.get('workflow') != expected_workflow
+            or not _operation_completed(operation, phase, expected_sha)):
+        raise ValueError('continuation contains unresolved or duplicate operations')
+    ids.add(identifier)
+    run_ids.add(operation['run_id'])
+    return ext, phase
+
+
+def _validate_publication_pair(producer, publication, ext):
+    if producer is not None and ext != producer['extension']:
+        raise ValueError('continuation operation pair differs')
+    evidence = publication['publication_artifact']
+    if evidence.get('run_id') != publication['run_id'] or evidence.get('run_attempt') != 1:
+        raise ValueError('continuation publication receipt run differs')
+    validate_verification(evidence['verification'], evidence['generation'])
+    validate_verification(publication['verification'], evidence['generation'])
+
+
+def _operation_count_matches(operations, batches):
+    if not isinstance(operations, list) or not operations:
+        return False
+    return (sum(isinstance(op, dict) and op.get('phase') in {'unify', 'web-profile'}
+                for op in operations) == batches)
+
+
+def _validate_continuation_operations(result, triggered, expected_sha):
     operations = result.get('operations')
-    if (not isinstance(operations, list) or not operations
-            or sum(isinstance(op,dict) and op.get('phase') in {'unify','web-profile'} for op in operations)!=result.get('batches',-1)):
+    if not _operation_count_matches(operations, result.get('batches', -1)):
         raise ValueError('continuation has incomplete operation pairs')
     ids, run_ids = set(), set()
-    pending_producer=None
-    for operation in operations:
-        identifier = operation.get('automation_id', '')
-        ext = operation.get('extension'); phase=operation.get('phase')
-        expected_workflow = FORMATS.get(ext, (None, None))[1] if phase=='producer' else PUBLISH
-        if phase=='web-profile':
-            if pending_producer is not None or FORMATS.get(ext,(None,))[0]!='web' or operation.get('inputs',{}).get('operation')!='upgrade-web-profile':
-                raise ValueError('continuation has a malformed standalone web profile batch')
-        elif phase=='producer' and pending_producer is None:
-            pending_producer=ext
-        elif phase=='unify' and pending_producer==ext:
-            pending_producer=None
-        else:
-            raise ValueError('continuation operation pair differs')
-        if (not OPERATION_ID.fullmatch(identifier) or identifier in ids
-                or type(operation.get('run_id')) is not int or operation['run_id'] in run_ids
-                or operation.get('run_name') != 'reader-auto/' + identifier
-                or ext not in triggered or expected_workflow is None
-                or operation.get('workflow') != expected_workflow
-                or operation.get('expected_sha') != expected_sha
-                or operation.get('status') != 'completed' or operation.get('conclusion') != 'success'):
-            raise ValueError('continuation contains unresolved or duplicate operations')
-        ids.add(identifier); run_ids.add(operation['run_id'])
-        if phase in {'unify','web-profile'}:
-            evidence = operation['publication_artifact']
-            if evidence.get('run_id') != operation['run_id'] or evidence.get('run_attempt') != 1:
-                raise ValueError('continuation publication receipt run differs')
-            validate_verification(evidence['verification'], evidence['generation'])
-            validate_verification(operation['verification'], evidence['generation'])
+    pending_producer = None
+    for index, operation in enumerate(operations):
+        pending_producer = _validate_operation_sequence(operation, pending_producer)
+        ext, phase = _validate_continuation_operation(operation, triggered, expected_sha, ids, run_ids)
+        if phase in {'unify', 'web-profile'}:
+            producer = operations[index - 1] if phase == 'unify' else None
+            _validate_publication_pair(producer, operation, ext)
     if pending_producer is not None or operations[-1]['verification']['generation'] != result['reader_generation']:
         raise ValueError('continuation Reader generation differs from final publication')
     if result.get('operation_ids') != [operation['automation_id'] for operation in operations]:
         raise ValueError('continuation operation IDs differ')
+
+
+def validate_continuation(result, expected_sha, previous_run_id):
+    _validate_continuation_identity(result, expected_sha, previous_run_id)
+    rows = validate_summary(result['current_summary'])
+    for field in ('search_generation', 'reader_generation'):
+        if result.get(field) != result['current_summary'][field]:
+            raise ValueError('continuation generation differs from saved summary')
+    pending, triggered = _continuation_formats(result)
+    _validate_triggered_formats(result, rows, pending, triggered)
+    _validate_continuation_operations(result, triggered, expected_sha)
+
+
+def _continuation_dispatch_journal(journal, continuation, expected_sha, current_run_id):
+    posted = journal.exists()
+    if posted:
+        saved = json.loads(journal.read_text(encoding='utf8'))
+        if saved.get('continuation_id') != continuation['id'] or saved.get('expected_sha') != expected_sha:
+            raise ValueError('continuation dispatch journal identity differs')
+    else:
+        saved = {'continuation_id': continuation['id'], 'expected_sha': expected_sha,
+                 'parent_run_id': current_run_id, 'status': 'observe_before_dispatch'}
+    return posted, saved
+
+
+def _continuation_dispatch_inputs(result, current_run_id, continuation):
+    inputs = {'apply': 'true', 'known_writers_coordinated': 'true',
+              'continuation_run_id': str(current_run_id), 'continuation_id': continuation['id']}
+    if result.get('web_profile_only') is True:
+        inputs['web_profile_only'] = 'true'
+    return inputs
 
 
 def continue_dispatch(*, api, result, journal, expected_sha, current_run_id,
@@ -657,14 +799,7 @@ def continue_dispatch(*, api, result, journal, expected_sha, current_run_id,
     continuation = result['continuation']
     operation = continuation_operation(continuation)
     journal = Path(journal)
-    posted = journal.exists()
-    if posted:
-        saved = json.loads(journal.read_text(encoding='utf8'))
-        if saved.get('continuation_id') != continuation['id'] or saved.get('expected_sha') != expected_sha:
-            raise ValueError('continuation dispatch journal identity differs')
-    else:
-        saved = {'continuation_id': continuation['id'], 'expected_sha': expected_sha,
-                 'parent_run_id': current_run_id, 'status': 'observe_before_dispatch'}
+    posted, saved = _continuation_dispatch_journal(journal, continuation, expected_sha, current_run_id)
     deadline = clock() + timeout_seconds
     while True:
         matches = api.find_operation(operation)
@@ -683,10 +818,7 @@ def continue_dispatch(*, api, result, journal, expected_sha, current_run_id,
             save(journal, saved, exclusive=True)
             posted = True
             try:
-                inputs = {'apply': 'true', 'known_writers_coordinated': 'true',
-                          'continuation_run_id': str(current_run_id), 'continuation_id': continuation['id']}
-                if result.get('web_profile_only') is True:
-                    inputs['web_profile_only'] = 'true'
+                inputs = _continuation_dispatch_inputs(result, current_run_id, continuation)
                 api.dispatch(DAILY, inputs)
                 saved['status'] = 'dispatched'
             except DispatchRejected as error:
@@ -833,6 +965,202 @@ class Controller:
         validate_continuation(self.result, self.expected_sha, self.parent_run_id)
         self.checkpoint()
 
+    def _initial_summary(self, summary):
+        if self.enabled is not True or self.known_writers is not True:
+            raise RuntimeError('workflow enabled and known-writers gates are required')
+        self.api.check_main(self.expected_sha)
+        active = self.api.active_children(self.parent_run_id)
+        if active:
+            raise RuntimeError('active child/writer: ' + ','.join(str(r['id']) for r in active))
+        current = self.fresh(summary)
+        if current['reader_generation'] != summary['reader_generation']:
+            raise RuntimeError('Reader generation changed before first dispatch')
+        return current
+
+    def _resume_queue(self, current):
+        previous = self.continuation
+        validate_continuation(previous, self.expected_sha, previous['parent_run_id'])
+        self.web_profile_only = previous.get('web_profile_only') is True
+        if self.web_profile_only:
+            self.result['web_profile_only'] = True
+        for field in ('search_generation', 'reader_generation'):
+            if current[field] != previous[field]:
+                raise RuntimeError('continuation ' + field + ' changed')
+        baseline = validate_summary(previous['current_summary'])
+        rows = validate_summary(current)
+        compared = (ext for ext in rows if not self.web_profile_only or FORMATS[ext][0] == 'web')
+        if any(rows[ext] != baseline[ext] for ext in compared):
+            raise RuntimeError('continuation source inventory or counts changed')
+        triggered = previous['triggered_formats']
+        queue = list(previous['remaining_formats'])
+        for ext in triggered:
+            self.result['formats'][ext]['completion_scope'] = previous['formats'][ext]['completion_scope']
+            self.result['formats'][ext]['state'] = 'triggered' if ext in queue else 'complete'
+            self.result['blocked'].pop(ext, None)
+        self.result['continued_from_run_id'] = previous['parent_run_id']
+        self.result['accepted_continuation_id'] = previous['continuation']['id']
+        return triggered, queue
+
+    def _dispatch_batch(self, summary, ext, row, boost_limit):
+        if FORMATS[ext][0] == 'web' and row['profile_outdated']:
+            if self.boost_canary is not None:
+                raise RuntimeError('ordinary canary cannot publish profile work')
+            self.dispatch(PUBLISH, {'operation': 'upgrade-web-profile', 'apply': 'true',
+                                    'automation_id': self.new_id(),
+                                    'resource_json': json.dumps({
+                                        'extension': ext,
+                                        'search_generation': summary['search_generation'],
+                                        'parent_run_id': int(self.parent_run_id)}, separators=(',', ':'))},
+                          ext, 'web-profile')
+            return
+        producer_id = self.new_id()
+        self.dispatch(FORMATS[ext][1], producer_inputs(
+            ext, producer_id, expected_sha=self.expected_sha,
+            search_generation=summary['search_generation'], boost_limit=boost_limit), ext, 'producer')
+        self.dispatch(PUBLISH, {'operation': 'unify', 'apply': 'true',
+                                'automation_id': self.new_id()}, ext, 'unify')
+
+    def _publish_batch(self, summary, ext, row, boost_limit):
+        self._dispatch_batch(summary, ext, row, boost_limit)
+        operation = self.result['operations'][-1]
+        evidence = self.api.publication_report(operation, self.expected_sha)
+        generation = evidence['generation']
+        validate_verification(evidence['verification'], generation)
+        operation['publication_artifact'] = evidence
+        self.checkpoint()
+        receipt = self.verify(generation, self.remaining())
+        self.remaining()
+        validate_verification(receipt, generation)
+        current = self.fresh(summary)
+        if current['reader_generation'] != generation:
+            raise RuntimeError('Reader generation changed after verification')
+        return current, operation, receipt
+
+    def _record_web_profile(self, decision, row, after, evidence):
+        profile = evidence['profile']
+        if (row['profile_outdated'] - after['profile_outdated'] != sum(profile.values())
+                or after['profile_upgrade_deferred'] - row['profile_upgrade_deferred'] != profile['held']):
+            raise RuntimeError('web profile counts differ from the exact central outcome')
+        aggregate = decision.setdefault('web_profile', {'converted': 0, 'identical': 0, 'held': 0})
+        for key, value in profile.items():
+            aggregate[key] += value
+
+    def _boost_limit(self, ext, row):
+        if self.boost_canary is None:
+            return None
+        limit = boost.batch_limit(ext, row['not_mapped'] + row['source_content_changed'])
+        if limit <= boost.STANDARD_LIMIT:
+            raise RuntimeError('refreshed backlog is too small for a boosted batch')
+        return limit
+
+    def _update_batch_state(self, ext, decision, after, queue):
+        reasons = blockers(after, source_changes_triggered=
+                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
+        if reasons:
+            decision.update(state='blocked', reasons=reasons)
+            self.result['blocked'][ext] = reasons
+            return False
+        if self.boost_canary is not None:
+            decision['state'] = 'canary_remaining' if after['definite_backlog'] else 'complete'
+            self.result['status'] = 'canary_complete'
+            return True
+        if (after['profile_outdated'] if self.web_profile_only else after['definite_backlog']):
+            queue.append(ext)  # Round robin until the selected backlog reaches zero.
+        else:
+            decision['state'] = 'complete'
+        return False
+
+    def _run_batch(self, summary, current, triggered, queue):
+        ext = queue.pop(0)
+        row = validate_summary(current)[ext]
+        decision = self.result['formats'][ext]
+        decision['counts'] = {key: row[key] for key in COUNTS}
+        reasons = blockers(row, source_changes_triggered=
+                           decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
+        if reasons:
+            decision.update(state='blocked', reasons=reasons)
+            self.result['blocked'][ext] = reasons
+            return current, False
+        boost_limit = self._boost_limit(ext, row)
+        if row['definite_backlog'] == 0:
+            decision['state'] = 'complete'
+            return current, False
+        if self.web_profile_only and not row['profile_outdated']:
+            decision['state'] = 'complete'
+            return current, False
+        started = self.clock()
+        self.result['batches'] += 1
+        current, operation, receipt = self._publish_batch(summary, ext, row, boost_limit)
+        after = validate_summary(current)[ext]
+        if operation['phase'] == 'web-profile':
+            self._record_web_profile(decision, row, after, operation['publication_artifact'])
+        decision['counts'] = {key: after[key] for key in COUNTS}
+        self.update_counts(current, triggered)
+        operation['verification'] = receipt
+        self.checkpoint()
+        if after['definite_backlog'] >= row['definite_backlog']:
+            raise RuntimeError('zero progress: conversion backlog did not decrease for ' + ext)
+        self.batch_durations.append(self.clock() - started)
+        finished = self._update_batch_state(ext, decision, after, queue)
+        return current, finished
+
+    def _check_final_formats(self, current, triggered):
+        # Later batches can reveal failures or pending checkpoints in drained formats.
+        final_rows = validate_summary(current)
+        for ext in triggered:
+            reasons = blockers(final_rows[ext], source_changes_triggered=
+                               self.result['formats'][ext]['completion_scope'] in SOURCE_CHANGE_SCOPES)
+            if final_rows[ext]['profile_outdated' if self.web_profile_only else 'definite_backlog']:
+                reasons.append('triggered format still has definite backlog')
+            if reasons:
+                self.result['formats'][ext].update(state='blocked', reasons=reasons)
+                self.result['blocked'][ext] = reasons
+        self.result['status'] = 'blocked' if self.result['blocked'] else 'complete'
+
+    def _initial_queue(self, current):
+        triggered = [ext for ext, item in self.result['formats'].items() if item['state'] == 'triggered']
+        queue = sorted(triggered, key=lambda ext: (ext != 'epub', FORMATS[ext][0] == 'text', ext))
+        if self.web_profile_only:
+            # A producer profile bump must not accidentally trigger
+            # unrelated format migrations from a routine push.
+            rows = validate_summary(current)
+            triggered = [ext for ext in triggered if FORMATS[ext][0] == 'web' and rows[ext]['profile_outdated']]
+            queue = [ext for ext in queue if ext in triggered]
+        return triggered, queue
+
+    def _run_conversion(self, summary):
+        current = self._initial_summary(summary)
+        triggered, queue = self._initial_queue(current)
+        if self.continuation is not None:
+            triggered, queue = self._resume_queue(current)
+        self.result['triggered_formats'] = triggered
+        self.update_counts(current, triggered)
+        if self.boost_canary is not None and not queue:
+            raise RuntimeError('boost canary requires an initially triggered ordinary backlog')
+        while queue:
+            # Yield only between fully published, refreshed batches. A timeout
+            # with a running child or unknown POST remains blocked for observation.
+            reserve = max(self.batch_durations, default=0) * 1.5 + self.finish_reserve
+            if self.result['batches'] and (self.result['batches'] >= self.max_batches
+                                           or self.remaining() <= reserve):
+                self.prepare_continuation(current, queue)
+                return self.result
+            current, finished = self._run_batch(summary, current, triggered, queue)
+            if finished:
+                return self.result
+        self._check_final_formats(current, triggered)
+        return self.result
+
+    def _finish_run(self):
+        for ext, decision in self.result['formats'].items():
+            if (decision['state'] == 'triggered' or
+                    (decision['state'] == 'continuation_required' and self.result['status'] != 'continuation_required')):
+                decision.update(state='blocked', reasons=['interrupted with backlog remaining'])
+                self.result['blocked'][ext] = decision['reasons']
+        if self.result['blocked'] and self.result['status'] != 'continuation_required':
+            self.result['status'] = 'blocked'
+        self.checkpoint()
+
     def run(self, summary):
         self.result = plan(summary, boost_canary=self.boost_canary)
         self.result.update(mode='run', status='running', expected_sha=self.expected_sha,
@@ -844,157 +1172,12 @@ class Controller:
         # Refuse reuse even when the previous controller crashed before its first POST.
         save(self.journal, self.result, exclusive=True)
         try:
-            if self.enabled is not True or self.known_writers is not True:
-                raise RuntimeError('workflow enabled and known-writers gates are required')
-            self.api.check_main(self.expected_sha)
-            active = self.api.active_children(self.parent_run_id)
-            if active:
-                raise RuntimeError('active child/writer: ' + ','.join(str(r['id']) for r in active))
-            current = self.fresh(summary)
-            if current['reader_generation'] != summary['reader_generation']:
-                raise RuntimeError('Reader generation changed before first dispatch')
-            triggered = [ext for ext, item in self.result['formats'].items() if item['state'] == 'triggered']
-            queue = sorted(triggered, key=lambda ext: (ext != 'epub', FORMATS[ext][0] == 'text', ext))
-            if self.web_profile_only:
-                # A producer profile bump must not accidentally trigger
-                # unrelated format migrations from a routine push.
-                rows=validate_summary(current)
-                triggered=[ext for ext in triggered if FORMATS[ext][0]=='web' and rows[ext]['profile_outdated']]
-                queue=[ext for ext in queue if ext in triggered]
-            if self.continuation is not None:
-                previous = self.continuation
-                validate_continuation(previous, self.expected_sha, previous['parent_run_id'])
-                self.web_profile_only=previous.get('web_profile_only') is True
-                if self.web_profile_only:
-                    self.result['web_profile_only']=True
-                for field in ('search_generation', 'reader_generation'):
-                    if current[field] != previous[field]:
-                        raise RuntimeError('continuation ' + field + ' changed')
-                baseline = validate_summary(previous['current_summary'])
-                rows = validate_summary(current)
-                compared = (ext for ext in rows if not self.web_profile_only or FORMATS[ext][0] == 'web')
-                if any(rows[ext] != baseline[ext] for ext in compared):
-                    raise RuntimeError('continuation source inventory or counts changed')
-                triggered = previous['triggered_formats']
-                queue = list(previous['remaining_formats'])
-                for ext in triggered:
-                    self.result['formats'][ext]['completion_scope'] = previous['formats'][ext]['completion_scope']
-                    self.result['formats'][ext]['state'] = 'triggered' if ext in queue else 'complete'
-                    self.result['blocked'].pop(ext, None)
-                self.result['continued_from_run_id'] = previous['parent_run_id']
-                self.result['accepted_continuation_id'] = previous['continuation']['id']
-            self.result['triggered_formats'] = triggered
-            self.update_counts(current, triggered)
-            if self.boost_canary is not None and not queue:
-                raise RuntimeError('boost canary requires an initially triggered ordinary backlog')
-            while queue:
-                # Yield only between fully published, refreshed batches. A timeout
-                # with a running child or unknown POST remains blocked for observation.
-                reserve = max(self.batch_durations, default=0) * 1.5 + self.finish_reserve
-                if self.result['batches'] and (self.result['batches'] >= self.max_batches
-                                               or self.remaining() <= reserve):
-                    self.prepare_continuation(current, queue)
-                    return self.result
-                ext = queue.pop(0)
-                row = validate_summary(current)[ext]
-                decision = self.result['formats'][ext]
-                decision['counts'] = {key: row[key] for key in COUNTS}
-                reasons = blockers(row, source_changes_triggered=
-                                   decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
-                if reasons:
-                    decision.update(state='blocked', reasons=reasons)
-                    self.result['blocked'][ext] = reasons
-                    continue
-                boost_limit = None
-                if self.boost_canary is not None:
-                    boost_limit = boost.batch_limit(ext, row['not_mapped'] + row['source_content_changed'])
-                    if boost_limit <= boost.STANDARD_LIMIT:
-                        raise RuntimeError('refreshed backlog is too small for a boosted batch')
-                if row['definite_backlog'] == 0:
-                    decision['state'] = 'complete'
-                    continue
-                if self.web_profile_only and not row['profile_outdated']:
-                    decision['state']='complete'
-                    continue
-                started = self.clock()
-                self.result['batches'] += 1
-                if FORMATS[ext][0]=='web' and row['profile_outdated']:
-                    if self.boost_canary is not None:
-                        raise RuntimeError('ordinary canary cannot publish profile work')
-                    self.dispatch(PUBLISH, {'operation':'upgrade-web-profile','apply':'true','automation_id':self.new_id(),
-                                            'resource_json':json.dumps({'extension':ext,'search_generation':summary['search_generation'],
-                                                                        'parent_run_id':int(self.parent_run_id)},separators=(',',':'))}, ext, 'web-profile')
-                else:
-                    producer_id = self.new_id()
-                    self.dispatch(FORMATS[ext][1], producer_inputs(
-                        ext, producer_id, expected_sha=self.expected_sha,
-                        search_generation=summary['search_generation'], boost_limit=boost_limit), ext, 'producer')
-                    self.dispatch(PUBLISH, {'operation': 'unify', 'apply': 'true',
-                                            'automation_id': self.new_id()}, ext, 'unify')
-                operation = self.result['operations'][-1]
-                evidence = self.api.publication_report(operation, self.expected_sha)
-                generation = evidence['generation']
-                validate_verification(evidence['verification'], generation)
-                operation['publication_artifact'] = evidence
-                self.checkpoint()
-                receipt = self.verify(generation, self.remaining())
-                self.remaining()
-                validate_verification(receipt, generation)
-                current = self.fresh(summary)
-                if current['reader_generation'] != generation:
-                    raise RuntimeError('Reader generation changed after verification')
-                after = validate_summary(current)[ext]
-                if operation['phase']=='web-profile':
-                    profile=evidence['profile']
-                    if (row['profile_outdated']-after['profile_outdated']!=sum(profile.values())
-                            or after['profile_upgrade_deferred']-row['profile_upgrade_deferred']!=profile['held']):
-                        raise RuntimeError('web profile counts differ from the exact central outcome')
-                    aggregate=decision.setdefault('web_profile',{'converted':0,'identical':0,'held':0})
-                    for k,v in profile.items():aggregate[k]+=v
-                decision['counts'] = {key: after[key] for key in COUNTS}
-                self.update_counts(current, triggered)
-                operation['verification'] = receipt
-                self.checkpoint()
-                if after['definite_backlog'] >= row['definite_backlog']:
-                    raise RuntimeError('zero progress: conversion backlog did not decrease for ' + ext)
-                self.batch_durations.append(self.clock() - started)
-                reasons = blockers(after, source_changes_triggered=
-                                   decision['completion_scope'] in SOURCE_CHANGE_SCOPES)
-                if reasons:
-                    decision.update(state='blocked', reasons=reasons)
-                    self.result['blocked'][ext] = reasons
-                elif self.boost_canary is not None:
-                    decision['state'] = 'canary_remaining' if after['definite_backlog'] else 'complete'
-                    self.result['status'] = 'canary_complete'
-                    return self.result  # Verified decrease; deliberately do not enqueue more work.
-                elif (after['profile_outdated'] if self.web_profile_only else after['definite_backlog']):
-                    queue.append(ext)  # Round robin until the selected backlog reaches zero.
-                else:
-                    decision['state'] = 'complete'
-            # Recheck previously drained formats too: a later batch cannot hide
-            # newly observed failures/pending checkpoints elsewhere in the inventory.
-            final_rows = validate_summary(current)
-            for ext in triggered:
-                reasons = blockers(final_rows[ext], source_changes_triggered=
-                                   self.result['formats'][ext]['completion_scope'] in SOURCE_CHANGE_SCOPES)
-                if final_rows[ext]['profile_outdated' if self.web_profile_only else 'definite_backlog']:
-                    reasons.append('triggered format still has definite backlog')
-                if reasons:
-                    self.result['formats'][ext].update(state='blocked', reasons=reasons)
-                    self.result['blocked'][ext] = reasons
-            self.result['status'] = 'blocked' if self.result['blocked'] else 'complete'
+            return self._run_conversion(summary)
         except (Exception, WallTimeout) as error:
             self.result.update(status='blocked', error=type(error).__name__ + ': ' + str(error))
             self.result['blocked']['controller'] = [self.result['error']]
         finally:
-            for ext, decision in self.result['formats'].items():
-                if (decision['state'] == 'triggered' or
-                        (decision['state'] == 'continuation_required' and self.result['status'] != 'continuation_required')):
-                    decision.update(state='blocked', reasons=['interrupted with backlog remaining'])
-                    self.result['blocked'][ext] = decision['reasons']
-            if self.result['blocked'] and self.result['status'] != 'continuation_required':
-                self.result['status'] = 'blocked'
-            self.checkpoint()
+            self._finish_run()
         return self.result
 
     def observe(self):
@@ -1047,24 +1230,15 @@ def live_callbacks(*, web_profile_only=False):
     return refresh, verify
 
 
-def guard_source(*, generation, expected_sha, revisions, hub, api, github,
-                 capture=None, head=None):
-    """Read-only source pin check, repeated by producers immediately before writes.
-
-    This is point-in-time validation, not a source-head lease or an eligible-key
-    filter. The converter must still consume the fetched immutable revisions.
-    """
-    if (not isinstance(generation, str) or not GENERATION.fullmatch(generation)
-            or not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha)):
-        raise ValueError('invalid source guard generation or expected SHA')
-    if (head or local_head)() != expected_sha:
-        raise ValueError('source guard checkout differs from expected pipeline SHA')
-    github.check_main(expected_sha)
+def _validate_source_revisions(revisions):
     if (not isinstance(revisions, dict) or not revisions
             or any(not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo)
                    or not isinstance(revision, str) or not SHA.fullmatch(revision)
                    for repo, revision in revisions.items())):
         raise ValueError('state/commits.json must be a repository to immutable revision mapping')
+
+
+def _verify_pinned_sources(hub, api, generation, revisions, capture):
     try:
         from . import reader_format_backlog as backlog
     except ImportError:
@@ -1084,6 +1258,23 @@ def guard_source(*, generation, expected_sha, revisions, hub, api, github,
     if (hub.read_bytes(backlog.SEARCH_BUCKET, backlog.CURRENT) != pointer_raw
             or hub.read_bytes(backlog.SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw):
         raise ValueError('published search pointer or manifest changed during source guard')
+
+
+def guard_source(*, generation, expected_sha, revisions, hub, api, github,
+                 capture=None, head=None):
+    """Read-only source pin check, repeated by producers immediately before writes.
+
+    This is point-in-time validation, not a source-head lease or an eligible-key
+    filter. The converter must still consume the fetched immutable revisions.
+    """
+    if (not isinstance(generation, str) or not GENERATION.fullmatch(generation)
+            or not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha)):
+        raise ValueError('invalid source guard generation or expected SHA')
+    if (head or local_head)() != expected_sha:
+        raise ValueError('source guard checkout differs from expected pipeline SHA')
+    github.check_main(expected_sha)
+    _validate_source_revisions(revisions)
+    _verify_pinned_sources(hub, api, generation, revisions, capture)
     github.check_main(expected_sha)
     if (head or local_head)() != expected_sha:
         raise ValueError('pipeline checkout changed during source guard')
@@ -1112,6 +1303,89 @@ def wall_timeout(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _guard_source_command(parser, args):
+    if not args.generation or not args.expected_sha or args.revisions is None:
+        parser.error('guard-source requires --generation, --expected-sha and --revisions')
+    if args.output is not None:
+        parser.error('guard-source writes only its JSON receipt to stdout')
+    from huggingface_hub import HfApi
+    try:
+        from .reader_bucket_store import HubBucketStore
+    except ImportError:
+        from reader_bucket_store import HubBucketStore
+    api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
+    result = guard_source(generation=args.generation, expected_sha=args.expected_sha,
+                          revisions=json.loads(args.revisions.read_text(encoding='utf8')),
+                          hub=HubBucketStore(), api=HfApi(token=os.environ.get('HF_TOKEN')), github=api)
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _continue_dispatch_command(parser, args):
+    if (args.result is None or args.journal is None or args.expected_sha is None
+            or not args.enabled or not args.known_writers_verified
+            or os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1'
+            or not os.environ.get('GITHUB_RUN_ID') or local_head() != args.expected_sha):
+        parser.error('continue-dispatch requires current first-attempt run, result, journal, exact SHA and gates')
+    api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
+    result = continue_dispatch(api=api, result=json.loads(args.result.read_text(encoding='utf8')),
+                               journal=args.journal, expected_sha=args.expected_sha,
+                               current_run_id=os.environ['GITHUB_RUN_ID'])
+    save(args.output, result, exclusive=True)
+    print(json.dumps(result, sort_keys=True))
+    # Unknown dispatch must leave the parent successful so an accepted queued
+    # continuation can validate it. Never retry a POST on an unknown response.
+    return 0
+
+
+def _controller_result(parser, args):
+    if args.journal is None or args.expected_sha is None:
+        parser.error('--journal and --expected-sha are required')
+    if local_head() != args.expected_sha:
+        parser.error('--expected-sha must equal local pipeline HEAD')
+    api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
+    continuation = None
+    if args.continuation_run_id:
+        continuation = api.continuation_report(args.continuation_run_id, args.continuation_id,
+                                               args.expected_sha, os.environ.get('GITHUB_RUN_ID'))
+    web_profile_only = (continuation.get('web_profile_only') is True if continuation is not None else
+                        os.getenv('GITHUB_EVENT_NAME') == 'push' or os.getenv('WEB_PROFILE_ONLY') == 'true')
+    refresh, verify = live_callbacks(web_profile_only=web_profile_only) if args.command == 'run' else (None, None)
+    controller = Controller(api=api, refresh=refresh, verify=verify, journal=args.journal,
+                            expected_sha=args.expected_sha, enabled=args.enabled,
+                            known_writers=args.known_writers_verified,
+                            web_profile_only=web_profile_only,
+                            parent_run_id=os.environ.get('GITHUB_RUN_ID'),
+                            run_attempt=int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')),
+                            max_batches=args.max_batches, timeout_seconds=args.timeout_seconds,
+                            continuation=continuation, boost_canary=args.boost_canary)
+    with wall_timeout(args.timeout_seconds):
+        return (controller.observe() if args.command == 'observe' else
+                controller.run(json.loads(args.summary.read_text(encoding='utf8'))))
+
+
+def _daily_result(parser, args):
+    if args.command != 'observe' and args.summary is None:
+        parser.error('--summary is required (the parent must inspect first)')
+    if bool(args.continuation_run_id) != bool(args.continuation_id):
+        parser.error('both continuation inputs are required')
+    if args.continuation_id and (args.command != 'run' or not OPERATION_ID.fullmatch(args.continuation_id)):
+        parser.error('continuation inputs require run and a 32hex ID')
+    if args.command == 'plan':
+        return plan(json.loads(args.summary.read_text(encoding='utf8')))
+    return _controller_result(parser, args)
+
+
+def _validate_boost_canary_args(parser, args):
+    if args.boost_canary and (args.command != 'run' or args.continuation_run_id is not None
+                             or args.continuation_id is not None or not args.enabled
+                             or not args.known_writers_verified
+                             or os.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+                             or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
+                             or os.getenv(boost.POLICIES[args.boost_canary][2]) != 'true'):
+        parser.error('boost canary requires an enabled manual first-attempt controller without continuation')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('plan', 'run', 'observe', 'guard-source', 'continue-dispatch'))
@@ -1130,81 +1404,17 @@ def main(argv=None):
     parser.add_argument('--max-batches', type=int, default=MAX_BATCHES)
     parser.add_argument('--timeout-seconds', type=int, default=MAX_SECONDS)
     args = parser.parse_args(argv)
-    if args.boost_canary and (args.command != 'run' or args.continuation_run_id is not None
-                             or args.continuation_id is not None or not args.enabled
-                             or not args.known_writers_verified
-                             or os.getenv('GITHUB_EVENT_NAME') != 'workflow_dispatch'
-                             or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
-                             or os.getenv(boost.POLICIES[args.boost_canary][2]) != 'true'):
-        parser.error('boost canary requires an enabled manual first-attempt controller without continuation')
+    _validate_boost_canary_args(parser, args)
     if args.command == 'guard-source':
-        if not args.generation or not args.expected_sha or args.revisions is None:
-            parser.error('guard-source requires --generation, --expected-sha and --revisions')
-        if args.output is not None:
-            parser.error('guard-source writes only its JSON receipt to stdout')
-        from huggingface_hub import HfApi
-        try:
-            from .reader_bucket_store import HubBucketStore
-        except ImportError:
-            from reader_bucket_store import HubBucketStore
-        api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
-        result = guard_source(generation=args.generation, expected_sha=args.expected_sha,
-                              revisions=json.loads(args.revisions.read_text(encoding='utf8')),
-                              hub=HubBucketStore(), api=HfApi(token=os.environ.get('HF_TOKEN')), github=api)
-        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-        return 0
+        return _guard_source_command(parser, args)
     if args.output is None:
         parser.error('--output is required')
     paths = [path.resolve() for path in (args.summary, args.output, args.journal, args.result) if path is not None]
     if len(set(paths)) != len(paths) or args.output.exists() or args.output.is_symlink():
         parser.error('summary, journal and new output must be distinct paths')
     if args.command == 'continue-dispatch':
-        if (args.result is None or args.journal is None or args.expected_sha is None
-                or not args.enabled or not args.known_writers_verified
-                or os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1'
-                or not os.environ.get('GITHUB_RUN_ID') or local_head() != args.expected_sha):
-            parser.error('continue-dispatch requires current first-attempt run, result, journal, exact SHA and gates')
-        api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
-        result = continue_dispatch(api=api, result=json.loads(args.result.read_text(encoding='utf8')),
-                                   journal=args.journal, expected_sha=args.expected_sha,
-                                   current_run_id=os.environ['GITHUB_RUN_ID'])
-        save(args.output, result, exclusive=True)
-        print(json.dumps(result, sort_keys=True))
-        # Unknown dispatch must leave the parent successful so an accepted queued
-        # continuation can validate it. Never retry a POST on an unknown response.
-        return 0
-    if args.command != 'observe' and args.summary is None:
-        parser.error('--summary is required (the parent must inspect first)')
-    if bool(args.continuation_run_id) != bool(args.continuation_id):
-        parser.error('both continuation inputs are required')
-    if args.continuation_id and (args.command != 'run' or not OPERATION_ID.fullmatch(args.continuation_id)):
-        parser.error('continuation inputs require run and a 32hex ID')
-    if args.command == 'plan':
-        result = plan(json.loads(args.summary.read_text(encoding='utf8')))
-    else:
-        if args.journal is None or args.expected_sha is None:
-            parser.error('--journal and --expected-sha are required')
-        if local_head() != args.expected_sha:
-            parser.error('--expected-sha must equal local pipeline HEAD')
-        api = GitHub(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), local_head=local_head)
-        continuation = None
-        if args.continuation_run_id:
-            continuation = api.continuation_report(args.continuation_run_id, args.continuation_id,
-                                                   args.expected_sha, os.environ.get('GITHUB_RUN_ID'))
-        web_profile_only = (continuation.get('web_profile_only') is True if continuation is not None else
-                            os.getenv('GITHUB_EVENT_NAME') == 'push' or os.getenv('WEB_PROFILE_ONLY') == 'true')
-        refresh, verify = live_callbacks(web_profile_only=web_profile_only) if args.command == 'run' else (None, None)
-        controller = Controller(api=api, refresh=refresh, verify=verify, journal=args.journal,
-                                expected_sha=args.expected_sha, enabled=args.enabled,
-                                known_writers=args.known_writers_verified,
-                                web_profile_only=web_profile_only,
-                                parent_run_id=os.environ.get('GITHUB_RUN_ID'),
-                                run_attempt=int(os.environ.get('GITHUB_RUN_ATTEMPT', '1')),
-                                max_batches=args.max_batches, timeout_seconds=args.timeout_seconds,
-                                continuation=continuation, boost_canary=args.boost_canary)
-        with wall_timeout(args.timeout_seconds):
-            result = (controller.observe() if args.command == 'observe' else
-                      controller.run(json.loads(args.summary.read_text(encoding='utf8'))))
+        return _continue_dispatch_command(parser, args)
+    result = _daily_result(parser, args)
     save(args.output, result, exclusive=True)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 2 if result['status'] == 'blocked' else 0

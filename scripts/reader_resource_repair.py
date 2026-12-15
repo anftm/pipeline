@@ -71,61 +71,88 @@ def absent(store, bucket, path):
     return False
 
 
+def _validate_image_source_path(repo, path, match):
+    if (not re.fullmatch(r"VoiceOfML/[A-Za-z0-9._-]+", repo)
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or "\\" in path or any(ord(char) < 32 for char in path)
+            or path.rsplit(".", 1)[-1].lower() != match[1]):
+        raise ValueError("image repair source does not match sidecar")
+
+
+def _image_source_identity(key, ref):
+    match = IMAGE_MANIFEST.fullmatch(ref[1])
+    if not match or not isinstance(key, str) or key.count("\0") != 1:
+        raise ValueError("invalid source identity for image repair")
+    repo, path = key.split("\0")
+    _validate_image_source_path(repo, path, match)
+    return repo, path, match
+
+
+def _matching_image_rows(key, manifest_path, image_index):
+    return [row for row in image_index.get('files', [])
+            if isinstance(row, dict) and row.get('key') == key
+            and row.get('manifest') == manifest_path]
+
+
+def _image_source_digest(key, ref, match, image_index):
+    # Legacy roots were named by source SHA; new immutable roots also bind
+    # rendered bytes. Never mistake the latter's root digest for source SHA.
+    digest = None
+    if image_index is not None:
+        rows = _matching_image_rows(key, ref[1], image_index)
+        if len(rows) > 1:
+            raise ValueError('duplicate image index owner')
+        if rows:
+            digest = rows[0].get('source_sha256')
+    digest = digest or match[2]
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid image source checksum')
+    return digest
+
+
 def image_plan(sidecar, missing, image_index=None):
     result = {}
     for key, entry in sidecar["f"].items():
         ref = (entry.get("b"), entry.get("p"))
         if ref not in missing or entry.get("s") != 2 or entry.get("m") != "i":
             continue
-        match = IMAGE_MANIFEST.fullmatch(ref[1])
-        if not match or not isinstance(key, str) or key.count("\0") != 1:
-            raise ValueError("invalid source identity for image repair")
-        repo, path = key.split("\0")
-        if (not re.fullmatch(r"VoiceOfML/[A-Za-z0-9._-]+", repo)
-                or any(part in {"", ".", ".."} for part in path.split("/"))
-                or "\\" in path or any(ord(char) < 32 for char in path)
-                or path.rsplit(".", 1)[-1].lower() != match[1]):
-            raise ValueError("image repair source does not match sidecar")
-        # Legacy roots were named by source SHA; new immutable roots also bind
-        # rendered bytes. Never mistake the latter's root digest for source SHA.
-        digest = None
-        if image_index is not None:
-            rows = [row for row in image_index.get('files', [])
-                    if isinstance(row, dict) and row.get('key') == key and row.get('manifest') == ref[1]]
-            if len(rows) > 1:
-                raise ValueError('duplicate image index owner')
-            if rows:
-                digest = rows[0].get('source_sha256')
-        digest = digest or match[2]
-        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise ValueError('invalid image source checksum')
+        repo, path, match = _image_source_identity(key, ref)
+        digest = _image_source_digest(key, ref, match, image_index)
         result.setdefault(ref, []).append({"key": key, "repo": repo, "path": path,
                                          "extension": match[1], "source_sha256": digest,
                                          "legacy_source_addressed": digest == match[2]})
     return result
 
 
+def _pin_image_item(item, files, revision, pinned):
+    info = files.get(item["path"])
+    if info is None:
+        raise FileNotFoundError("pinned original image source is missing")
+    digest = getattr(getattr(info, "lfs", None), "sha256", None)
+    if digest and digest != item["source_sha256"]:
+        raise ValueError("current original image differs from referenced source checksum")
+    pinned[item["key"]] = {**item, "revision": revision, "bytes": info.size}
+
+
+def _pin_repository_images(api, plan, repo, pinned):
+    revision = retry_read(lambda: api.repo_info(repo, repo_type="dataset").sha)
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("image repair source revision is not immutable")
+    entries = [item for items in plan.values() for item in items if item["repo"] == repo]
+    for offset in range(0, len(entries), 50):
+        chunk = entries[offset:offset + 50]
+        metadata = retry_read(lambda: api.get_paths_info(repo, [item["path"] for item in chunk],
+                                                        repo_type="dataset", revision=revision))
+        files = {entry.path: entry for entry in metadata if hasattr(entry, "size")}
+        for item in chunk:
+            _pin_image_item(item, files, revision, pinned)
+
+
 def pin_image_sources(api, plan):
     pinned = {}
     repositories = sorted({item["repo"] for items in plan.values() for item in items})
     for repo in repositories:
-        revision = retry_read(lambda: api.repo_info(repo, repo_type="dataset").sha)
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError("image repair source revision is not immutable")
-        entries = [item for items in plan.values() for item in items if item["repo"] == repo]
-        for offset in range(0, len(entries), 50):
-            chunk = entries[offset:offset + 50]
-            metadata = retry_read(lambda: api.get_paths_info(repo, [item["path"] for item in chunk],
-                                                            repo_type="dataset", revision=revision))
-            files = {entry.path: entry for entry in metadata if hasattr(entry, "size")}
-            for item in chunk:
-                info = files.get(item["path"])
-                if info is None:
-                    raise FileNotFoundError("pinned original image source is missing")
-                digest = getattr(getattr(info, "lfs", None), "sha256", None)
-                if digest and digest != item["source_sha256"]:
-                    raise ValueError("current original image differs from referenced source checksum")
-                pinned[item["key"]] = {**item, "revision": revision, "bytes": info.size}
+        _pin_repository_images(api, plan, repo, pinned)
     return pinned
 
 
@@ -173,6 +200,61 @@ def publish_bundle(store, bucket, files, ref, *, apply):
             "processing_root": protection_path}
 
 
+def _read_image_index(store, missing):
+    if not missing:
+        return None
+    try:
+        image_index = json.loads(retry_read(lambda: store.read_bytes(ASSETS, 'pages/image/index-v2.json')))
+    except FileNotFoundError:
+        return None  # historical source-addressed routes only
+    if image_index is not None and (not isinstance(image_index, dict)
+                                    or not isinstance(image_index.get('files'), list)):
+        raise ValueError('invalid canonical image index')
+    return image_index
+
+
+def _select_image_plan(sidecar, missing, image_index, limit):
+    plan = image_plan(sidecar, missing, image_index)
+    selected = [("image", bucket, path) for bucket, path in sorted(plan)]
+    if limit:
+        selected = selected[:limit]
+    return plan, selected
+
+
+def _repair_image(store, kind, bucket, path, plan, pinned, result, apply, selected_count):
+    with tempfile.TemporaryDirectory(prefix="reader-resource-repair-") as directory:
+        bundle = Path(directory)
+        item = pinned[plan[(bucket, path)][0]["key"]]
+        entry, files = images.build_one(item, bundle, store.token(ASSETS), ASSETS,
+                                        legacy_source_addressed=item['legacy_source_addressed'])
+        if entry.get("manifest") != path:
+            raise ValueError("rebuilt image changed immutable path")
+        manifest_raw = Path(files[path]).read_bytes()
+        ref = {"bucket": bucket, "path": path, "bytes": len(manifest_raw),
+               "sha256": hashlib.sha256(manifest_raw).hexdigest(), "role": "runtime"}
+        files = {key: Path(local) for key, local in files.items()}
+        pages = entry["page_count"]
+        publication = publish_bundle(store, bucket, files, ref, apply=apply)
+        result["restored"].append({"kind": kind, "resource": ref, "pages": pages, **publication})
+        print(f"restored {kind}: {len(result['restored'])}/{selected_count}; {pages} pages", flush=True)
+
+
+def _process_selected_item(store, kind, bucket, path, plan, pinned, result, apply,
+                           save, selected_count):
+    try:
+        if not absent(store, bucket, path):
+            result["already_present"].append({"bucket": bucket, "path": path})
+            save()
+            return
+        _repair_image(store, kind, bucket, path, plan, pinned, result, apply, selected_count)
+    except Exception as error:
+        result["failed"].append({"kind": kind, "bucket": bucket, "path": path,
+                                 "error_type": type(error).__name__,
+                                 "http_status": getattr(getattr(error, "response", None), "status_code", None)})
+        print(f"repair failed: {kind}: {path}: {type(error).__name__}", flush=True)
+    save()
+
+
 def run(store, report, output, *, apply=False, limit=0, mode="all"):
     if mode not in {'all', 'images'}:
         raise ValueError('detached document text recovery has been retired')
@@ -180,20 +262,8 @@ def run(store, report, output, *, apply=False, limit=0, mode="all"):
         assert_writer()
     missing = missing_references(report)
     sidecar = json.loads(gzip.decompress(retry_read(lambda: store.read_bytes(ASSETS, SIDECAR))))
-    if missing:
-        try:
-            image_index = json.loads(retry_read(lambda: store.read_bytes(ASSETS, 'pages/image/index-v2.json')))
-        except FileNotFoundError:
-            image_index = None  # historical source-addressed routes only
-        if image_index is not None and (not isinstance(image_index, dict)
-                                        or not isinstance(image_index.get('files'), list)):
-            raise ValueError('invalid canonical image index')
-    else:
-        image_index = None
-    plan = image_plan(sidecar, missing, image_index)
-    selected = [("image", bucket, path) for bucket, path in sorted(plan)]
-    if limit:
-        selected = selected[:limit]
+    image_index = _read_image_index(store, missing)
+    plan, selected = _select_image_plan(sidecar, missing, image_index, limit)
     selected_plan = {(bucket, path): plan[(bucket, path)] for _, bucket, path in selected}
     pinned = pin_image_sources(store.api, selected_plan) if selected else {}
     result = {"version": 1, "applied": apply, "selected": len(selected), "restored": [],
@@ -208,32 +278,8 @@ def run(store, report, output, *, apply=False, limit=0, mode="all"):
             store.put_json(ASSETS, "reader-index/gc/repair-" + os.environ["GITHUB_RUN_ID"] + "/progress.json", status)
     save()
     for kind, bucket, path in selected:
-        try:
-            if not absent(store, bucket, path):
-                result["already_present"].append({"bucket": bucket, "path": path})
-                save()
-                continue
-            with tempfile.TemporaryDirectory(prefix="reader-resource-repair-") as directory:
-                bundle = Path(directory)
-                item = pinned[plan[(bucket, path)][0]["key"]]
-                entry, files = images.build_one(item, bundle, store.token(ASSETS), ASSETS,
-                                                legacy_source_addressed=item['legacy_source_addressed'])
-                if entry.get("manifest") != path:
-                    raise ValueError("rebuilt image changed immutable path")
-                manifest_raw = Path(files[path]).read_bytes()
-                ref = {"bucket": bucket, "path": path, "bytes": len(manifest_raw),
-                       "sha256": hashlib.sha256(manifest_raw).hexdigest(), "role": "runtime"}
-                files = {key: Path(local) for key, local in files.items()}
-                pages = entry["page_count"]
-                publication = publish_bundle(store, bucket, files, ref, apply=apply)
-                result["restored"].append({"kind": kind, "resource": ref, "pages": pages, **publication})
-                print(f"restored {kind}: {len(result['restored'])}/{len(selected)}; {pages} pages", flush=True)
-        except Exception as error:
-            result["failed"].append({"kind": kind, "bucket": bucket, "path": path,
-                                     "error_type": type(error).__name__,
-                                     "http_status": getattr(getattr(error, "response", None), "status_code", None)})
-            print(f"repair failed: {kind}: {path}: {type(error).__name__}", flush=True)
-        save()
+        _process_selected_item(store, kind, bucket, path, plan, pinned, result, apply,
+                               save, len(selected))
     result["finished_at"] = lifecycle.now_iso()
     result["complete"] = not result["failed"]
     save()

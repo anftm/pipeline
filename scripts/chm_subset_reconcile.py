@@ -13,40 +13,56 @@ except ImportError:
     import chm_subset_retirement as subset
 
 
-def reconcile(rows, old_batches, selected, withheld, state, read_exact, *, workers=4):
-    """GET every original target, then classify its relation to durable intent."""
-    partition = subset.verify_exact_partition(rows, old_batches, selected, withheld)
-    cursor = subset.verify_subset_cursor(selected, withheld, state)
+def _validate_exact_reader(read_exact, workers):
     if not callable(read_exact) or type(workers) is not int or not 1 <= workers <= 16:
         raise ValueError('exact CHM reader or worker count is invalid')
+
+
+def _path_indexes(old_batches, state, withheld):
     old_absent = {path for batch in old_batches for path in batch['paths']}
     verified_absent = {path for batch in state['receipts'] for path in batch['paths']}
     pending = set((state.get('pending') or {}).get('paths', []))
     retained = {row['path'] for row in withheld}
+    return old_absent, verified_absent, pending, retained
+
+
+def _validate_exact_target(row, raw):
+    if raw is not None and (not isinstance(raw, bytes) or len(raw) != row['bytes']
+                            or hashlib.sha256(raw).hexdigest() != row['sha256']):
+        raise ValueError('CHM exact target changed: ' + row['path'])
+
+
+def _classify_target(path, raw, old_absent, verified_absent, retained, pending):
+    if path in old_absent:
+        if raw is not None:
+            raise ValueError('original verified-absent target reappeared: ' + path)
+        return 'old-verified-absent'
+    if path in verified_absent:
+        if raw is not None:
+            raise ValueError('subset verified-absent target reappeared: ' + path)
+        return 'subset-verified-absent'
+    if path in retained:
+        if raw is None:
+            raise ValueError('withheld target is missing: ' + path)
+        return 'withheld-present'
+    if path in pending:
+        return 'pending-absent' if raw is None else 'pending-present'
+    if raw is None:
+        raise ValueError('unsubmitted subset target is missing: ' + path)
+    return 'unsubmitted-present'
+
+
+def reconcile(rows, old_batches, selected, withheld, state, read_exact, *, workers=4):
+    """GET every original target, then classify its relation to durable intent."""
+    partition = subset.verify_exact_partition(rows, old_batches, selected, withheld)
+    cursor = subset.verify_subset_cursor(selected, withheld, state)
+    _validate_exact_reader(read_exact, workers)
+    old_absent, verified_absent, pending, retained = _path_indexes(old_batches, state, withheld)
 
     def check(row):
         raw = read_exact(row['bucket'], row['path'])
-        if raw is not None and (not isinstance(raw, bytes) or len(raw) != row['bytes']
-                                or hashlib.sha256(raw).hexdigest() != row['sha256']):
-            raise ValueError('CHM exact target changed: ' + row['path'])
-        path = row['path']
-        if path in old_absent:
-            if raw is not None:
-                raise ValueError('original verified-absent target reappeared: ' + path)
-            return 'old-verified-absent'
-        if path in verified_absent:
-            if raw is not None:
-                raise ValueError('subset verified-absent target reappeared: ' + path)
-            return 'subset-verified-absent'
-        if path in retained:
-            if raw is None:
-                raise ValueError('withheld target is missing: ' + path)
-            return 'withheld-present'
-        if path in pending:
-            return 'pending-absent' if raw is None else 'pending-present'
-        if raw is None:
-            raise ValueError('unsubmitted subset target is missing: ' + path)
-        return 'unsubmitted-present'
+        _validate_exact_target(row, raw)
+        return _classify_target(row['path'], raw, old_absent, verified_absent, retained, pending)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         statuses = list(pool.map(check, rows))

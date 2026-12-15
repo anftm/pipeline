@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from xml.etree import ElementTree as ET
 from pathlib import Path, PurePosixPath
 
@@ -29,27 +30,31 @@ SEARCH_PARTITION_BYTES = 512 * 1024
 PRIMARY_KINDS = {".pdf": "pdf", ".djvu": "djvu"}
 
 
+def _validate_svg_attribute(name, value):
+    local = name.rsplit("}", 1)[-1].lower()
+    if local.startswith("on") or local == "style":
+        raise ValueError("active SVG attribute")
+    if local == "href" and not value.startswith("#"):
+        raise ValueError("external SVG dependency")
+    for match in re.finditer(r"url\((.*?)\)", value, re.I):
+        if not match[1].strip(" '\"").startswith("#"):
+            raise ValueError("external SVG paint dependency")
+
+
 def validate_vector_svg(raw):
     """Accept engine-exported, self-contained path SVGs, never active markup."""
     if len(raw) > 8 * 1024 * 1024 or b"<!" in raw:
         raise ValueError("invalid vector SVG size or declarations")
     root = ET.fromstring(raw)
     namespace = "http://www.w3.org/2000/svg"
-    allowed = {"svg", "defs", "path", "g", "use", "rect", "clipPath"}
     if root.tag != f"{{{namespace}}}svg":
         raise ValueError("not a vector SVG")
+    allowed = {f"{{{namespace}}}{tag}" for tag in ("svg", "defs", "path", "g", "use", "rect", "clipPath")}
     for element in root.iter():
-        if element.tag not in {f"{{{namespace}}}{tag}" for tag in allowed}:
+        if element.tag not in allowed:
             raise ValueError("unsupported vector SVG element")
         for name, value in element.attrib.items():
-            local = name.rsplit("}", 1)[-1].lower()
-            if local.startswith("on") or local == "style":
-                raise ValueError("active SVG attribute")
-            if local == "href" and not value.startswith("#"):
-                raise ValueError("external SVG dependency")
-            for match in re.finditer(r"url\((.*?)\)", value, re.I):
-                if not match[1].strip(" '\"").startswith("#"):
-                    raise ValueError("external SVG paint dependency")
+            _validate_svg_attribute(name, value)
     dimensions = [float(root.attrib.get(name, "0").removesuffix("pt")) for name in ("width", "height")]
     if any(not math.isfinite(number) or number <= 0 for number in dimensions):
         raise ValueError("invalid SVG dimensions")
@@ -70,16 +75,19 @@ def preview_geometry(raw, codec):
         return list(image.size)
 
 
-def resource(value):
-    if not isinstance(value, dict) or value.get("bucket") not in BUCKETS:
-        raise ValueError("invalid qualified resource bucket")
-    path = value.get("path")
+def _validate_qualified_path(path):
     if (not isinstance(path, str) or not (path.startswith(("objects/", "derived/")) or
             re.fullmatch(r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/document\.pdf", path) or
             re.fullmatch(r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/(?:document-manifest|symbol-conversion)\.json", path))
             or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/"))
             or any(ord(c) < 32 for c in path) or "?" in path or "#" in path):
         raise ValueError("invalid qualified resource path")
+
+
+def resource(value):
+    if not isinstance(value, dict) or value.get("bucket") not in BUCKETS:
+        raise ValueError("invalid qualified resource bucket")
+    _validate_qualified_path(value.get("path"))
     text.sha(value.get("sha256"))
     if type(value.get("bytes")) is not int or value["bytes"] < 1:
         raise ValueError("invalid qualified resource size")
@@ -88,23 +96,30 @@ def resource(value):
     return value
 
 
+def _safe_dataset_path_chars(path):
+    return (not any(char in path for char in ('\\', '%', '?', '#'))
+            and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+            and not any(unicodedata.category(char) == 'Cs' for char in path))
+
+
+def _validate_dataset_location(repo, path):
+    if (not isinstance(repo, str) or not re.fullmatch(r'VoiceOfML/[A-Za-z0-9._-]+', repo)
+            or repo.rsplit('/', 1)[-1] in {'.', '..'}
+            or not isinstance(path, str) or not path or path.startswith('/')
+            or any(part in {'', '.', '..'} for part in path.split('/'))
+            or not _safe_dataset_path_chars(path) or not path.lower().endswith(('.pdf', '.djvu'))):
+        raise ValueError('invalid pinned dataset primary identity')
+
+
 def validate_dataset_primary(value, source_key, source_sha256):
     """A bounded immutable upstream original, never a bucket object reference."""
-    import unicodedata
     if (not isinstance(value, dict) or set(value) != {
             'kind', 'repo', 'path', 'revision', 'sha256', 'bytes', 'role'}
             or value.get('kind') != 'dataset-source' or value.get('role') != 'runtime'):
         raise ValueError('invalid dataset primary')
     repo, path = value.get('repo'), value.get('path')
-    if (not isinstance(repo, str) or not re.fullmatch(r'VoiceOfML/[A-Za-z0-9._-]+', repo)
-            or repo.rsplit('/', 1)[-1] in {'.', '..'}
-            or not isinstance(path, str) or not path or path.startswith('/')
-            or any(part in {'', '.', '..'} for part in path.split('/'))
-            or any(char in path for char in ('\\', '%', '?', '#'))
-            or any(ord(char) < 32 or ord(char) == 127 for char in path)
-            or any(unicodedata.category(char) == 'Cs' for char in path)
-            or not path.lower().endswith(('.pdf', '.djvu'))
-            or not isinstance(value.get('revision'), str)
+    _validate_dataset_location(repo, path)
+    if (not isinstance(value.get('revision'), str)
             or not re.fullmatch(r'[0-9a-f]{40}', value['revision'])
             or type(value.get('bytes')) is not int or not 1 <= value['bytes'] <= 512 * 1024 * 1024
             or source_key != repo + '\0' + path
@@ -156,6 +171,19 @@ def partition_for(manifest, page):
     return partitions[index]
 
 
+def _validate_text_partition_coverage(partitions, count, *, search=False):
+    cursor = 1
+    for partition in partitions:
+        if (type(partition["start"]) is not int or type(partition["end"]) is not int
+                or partition["start"] != cursor or not cursor <= partition["end"] <= count
+                or (search and partition["end"] - partition["start"] >= SEARCH_PARTITION_PAGES)):
+            raise ValueError("invalid search partition coverage" if search else "noncontiguous text partitions")
+        resource(partition["resource"])
+        cursor = partition["end"] + 1
+    if cursor != count + 1:
+        raise ValueError("incomplete search partition coverage" if search else "incomplete text partition coverage")
+
+
 def validate_text_manifest(manifest):
     if (manifest.get("version") != 1 or manifest.get("kind") != "pdf-text-layer-index"
             or manifest.get("complete") is not True or manifest.get("revision") not in {"raw", "effective"}):
@@ -165,40 +193,18 @@ def validate_text_manifest(manifest):
     count = manifest.get("page_count")
     if type(count) is not int or count < 1:
         raise ValueError("invalid text layer page count")
-    cursor = 1
-    for partition in manifest["partitions"]:
-        if (type(partition["start"]) is not int or type(partition["end"]) is not int
-                or partition["start"] != cursor or not cursor <= partition["end"] <= count):
-            raise ValueError("noncontiguous text partitions")
-        resource(partition["resource"])
-        cursor = partition["end"] + 1
-    if cursor != count + 1:
-        raise ValueError("incomplete text partition coverage")
+    _validate_text_partition_coverage(manifest["partitions"], count)
     resource(manifest["review"])
     if manifest.get("book_text"):
         resource(manifest["book_text"])
     if "search_partitions" in manifest:
-        cursor = 1
-        for part in manifest["search_partitions"]:
-            if (type(part["start"]) is not int or type(part["end"]) is not int
-                    or part["start"] != cursor or not cursor <= part["end"] <= count
-                    or part["end"] - part["start"] >= SEARCH_PARTITION_PAGES):
-                raise ValueError("invalid search partition coverage")
-            resource(part["resource"])
-            cursor = part["end"] + 1
-        if cursor != count + 1:
-            raise ValueError("incomplete search partition coverage")
+        _validate_text_partition_coverage(manifest["search_partitions"], count, search=True)
     if manifest.get("parent"):
         resource(manifest["parent"])
     return manifest
 
 
-def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_search=True):
-    if not layers or [p["page"] for p in layers] != list(range(1, len(layers) + 1)):
-        raise ValueError("text layers must cover every page")
-    if len(raw_pages) != len(layers):
-        raise ValueError("raw page coverage mismatch")
-    source = layers[0]["source_sha256"]
+def _store_text_pages(layers, raw_pages, root, bundle, source):
     entries, tasks = [], []
     for layer, page in zip(layers, raw_pages):
         text.validate(layer)
@@ -219,10 +225,25 @@ def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_s
         task = text.review_task(layer, ref, evidence)
         if task:
             tasks.append(task)
-    generation = text.digest([p["generation"] for p in entries])
-    corrected = any(layer["revision"] == "accepted" for layer in layers)
-    revision = "effective" if corrected else "raw"
-    quality = "partially-reviewed" if corrected else "unreviewed"
+    return entries, tasks
+
+
+def _text_index_state(layers):
+    if any(layer["revision"] == "accepted" for layer in layers):
+        return "effective", "partially-reviewed"
+    return "raw", "unreviewed"
+
+
+def _search_page(layer):
+    return {"page": layer["page"], "text": layer["text"], "text_generation": layer["generation"]}
+
+
+def _text_spans(layer):
+    return [{"start": region["start"], "end": region["end"], "box": region["box"],
+             "region_id": region["id"], "precision": region["mapping_precision"]} for region in layer["regions"]]
+
+
+def _store_search_partitions(layers, root, bundle, source, generation):
     search_partitions, chunk, chunk_bytes = [], [], 0
 
     def flush_search():
@@ -233,8 +254,8 @@ def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_s
                       "start": start, "end": end, "pages": chunk}, compressed=True)
         search_partitions.append({"start": start, "end": end, "resource": ref})
 
-    for layer in layers if include_search else []:
-        page = {"page": layer["page"], "text": layer["text"], "text_generation": layer["generation"]}
+    for layer in layers:
+        page = _search_page(layer)
         size = len(json.dumps(page, ensure_ascii=False).encode("utf-8"))
         if chunk and (len(chunk) >= SEARCH_PARTITION_PAGES or chunk_bytes + size > SEARCH_PARTITION_BYTES):
             flush_search()
@@ -243,21 +264,22 @@ def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_s
         chunk_bytes += size
     if chunk:
         flush_search()
-    book_text = stored(bundle / root / "text" / "book-text.json.gz", bundle,
-                       {"version": 2, "kind": "pdf-book-text", "complete": True,
-                        "source_sha256": source, "page_count": len(layers),
-                        "generation": generation, "revision": revision, "quality": quality,
-                        "offset_unit": "unicode-codepoint",
-                        "pages": [{"page": p["page"], "text": p["text"],
-                                    "text_generation": p["generation"], "quality": p["quality"],
-                                    "layout": {"version": "text-layer-v1", "offset_unit": "unicode-codepoint",
-                                               "writing_mode": "auto", "mapping_precision": "block"},
-                                   "text_spans": [{"start": r["start"], "end": r["end"], "box": r["box"],
-                                                   "region_id": r["id"], "precision": r["mapping_precision"]}
-                                                  for r in p["regions"]]} for p in layers]}, compressed=True)
-    review = stored(bundle / root / "text-review-manifest.json", bundle,
-                    {"version": 1, "kind": "pdf-text-review", "source_sha256": source,
-                     "generation": generation, "tasks": tasks}, role="review")
+    return search_partitions
+
+
+def _store_book_text(layers, root, bundle, source, generation, revision, quality):
+    return stored(bundle / root / "text" / "book-text.json.gz", bundle,
+                  {"version": 2, "kind": "pdf-book-text", "complete": True,
+                   "source_sha256": source, "page_count": len(layers),
+                   "generation": generation, "revision": revision, "quality": quality,
+                   "offset_unit": "unicode-codepoint",
+                   "pages": [{**_search_page(p), "quality": p["quality"],
+                              "layout": {"version": "text-layer-v1", "offset_unit": "unicode-codepoint",
+                                         "writing_mode": "auto", "mapping_precision": "block"},
+                              "text_spans": _text_spans(p)} for p in layers]}, compressed=True)
+
+
+def _store_text_partitions(entries, root, bundle, source, generation):
     partitions = []
     for offset in range(0, len(entries), PARTITION_SIZE):
         chunk = entries[offset:offset + PARTITION_SIZE]
@@ -266,6 +288,24 @@ def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_s
                      {"version": 1, "kind": "pdf-text-partition", "source_sha256": source,
                       "generation": generation, "start": start, "end": end, "pages": chunk})
         partitions.append({"start": start, "end": end, "resource": ref})
+    return partitions
+
+
+def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_search=True):
+    if not layers or [p["page"] for p in layers] != list(range(1, len(layers) + 1)):
+        raise ValueError("text layers must cover every page")
+    if len(raw_pages) != len(layers):
+        raise ValueError("raw page coverage mismatch")
+    source = layers[0]["source_sha256"]
+    entries, tasks = _store_text_pages(layers, raw_pages, root, bundle, source)
+    generation = text.digest([p["generation"] for p in entries])
+    revision, quality = _text_index_state(layers)
+    search_partitions = _store_search_partitions(layers if include_search else [], root, bundle, source, generation)
+    book_text = _store_book_text(layers, root, bundle, source, generation, revision, quality)
+    review = stored(bundle / root / "text-review-manifest.json", bundle,
+                    {"version": 1, "kind": "pdf-text-review", "source_sha256": source,
+                     "generation": generation, "tasks": tasks}, role="review")
+    partitions = _store_text_partitions(entries, root, bundle, source, generation)
     manifest = {"version": 1, "kind": "pdf-text-layer-index", "complete": True,
                 "source_sha256": source, "generation": generation, "page_count": len(layers),
                 "revision": revision, "quality": quality, "offset_unit": "unicode-codepoint",
@@ -278,73 +318,105 @@ def build_text_bundle(layers, raw_pages, root, bundle, *, parent=None, include_s
     return stored(bundle / root / "text-layer-manifest.json", bundle, manifest)
 
 
-def verify_text_bundle(ref, read, source_sha256, page_count, *, verify_evidence=False, page_geometries=None,
-                       read_workers=1, verified_layers=None):
-    manifest = validate_text_manifest(decode(verified_read(ref, read)))
-    if manifest["source_sha256"] != source_sha256 or manifest["page_count"] != page_count:
-        raise ValueError("text layer index source mismatch")
-    generations = []
-    layers = [] if verified_layers is None else verified_layers
-    if len(layers):
-        raise ValueError('verified text page storage must be empty')
-    page_resources = {}
+def _read_text_partition(partition, manifest, read, source_sha256):
+    data = decode(verified_read(partition["resource"], read))
+    if (data.get("version") != 1 or data.get("kind") != "pdf-text-partition"
+            or data.get("source_sha256") != source_sha256 or data.get("generation") != manifest["generation"]
+            or data.get("start") != partition["start"] or data.get("end") != partition["end"]
+            or [p["page"] for p in data["pages"]] != list(range(partition["start"], partition["end"] + 1))):
+        raise ValueError("invalid text partition identity")
+    return data
+
+
+def _validate_text_page(entry, payload, source_sha256):
+    layer = text.validate(payload)
+    if (layer["page"] != entry["page"] or layer["source_sha256"] != source_sha256
+            or layer["generation"] != entry["generation"] or layer["page_identity"] != entry["page_identity"]
+            or layer["processing"] != entry["processing"] or layer["quality"] != entry["quality"]):
+        raise ValueError("text page identity mismatch")
+    raw_ref = layer["provenance"].get("raw_resource")
+    if entry.get("raw_resource") != raw_ref:
+        raise ValueError("raw page provenance missing from text partition")
+    if raw_ref:
+        resource(raw_ref)
+    return layer
+
+
+def _validate_text_geometry(layer, page_geometries):
+    geometry = page_geometries[layer["page"] - 1]
+    aspect = layer["geometry"]["width"] / layer["geometry"]["height"]
+    if abs(aspect / (geometry["width"] / geometry["height"]) - 1) > .01:
+        raise ValueError("text layer/PDF page geometry mismatch")
+
+
+def _verify_text_pages(manifest, read, source_sha256, layers, page_geometries, read_workers):
+    generations, page_resources = [], {}
     for partition in manifest["partitions"]:
-        data = decode(verified_read(partition["resource"], read))
-        if (data.get("version") != 1 or data.get("kind") != "pdf-text-partition"
-                or data.get("source_sha256") != source_sha256 or data.get("generation") != manifest["generation"]
-                or data.get("start") != partition["start"] or data.get("end") != partition["end"]
-                or [p["page"] for p in data["pages"]] != list(range(partition["start"], partition["end"] + 1))):
-            raise ValueError("invalid text partition identity")
+        data = _read_text_partition(partition, manifest, read, source_sha256)
         loaded = shared.ordered_reads(lambda entry: decode(verified_read(entry["resource"], read)),
                                       data["pages"], read_workers)
         for entry, payload in zip(data["pages"], loaded):
-            layer = text.validate(payload)
-            if (layer["page"] != entry["page"] or layer["source_sha256"] != source_sha256
-                    or layer["generation"] != entry["generation"] or layer["page_identity"] != entry["page_identity"]
-                    or layer["processing"] != entry["processing"] or layer["quality"] != entry["quality"]):
-                raise ValueError("text page identity mismatch")
-            raw_ref = layer["provenance"].get("raw_resource")
-            if entry.get("raw_resource") != raw_ref:
-                raise ValueError("raw page provenance missing from text partition")
-            if raw_ref:
-                resource(raw_ref)
+            layer = _validate_text_page(entry, payload, source_sha256)
             generations.append(layer["generation"])
+            # Keep the caller's verified_layers append before the geometry check.
             layers.append(layer)
             page_resources[layer["page"]] = entry["resource"]
             if page_geometries is not None:
-                geometry = page_geometries[layer["page"] - 1]
-                aspect = layer["geometry"]["width"] / layer["geometry"]["height"]
-                if abs(aspect / (geometry["width"] / geometry["height"]) - 1) > .01:
-                    raise ValueError("text layer/PDF page geometry mismatch")
+                _validate_text_geometry(layer, page_geometries)
     if text.digest(generations) != manifest["generation"]:
         raise ValueError("text index generation mismatch")
+    return page_resources
+
+
+def _verify_search_partitions(manifest, read, source_sha256, layers):
     for part in manifest.get("search_partitions", []):
         data = decode(verified_read(part["resource"], read))
-        expected = [{"page": p["page"], "text": p["text"], "text_generation": p["generation"]}
-                    for p in layers[part["start"] - 1:part["end"]]]
+        expected = [_search_page(p) for p in layers[part["start"] - 1:part["end"]]]
         if (data.get("version") != 1 or data.get("kind") != "pdf-search-text-partition"
                 or data.get("source_sha256") != source_sha256 or data.get("generation") != manifest["generation"]
                 or data.get("offset_unit") != "unicode-codepoint" or data.get("start") != part["start"]
                 or data.get("end") != part["end"] or data.get("pages") != expected):
             raise ValueError("search partition differs from effective page text")
-    corrected = any(p["revision"] == "accepted" for p in layers)
-    if (manifest["revision"] != ("effective" if corrected else "raw")
-            or manifest["quality"] != ("partially-reviewed" if corrected else "unreviewed")):
-        raise ValueError("text index quality claim mismatch")
-    if manifest.get("book_text"):
-        index = decode(verified_read(manifest["book_text"], read))
-        if (index.get("kind") != "pdf-book-text" or index.get("version") != 2
-                or index.get("complete") is not True or index.get("source_sha256") != source_sha256
-                or index.get("generation") != manifest["generation"]
-                or index.get("page_count") != page_count or index.get("revision") != manifest["revision"]
-                or [p.get("page") for p in index.get("pages", [])] != list(range(1, page_count + 1))
-                or any(p["text"] != layer["text"] or p["text_generation"] != layer["generation"]
-                       or p["quality"] != layer["quality"] or p["text_spans"] != [
-                           {"start": r["start"], "end": r["end"], "box": r["box"],
-                            "region_id": r["id"], "precision": r["mapping_precision"]} for r in layer["regions"]]
-                       for p, layer in zip(index["pages"], layers))):
-            raise ValueError("search index differs from effective page text")
-        del index
+
+
+def _book_page_differs(page, layer):
+    return (page["text"] != layer["text"] or page["text_generation"] != layer["generation"]
+            or page["quality"] != layer["quality"] or page["text_spans"] != _text_spans(layer))
+
+
+def _verify_book_text(manifest, read, source_sha256, page_count, layers):
+    index = decode(verified_read(manifest["book_text"], read))
+    if (index.get("kind") != "pdf-book-text" or index.get("version") != 2
+            or index.get("complete") is not True or index.get("source_sha256") != source_sha256
+            or index.get("generation") != manifest["generation"]
+            or index.get("page_count") != page_count or index.get("revision") != manifest["revision"]
+            or [p.get("page") for p in index.get("pages", [])] != list(range(1, page_count + 1))
+            or any(_book_page_differs(p, layer) for p, layer in zip(index["pages"], layers))):
+        raise ValueError("search index differs from effective page text")
+
+
+def _validate_review_task_identity(task, layers, ids):
+    number = task.get('page')
+    layer = layers[number - 1] if type(number) is int and 1 <= number <= len(layers) else None
+    if (not layer or task.get("base_generation") != layer["generation"]
+            or task.get("raw_sha256") != layer["raw_sha256"]
+            or task.get("page_identity") != layer["page_identity"]
+            or task.get("id") in ids or text.digest({k: v for k, v in task.items() if k != "id"}) != task.get("id")):
+        raise ValueError("invalid review task identity")
+    return layer
+
+
+def _verify_review_references(task, page_resources, read, verify_evidence):
+    resource(task["text_layer"])
+    if task["text_layer"] != page_resources[task["page"]]:
+        raise ValueError("review task references a different text page")
+    for evidence in task["evidence"]:
+        resource(evidence)
+        if verify_evidence:
+            verified_read(evidence, read)
+
+
+def _verify_review(manifest, read, source_sha256, layers, page_resources, verify_evidence):
     review = decode(verified_read(manifest["review"], read))
     if (review.get("kind") != "pdf-text-review" or review.get("version") != 1
             or review.get("source_sha256") != source_sha256 or review.get("generation") != manifest["generation"]
@@ -352,24 +424,30 @@ def verify_text_bundle(ref, read, source_sha256, page_count, *, verify_evidence=
         raise ValueError("invalid review manifest")
     ids = set()
     for task in review["tasks"]:
-        number = task.get('page')
-        layer = layers[number - 1] if type(number) is int and 1 <= number <= len(layers) else None
-        if (not layer or task.get("base_generation") != layer["generation"]
-                or task.get("raw_sha256") != layer["raw_sha256"]
-                or task.get("page_identity") != layer["page_identity"]
-                or task.get("id") in ids or text.digest({k: v for k, v in task.items() if k != "id"}) != task.get("id")):
-            raise ValueError("invalid review task identity")
+        layer = _validate_review_task_identity(task, layers, ids)
         if (task.get("source_sha256") != source_sha256 or task.get("issues") != layer["review_flags"]
                 or task.get("region_ids") != [r["id"] for r in layer["regions"]]):
             raise ValueError("review task scope mismatch")
         ids.add(task["id"])
-        resource(task["text_layer"])
-        if task["text_layer"] != page_resources[task["page"]]:
-            raise ValueError("review task references a different text page")
-        for evidence in task["evidence"]:
-            resource(evidence)
-            if verify_evidence:
-                verified_read(evidence, read)
+        _verify_review_references(task, page_resources, read, verify_evidence)
+
+
+def verify_text_bundle(ref, read, source_sha256, page_count, *, verify_evidence=False, page_geometries=None,
+                       read_workers=1, verified_layers=None):
+    manifest = validate_text_manifest(decode(verified_read(ref, read)))
+    if manifest["source_sha256"] != source_sha256 or manifest["page_count"] != page_count:
+        raise ValueError("text layer index source mismatch")
+    layers = [] if verified_layers is None else verified_layers
+    if len(layers):
+        raise ValueError('verified text page storage must be empty')
+    page_resources = _verify_text_pages(manifest, read, source_sha256, layers, page_geometries, read_workers)
+    _verify_search_partitions(manifest, read, source_sha256, layers)
+    revision, quality = _text_index_state(layers)
+    if manifest["revision"] != revision or manifest["quality"] != quality:
+        raise ValueError("text index quality claim mismatch")
+    if manifest.get("book_text"):
+        _verify_book_text(manifest, read, source_sha256, page_count, layers)
+    _verify_review(manifest, read, source_sha256, layers, page_resources, verify_evidence)
     return manifest
 
 
@@ -429,6 +507,66 @@ def generate_previews(spec, read, bundle, *, start=1, end=None, dpi=150, max_pix
     return {**spec, 'previews': [], 'require_complete_preview': False}
 
 
+def _validate_djvu_source_identity(primary, source_sha256, *, page_count=0):
+    # For bucket manifests, the page ceiling is part of the source identity check.
+    if primary.get('kind') != 'dataset-source' and (
+            primary["bucket"] != shared.PDF_PAGES_BUCKET
+            or primary["sha256"] != source_sha256
+            or primary["bytes"] > 512 * 1024 * 1024 or page_count > 10000
+            or not primary["path"].startswith(f"objects/{source_sha256[:2]}/{source_sha256}/")):
+        raise ValueError("DjVu primary/source identity mismatch")
+
+
+def _validate_reading_primary(manifest, count):
+    primary = primary_resource(manifest["primary"]["resource"], manifest["source_key"], manifest["source_sha256"])
+    if primary_kind(primary) != manifest["primary"]["kind"]:
+        raise ValueError("invalid primary reading document")
+    if manifest["primary"]["kind"] == "djvu":
+        _validate_djvu_source_identity(primary, manifest["source_sha256"], page_count=count)
+        if count > 10000:
+            raise ValueError('DjVu primary exceeds browser resource limits')
+
+
+def _valid_preview_range(start, end, previous, count):
+    return (type(start) is int and type(end) is int and previous < start <= end <= count
+            and (start - 1) % PARTITION_SIZE == 0 and end == min(count, start + PARTITION_SIZE - 1))
+
+
+def _validate_preview_partitions(preview, count):
+    previous = 0
+    covered = 0
+    for partition in preview["partitions"]:
+        start, end = partition["start"], partition["end"]
+        if not _valid_preview_range(start, end, previous, count) or type(partition.get("complete")) is not bool:
+            raise ValueError("invalid reading partition")
+        resource(partition["resource"])
+        if preview["complete"] and (start != previous + 1 or not partition["complete"]):
+            raise ValueError("incomplete advertised preview")
+        previous = end
+        covered += end - start + 1
+    if preview["complete"] and (covered != count or preview["ready_pages"] != count):
+        raise ValueError("incomplete advertised preview")
+
+
+def _validate_preview_state(preview, count):
+    if (preview.get("page_count") != count or type(preview.get("complete")) is not bool
+            or type(preview.get("ready_pages")) is not int or not 0 <= preview["ready_pages"] <= count):
+        raise ValueError("invalid preview state")
+    _validate_preview_partitions(preview, count)
+
+
+def _validate_reading_components(manifest, preview):
+    skipped = preview.get('status') == 'skipped'
+    if 'status' in preview and not skipped:
+        raise ValueError('invalid preview policy')
+    if skipped and (preview['complete'] or preview['ready_pages'] or preview['partitions']):
+        raise ValueError('a direct document cannot have skipped preview images')
+    expected = {"document": "ready", "preview": "skipped" if skipped else "ready" if preview["complete"] else "pending",
+                "text": "ready" if manifest.get("text_layer") else "pending", "searchable_pdf": "skipped"}
+    if any(manifest["components"].get(k) != v for k, v in expected.items()):
+        raise ValueError("invalid reading component state")
+
+
 def validate_reading_manifest(manifest):
     if (manifest.get("version") != 3 or manifest.get("kind") != "pdf-reading"
             or not isinstance(manifest.get("source_key"), str) or not manifest["source_key"]
@@ -441,47 +579,12 @@ def validate_reading_manifest(manifest):
     if type(count) is not int or count < 1:
         raise ValueError("invalid reading page count")
     resource(manifest["page_map"])
-    primary = primary_resource(manifest["primary"]["resource"], manifest["source_key"], manifest["source_sha256"])
-    if primary_kind(primary) != manifest["primary"]["kind"]:
-        raise ValueError("invalid primary reading document")
-    if manifest["primary"]["kind"] == "djvu" and primary.get('kind') != 'dataset-source' and (
-            primary["bucket"] != shared.PDF_PAGES_BUCKET
-            or primary["sha256"] != manifest["source_sha256"]
-            or primary["bytes"] > 512 * 1024 * 1024 or count > 10000
-            or not primary["path"].startswith(f"objects/{manifest['source_sha256'][:2]}/{manifest['source_sha256']}/")):
-        raise ValueError("DjVu primary/source identity mismatch")
-    if manifest['primary']['kind'] == 'djvu' and count > 10000:
-        raise ValueError('DjVu primary exceeds browser resource limits')
+    _validate_reading_primary(manifest, count)
     preview = manifest["preview"]
-    if (preview.get("page_count") != count or type(preview.get("complete")) is not bool
-            or type(preview.get("ready_pages")) is not int or not 0 <= preview["ready_pages"] <= count):
-        raise ValueError("invalid preview state")
-    previous = 0
-    covered = 0
-    for partition in preview["partitions"]:
-        start, end = partition["start"], partition["end"]
-        if (type(start) is not int or type(end) is not int or not previous < start <= end <= count
-                or (start - 1) % PARTITION_SIZE or end != min(count, start + PARTITION_SIZE - 1)
-                or type(partition.get("complete")) is not bool):
-            raise ValueError("invalid reading partition")
-        resource(partition["resource"])
-        if preview["complete"] and (start != previous + 1 or not partition["complete"]):
-            raise ValueError("incomplete advertised preview")
-        previous = end
-        covered += end - start + 1
-    if preview["complete"] and (covered != count or preview["ready_pages"] != count):
-        raise ValueError("incomplete advertised preview")
+    _validate_preview_state(preview, count)
     if manifest.get("text_layer"):
         resource(manifest["text_layer"])
-    skipped = preview.get('status') == 'skipped'
-    if 'status' in preview and not skipped:
-        raise ValueError('invalid preview policy')
-    if skipped and (preview['complete'] or preview['ready_pages'] or preview['partitions']):
-        raise ValueError('a direct document cannot have skipped preview images')
-    expected = {"document": "ready", "preview": "skipped" if skipped else "ready" if preview["complete"] else "pending",
-                "text": "ready" if manifest.get("text_layer") else "pending", "searchable_pdf": "skipped"}
-    if any(manifest["components"].get(k) != v for k, v in expected.items()):
-        raise ValueError("invalid reading component state")
+    _validate_reading_components(manifest, preview)
     return manifest
 
 
@@ -493,11 +596,8 @@ def build_reading(spec, read, bundle):
         kind = primary_kind(primary)
     except ValueError:
         raise ValueError("primary must be a reading-bucket PDF or native DjVu") from None
-    if kind == 'djvu' and primary.get('kind') != 'dataset-source' and (primary['bucket'] != shared.PDF_PAGES_BUCKET
-                           or primary['sha256'] != source
-                           or primary['bytes'] > 512 * 1024 * 1024
-                           or not primary['path'].startswith(f'objects/{source[:2]}/{source}/')):
-        raise ValueError('DjVu primary/source identity mismatch')
+    if kind == 'djvu':
+        _validate_djvu_source_identity(primary, source)
     mapping = primary_page_map(verified_primary(primary, read, spec['source_key'], source), source, kind)
     count = len(mapping["pages"])
     if kind == 'djvu' and count > 10000:
@@ -531,6 +631,64 @@ def build_reading(spec, read, bundle):
     return ref, manifest
 
 
+def _validate_preview_page_coverage(pages, partition, start, end):
+    numbers = [p["page"] for p in pages]
+    if (numbers != sorted(set(numbers)) or any(type(p) is not int or not start <= p <= end for p in numbers)
+            or type(partition.get("complete")) is not bool
+            or partition["complete"] != (numbers == list(range(start, end + 1)))):
+        raise ValueError("preview partition page coverage mismatch")
+
+
+def _read_preview_partition(partition, manifest, read, source, start, end):
+    data = decode(verified_read(partition["resource"], read))
+    if (data.get("version") != 3 or data.get("kind") != "pdf-preview-partition"
+            or data.get("source_sha256") != source or data.get("page_map_sha256") != manifest["page_map"]["sha256"]
+            or data.get("start") != start or data.get("end") != end):
+        raise ValueError("preview partition identity mismatch")
+    _validate_preview_page_coverage(data["pages"], partition, start, end)
+    return data
+
+
+def _verify_preview_page(page, mapping, read):
+    geometry = mapping["pages"][page["page"] - 1]
+    if page["page_identity"] != geometry["identity"]:
+        raise ValueError("preview/PDF page identity mismatch")
+    media = resource(page["resource"])
+    if media["bucket"] == shared.PDF_OCR_INPUT_BUCKET or media["role"] != "runtime":
+        raise ValueError("invalid runtime preview")
+    if page["codec"] not in {"png", "webp", "jpeg", "svg", "jxl"}:
+        raise ValueError("unsupported preview codec")
+    if geometry["classification"] in {"bitonal-image", "unknown"} and page["codec"] != "png":
+        raise ValueError("protected page has lossy preview")
+    width, height = preview_geometry(verified_read(media, read), page["codec"])
+    if [math.ceil(width), math.ceil(height)] != [page["width"], page["height"]]:
+        raise ValueError("preview format mismatch")
+    if abs((width / height) / (geometry["width"] / geometry["height"]) - 1) > .01:
+        raise ValueError("preview geometry mismatch")
+    return page["page"]
+
+
+def _verify_preview_stream(manifest, read, source, mapping, *, read_workers, verify_historical_previews):
+    preview = manifest["preview"]
+    count = manifest["page_count"]
+    if type(preview.get("complete")) is not bool or preview.get("page_count") != count:
+        raise ValueError("invalid preview completeness")
+    seen, previous = set(), 0
+    partitions = preview["partitions"] if verify_historical_previews else []
+    for partition in partitions:
+        start, end = partition["start"], partition["end"]
+        if not _valid_preview_range(start, end, previous, count):
+            raise ValueError("invalid preview partition range")
+        previous = end
+        data = _read_preview_partition(partition, manifest, read, source, start, end)
+        seen.update(shared.ordered_reads(lambda page: _verify_preview_page(page, mapping, read),
+                                         data["pages"], read_workers))
+    if verify_historical_previews and (preview["ready_pages"] != len(seen)
+            or preview["complete"] != (seen == set(range(1, count + 1)))):
+        raise ValueError("reading stream completeness mismatch")
+    return preview, count
+
+
 def verify_reading(ref, read, *, read_workers=4, verify_historical_previews=True):
     manifest = validate_reading_manifest(decode(verified_read(ref, read)))
     source = text.sha(manifest["source_sha256"])
@@ -543,49 +701,8 @@ def verify_reading(ref, read, *, read_workers=4, verify_historical_previews=True
     mapping = decode(verified_read(manifest["page_map"], read))
     if mapping != expected or len(mapping["pages"]) != manifest["page_count"]:
         raise ValueError("reading page map differs from primary document")
-    preview = manifest["preview"]
-    count = manifest["page_count"]
-    if type(preview.get("complete")) is not bool or preview.get("page_count") != count:
-        raise ValueError("invalid preview completeness")
-    seen, previous = set(), 0
-    partitions = preview["partitions"] if verify_historical_previews else []
-    for partition in partitions:
-        start, end = partition["start"], partition["end"]
-        if (type(start) is not int or type(end) is not int or not previous < start <= end <= count
-                or (start - 1) % PARTITION_SIZE or end != min(count, start + PARTITION_SIZE - 1)):
-            raise ValueError("invalid preview partition range")
-        previous = end
-        data = decode(verified_read(partition["resource"], read))
-        if (data.get("version") != 3 or data.get("kind") != "pdf-preview-partition"
-                or data.get("source_sha256") != source or data.get("page_map_sha256") != manifest["page_map"]["sha256"]
-                or data.get("start") != start or data.get("end") != end):
-            raise ValueError("preview partition identity mismatch")
-        numbers = [p["page"] for p in data["pages"]]
-        if (numbers != sorted(set(numbers)) or any(type(p) is not int or not start <= p <= end for p in numbers)
-                or type(partition.get("complete")) is not bool
-                or partition["complete"] != (numbers == list(range(start, end + 1)))):
-            raise ValueError("preview partition page coverage mismatch")
-        def verify_preview(page):
-            geometry = mapping["pages"][page["page"] - 1]
-            if page["page_identity"] != geometry["identity"]:
-                raise ValueError("preview/PDF page identity mismatch")
-            media = resource(page["resource"])
-            if media["bucket"] == shared.PDF_OCR_INPUT_BUCKET or media["role"] != "runtime":
-                raise ValueError("invalid runtime preview")
-            if page["codec"] not in {"png", "webp", "jpeg", "svg", "jxl"}:
-                raise ValueError("unsupported preview codec")
-            if geometry["classification"] in {"bitonal-image", "unknown"} and page["codec"] != "png":
-                raise ValueError("protected page has lossy preview")
-            width, height = preview_geometry(verified_read(media, read), page["codec"])
-            if [math.ceil(width), math.ceil(height)] != [page["width"], page["height"]]:
-                raise ValueError("preview format mismatch")
-            if abs((width / height) / (geometry["width"] / geometry["height"]) - 1) > .01:
-                raise ValueError("preview geometry mismatch")
-            return page["page"]
-        seen.update(shared.ordered_reads(verify_preview, data["pages"], read_workers))
-    if verify_historical_previews and (preview["ready_pages"] != len(seen)
-            or preview["complete"] != (seen == set(range(1, count + 1)))):
-        raise ValueError("reading stream completeness mismatch")
+    preview, count = _verify_preview_stream(manifest, read, source, mapping, read_workers=read_workers,
+                                           verify_historical_previews=verify_historical_previews)
     if manifest.get("text_layer"):
         verify_text_bundle(manifest["text_layer"], read, source, count, page_geometries=mapping["pages"],
                            read_workers=read_workers)

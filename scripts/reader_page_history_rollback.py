@@ -27,8 +27,7 @@ def _generation(ref):
     return match[1]
 
 
-def _selection(store, requested_ref, require_alias):
-    generation = _generation(requested_ref)
+def _load_retirement_state(store):
     try:
         state = json.loads(store.read_bytes(publication.ASSETS, inventory.RETIREMENT))
     except FileNotFoundError:
@@ -39,14 +38,52 @@ def _selection(store, requested_ref, require_alias):
             or any(not isinstance(path, str) for path in state['retired_paths'])
             or not isinstance(state.get('rollback_replacements', {}), dict)):
         raise ValueError('invalid retirement state')
-    retired = set(state['retired_paths'])
-    aliases = state.get('rollback_replacements', {})
+    return state
+
+
+def _validate_aliases(aliases):
     for original, ref in aliases.items():
         publication.text.sha(original)
         _generation(ref)
+
+
+def _alias_owners(aliases, ref):
+    return [original for original, candidate in aliases.items()
+            if (candidate['bucket'], candidate['path']) == (ref['bucket'], ref['path'])]
+
+
+def _replacement_owner(aliases, requested_ref, standard):
+    # Also accept an already-resolved PDF or CHM replacement, but only the
+    # exact reference recorded by one original generation.
+    owners = _alias_owners(aliases, requested_ref)
+    if owners:
+        if len(owners) != 1 or aliases[owners[0]] != requested_ref:
+            raise ValueError('ambiguous or conflicting rollback alias reference')
+        return owners[0]
+    if not standard:
+        raise ValueError('replacement catalog requires a rollback alias')
+    return None
+
+
+def _validate_target(resolved, target, retired, aliases):
+    resolved_generation = _generation(resolved)
+    owners = _alias_owners(aliases, resolved)
+    if owners != [target]:
+        raise ValueError('ambiguous rollback alias target')
+    if (resolved['path'] in retired or resolved_generation == target
+            or resolved_generation in aliases):
+        raise ValueError('retired, cyclic or multi-hop rollback alias target')
+    if inventory.GENERATIONS + target + '/catalog.json' not in retired:
+        raise ValueError('rollback alias original is not retired')
+
+
+def _selection(store, requested_ref, require_alias):
+    generation = _generation(requested_ref)
+    state = _load_retirement_state(store)
+    retired = set(state['retired_paths'])
+    aliases = state.get('rollback_replacements', {})
+    _validate_aliases(aliases)
     standard = requested_ref['path'] == inventory.GENERATIONS + generation + '/catalog.json'
-    target = None
-    resolved = requested_ref
     if standard and requested_ref['path'] in retired:
         if generation in aliases:
             target, resolved = generation, aliases[generation]
@@ -55,28 +92,22 @@ def _selection(store, requested_ref, require_alias):
         else:
             return copy.deepcopy(requested_ref), None
     else:
-        # Also accept an already-resolved PDF or CHM replacement, but only the
-        # exact reference recorded by one original generation.
-        owners = [original for original, ref in aliases.items()
-                  if (ref['bucket'], ref['path']) == (requested_ref['bucket'], requested_ref['path'])]
-        if owners:
-            if len(owners) != 1 or aliases[owners[0]] != requested_ref:
-                raise ValueError('ambiguous or conflicting rollback alias reference')
-            target = owners[0]
-        elif not standard:
-            raise ValueError('replacement catalog requires a rollback alias')
+        target = _replacement_owner(aliases, requested_ref, standard)
+        resolved = requested_ref
     if target is not None:
-        resolved_generation = _generation(resolved)
-        owners = [original for original, ref in aliases.items()
-                  if (ref['bucket'], ref['path']) == (resolved['bucket'], resolved['path'])]
-        if owners != [target]:
-            raise ValueError('ambiguous rollback alias target')
-        if (resolved['path'] in retired or resolved_generation == target
-                or resolved_generation in aliases):
-            raise ValueError('retired, cyclic or multi-hop rollback alias target')
-        if inventory.GENERATIONS + target + '/catalog.json' not in retired:
-            raise ValueError('rollback alias original is not retired')
+        _validate_target(resolved, target, retired, aliases)
     return copy.deepcopy(resolved), target
+
+
+def _validate_mapping(mapping, catalog, base):
+    mapping = redirects.validated({redirects.FIELD: mapping})
+    if any(part in {'.', '..'} for pair in mapping.items()
+           for path in pair for part in path.split('/')):
+        raise ValueError('dot segments are unsupported in PDF mapping paths')
+    roots = sorted({old.rsplit('/', 1)[0] for old in mapping})
+    for label, value in (('catalog', catalog), ('pinned base', base)):
+        if next(inventory._selected(value, roots), None) is not None:
+            raise ValueError('selected old PDF bundle remains in rollback ' + label)
 
 
 def _validate(store, ref, target, mapping):
@@ -92,14 +123,7 @@ def _validate(store, ref, target, mapping):
         raise ValueError('rollback catalog requires its own pinned base')
     base = publication.pinned_base(store, catalog, None)
     if mapping is not None:
-        mapping = redirects.validated({redirects.FIELD: mapping})
-        if any(part in {'.', '..'} for pair in mapping.items()
-               for path in pair for part in path.split('/')):
-            raise ValueError('dot segments are unsupported in PDF mapping paths')
-        roots = sorted({old.rsplit('/', 1)[0] for old in mapping})
-        for label, value in (('catalog', catalog), ('pinned base', base)):
-            if next(inventory._selected(value, roots), None) is not None:
-                raise ValueError('selected old PDF bundle remains in rollback ' + label)
+        _validate_mapping(mapping, catalog, base)
     return catalog
 
 

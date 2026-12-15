@@ -30,12 +30,7 @@ def _read_json_file(path: Path):
     return json.loads(path.read_bytes())
 
 
-def _validate_corpus(value, revisions):
-    if (not isinstance(value, dict) or value.get("v") != 2
-            or not isinstance(value.get("rp"), list) or not isinstance(value.get("fd"), list)
-            or not isinstance(value.get("rc"), list) or not value["rc"]):
-        raise ValueError("expected a nonempty v2 compact search corpus")
-    repos, folders, rows = value["rp"], value["fd"], value["rc"]
+def _validate_revisions(repos, revisions):
     if (not repos or any(not isinstance(repo, str)
                          or not re.fullmatch(r"VoiceOfML/[A-Za-z0-9._-]+", repo) for repo in repos)
             or len(set(repos)) != len(repos) or not isinstance(revisions, dict)
@@ -43,27 +38,43 @@ def _validate_corpus(value, revisions):
             or any(not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
                    for revision in revisions.values())):
         raise ValueError("source revisions must exactly cover unique corpus repositories")
+
+
+def _validate_row(row, repos, folders):
+    if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int
+            or not 0 <= row[0] < len(repos) or not isinstance(row[1], str)
+            or not isinstance(row[2], str) or type(row[3]) is not int
+            or not 0 <= row[3] < len(folders) or type(row[5]) is not int
+            or row[5] not in (0, 1)):
+        raise ValueError("invalid compact search record")
+
+
+def _validate_corpus(value, revisions):
+    if (not isinstance(value, dict) or value.get("v") != 2
+            or not isinstance(value.get("rp"), list) or not isinstance(value.get("fd"), list)
+            or not isinstance(value.get("rc"), list) or not value["rc"]):
+        raise ValueError("expected a nonempty v2 compact search corpus")
+    repos, folders, rows = value["rp"], value["fd"], value["rc"]
+    _validate_revisions(repos, revisions)
     if any(not isinstance(folder, list) or any(not isinstance(part, str) for part in folder)
            for folder in folders):
         raise ValueError("invalid corpus folder dictionary")
     for row in rows:
-        if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int
-                or not 0 <= row[0] < len(repos) or not isinstance(row[1], str)
-                or not isinstance(row[2], str) or type(row[3]) is not int
-                or not 0 <= row[3] < len(folders) or type(row[5]) is not int
-                or row[5] not in (0, 1)):
-            raise ValueError("invalid compact search record")
+        _validate_row(row, repos, folders)
     return rows
 
 
-def build_generation(source: Path, tree: Path, browser: Path, revisions: Path, output: Path) -> dict:
-    """Prepare both surfaces in a fresh directory; return a non-publishable report."""
-    inputs = [source, tree, browser, revisions]
+def _validate_output(output: Path, inputs):
     if output.exists() or output.is_symlink():
         raise ValueError("output must not already exist")
     resolved_output = output.resolve()
     if any(resolved_output == p.resolve() or resolved_output in p.resolve().parents for p in inputs):
         raise ValueError("output must not contain or overwrite an input")
+
+
+def build_generation(source: Path, tree: Path, browser: Path, revisions: Path, output: Path) -> dict:
+    """Prepare both surfaces in a fresh directory; return a non-publishable report."""
+    _validate_output(output, (source, tree, browser, revisions))
     payload = _read_json_file(source)
     source_revisions = _read_json_file(revisions)
     rows = _validate_corpus(payload, source_revisions)

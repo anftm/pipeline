@@ -46,20 +46,38 @@ def parse(raw, label):
     return value
 
 
+def _valid_current_header(state):
+    return (state.get('kind') == 'reader-maintenance-journal'
+            and state.get('version') == 1
+            and re.fullmatch(r'[0-9a-f]{32}', str(state.get('maintenance_id', ''))) is not None
+            and state.get('maintenance_id') != '0' * 32)
+
+
+def _valid_current_repositories(state):
+    repositories = state.get('repositories')
+    return (isinstance(repositories, dict) and bool(repositories)
+            and all(isinstance(record, dict) for record in repositories.values()))
+
+
+def _valid_current_callbacks(state):
+    flags = ('callback_recovery_required', 'callback_mutation_started', 'callback_committed', 'restored')
+    if any(key in state and type(state[key]) is not bool for key in flags):
+        return False
+    if state.get('callback_recovery_required') is True:
+        return False
+    if state.get('callback_mutation_started') is True and state.get('callback_committed') is not True:
+        return False
+    if state.get('restored') is True:
+        return all(record.get('restored') is True for record in state['repositories'].values())
+    return True
+
+
 def current_state(raw):
     """Reject malformed or unfinished callbacks, including later windows."""
     state = parse(raw, 'current maintenance')
-    if (state.get('kind') != 'reader-maintenance-journal' or state.get('version') != 1
-            or not re.fullmatch(r'[0-9a-f]{32}', str(state.get('maintenance_id', '')))
-            or state.get('maintenance_id') == '0' * 32
-            or not isinstance(state.get('repositories'), dict) or not state['repositories']
-            or any(not isinstance(record, dict) for record in state['repositories'].values())
-            or any(key in state and type(state[key]) is not bool for key in
-                   ('callback_recovery_required', 'callback_mutation_started', 'callback_committed', 'restored'))
-            or state.get('callback_recovery_required') is True
-            or state.get('callback_mutation_started') is True and state.get('callback_committed') is not True
-            or state.get('restored') is True and
-               any(record.get('restored') is not True for record in state['repositories'].values())):
+    if (not _valid_current_header(state)
+            or not _valid_current_repositories(state)
+            or not _valid_current_callbacks(state)):
         raise RuntimeError('current maintenance has an invalid or unfinished callback')
     return state
 
@@ -81,20 +99,38 @@ def assert_bucket_available(store):
         raise RuntimeError('CHM bucket availability is unverified')
 
 
+def _valid_restored_header(state):
+    return (state.get('kind') == 'reader-maintenance-journal'
+            and state.get('version') == 1
+            and state.get('maintenance_id') == preflight.OWNER
+            and state.get('callback_plan_sha256') == preflight.PLAN_SHA
+            and state.get('callback_handoff_stage') == 'exact-terminal-bridge'
+            and state.get('callback_committed') is True
+            and state.get('callback_recovery_required') is False
+            and state.get('restored') is True)
+
+
+def _valid_restored_repositories(state):
+    repositories = state.get('repositories')
+    return (isinstance(repositories, dict) and bool(repositories)
+            and all(isinstance(item, dict) and item.get('restored') is True
+                    for item in repositories.values()))
+
+
+def _valid_terminal_handoff(handoff):
+    return (isinstance(handoff, dict)
+            and set(handoff) == {'bucket', 'path', 'sha256'}
+            and handoff.get('bucket') == ASSETS
+            and re.fullmatch(r'[0-9a-f]{64}', str(handoff.get('sha256'))) is not None
+            and handoff.get('path') == PREFIX + handoff['sha256'] + '.json')
+
+
 def restored_state(raw):
     state = parse(raw, 'terminal maintenance')
     handoff = state.get('terminal_handoff')
-    if (state.get('kind') != 'reader-maintenance-journal' or state.get('version') != 1
-            or state.get('maintenance_id') != preflight.OWNER
-            or state.get('callback_plan_sha256') != preflight.PLAN_SHA
-            or state.get('callback_handoff_stage') != 'exact-terminal-bridge'
-            or state.get('callback_committed') is not True or state.get('callback_recovery_required') is not False
-            or state.get('restored') is not True or not isinstance(state.get('repositories'), dict)
-            or not state['repositories'] or any(not isinstance(item, dict) or item.get('restored') is not True
-                                                for item in state['repositories'].values())
-            or not isinstance(handoff, dict) or set(handoff) != {'bucket', 'path', 'sha256'}
-            or handoff.get('bucket') != ASSETS or not re.fullmatch(r'[0-9a-f]{64}', str(handoff.get('sha256')))
-            or handoff.get('path') != PREFIX + handoff['sha256'] + '.json'):
+    if (not _valid_restored_header(state)
+            or not _valid_restored_repositories(state)
+            or not _valid_terminal_handoff(handoff)):
         raise RuntimeError('CHM terminal maintenance is not restored')
     return state
 
@@ -143,20 +179,29 @@ class ReadOnlyJournal:
         raise AssertionError('GC CHM guard is read-only')
 
 
+def _valid_release_marker(marker, history_raw):
+    return (set(marker) == {'kind', 'version', 'maintenance_sha256', 'handoff_sha256'}
+            and marker.get('kind') == 'chm-gc-release'
+            and marker.get('version') == 1
+            and re.fullmatch(r'[0-9a-f]{64}', str(marker.get('maintenance_sha256'))) is not None
+            and re.fullmatch(r'[0-9a-f]{64}', str(marker.get('handoff_sha256'))) is not None
+            and sha(history_raw) == marker['maintenance_sha256'])
+
+
+def _has_required_restore_exclusions(history):
+    exclusions = history.get('terminal_restore_exclusions')
+    return (isinstance(exclusions, list)
+            and 'anftm/pipeline:.github/workflows/publish-ccrd-ocr.yml' in exclusions
+            and 'anftm/pipeline:.github/workflows/reader-publish-text.yml' in exclusions)
+
+
 def validate_gc_snapshot(marker_raw, history_raw, current_raw, evidence_raw, subset_head, final_head):
     """Validate bound terminal claims without authenticating their origin."""
     marker = parse(marker_raw, 'CHM GC release marker')
-    if (set(marker) != {'kind', 'version', 'maintenance_sha256', 'handoff_sha256'}
-            or marker.get('kind') != 'chm-gc-release' or marker.get('version') != 1
-            or not re.fullmatch(r'[0-9a-f]{64}', str(marker.get('maintenance_sha256')))
-            or not re.fullmatch(r'[0-9a-f]{64}', str(marker.get('handoff_sha256')))
-            or sha(history_raw) != marker['maintenance_sha256']):
+    if not _valid_release_marker(marker, history_raw):
         raise RuntimeError('invalid CHM GC release marker or history')
     history = restored_state(history_raw)
-    exclusions = history.get('terminal_restore_exclusions')
-    if (not isinstance(exclusions, list)
-            or 'anftm/pipeline:.github/workflows/publish-ccrd-ocr.yml' not in exclusions
-            or 'anftm/pipeline:.github/workflows/reader-publish-text.yml' not in exclusions):
+    if not _has_required_restore_exclusions(history):
         raise RuntimeError('CHM terminal restore did not exclude retired text and OCR producers')
     if history['terminal_handoff']['sha256'] != marker['handoff_sha256']:
         raise RuntimeError('CHM GC marker and maintenance handoff differ')
@@ -193,11 +238,7 @@ def verify(store, *, candidate_marker=None):
                 raise
 
 
-def _verify_once(store, *, candidate_marker=None):
-    # Archive is mandatory because a future maintenance window may replace the
-    # mutable current cursor. Exact archive SHA is linked from the GC marker.
-    marker_path = PREFIX + 'gc-release.json'
-    assert_bucket_available(store)
+def _read_release_marker(store, marker_path, candidate_marker):
     try:
         existing_marker = store.read_bytes(ASSETS, marker_path)
     except FileNotFoundError:
@@ -216,19 +257,10 @@ def _verify_once(store, *, candidate_marker=None):
             or not re.fullmatch(r'[0-9a-f]{64}', str(marker.get('maintenance_sha256')))
             or not re.fullmatch(r'[0-9a-f]{64}', str(marker.get('handoff_sha256')))):
         raise RuntimeError('invalid CHM GC release marker')
-    history_path = maintenance.DURABLE_HISTORY_PREFIX + marker['maintenance_sha256'] + '.json'
-    history_raw = store.read_bytes(ASSETS, history_path)
-    if sha(history_raw) != marker['maintenance_sha256']:
-        raise RuntimeError('CHM restored maintenance archive differs')
-    history = restored_state(history_raw)
-    if history['terminal_handoff']['sha256'] != marker['handoff_sha256']:
-        raise RuntimeError('CHM GC marker and maintenance handoff differ')
-    current_raw = store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
-    current = current_state(current_raw)
-    if current.get('maintenance_id') == preflight.OWNER:
-        restored_state(current_raw)
-        if current['terminal_handoff'] != history['terminal_handoff']:
-            raise RuntimeError('current CHM terminal handoff differs')
+    return existing_marker, marker_raw, marker
+
+
+def _verify_original_evidence(store, history):
     # The fixed progress SHA binds the original plan digest. Avoid streaming
     # its potentially huge plan bytes on every GC checkpoint/batch.
     progress_raw = store.read_bytes(ASSETS, original.PROGRESS)
@@ -240,12 +272,10 @@ def _verify_once(store, *, candidate_marker=None):
             or sha(original_maintenance) != preflight.MAINTENANCE_SHA):
         raise RuntimeError('original CHM plan or maintenance snapshot differs')
     verify_restore_scope(original_maintenance, history)
-    try:
-        store.read_bytes(ASSETS, locked.isolated.root_path(locked.IDENTITY['transaction_id']))
-    except FileNotFoundError:
-        pass
-    else:
-        raise RuntimeError('temporary CHM 20-object root still exists')
+    return progress_raw, progress
+
+
+def _bind_subset_plan(progress_raw, progress):
     rows = preflight.chm.preview.load_inventory(Path(__file__).resolve().parents[1] /
                                                 'config/chm-history-inventory-20261030.json')['targets']
     classification_raw = preflight.CLASSIFICATION.read_bytes()
@@ -261,6 +291,10 @@ def _verify_once(store, *, candidate_marker=None):
                              old_progress_raw=progress_raw)['plan']
     if journal.digest(plan) != subset.PLAN_SHA:
         raise RuntimeError('CHM subset plan differs')
+    return plan, withheld
+
+
+def _verify_deletion_journals(store, plan, withheld):
     backend = ReadOnlyJournal(store, subset.PREFIX, subset.NAME)
     if journal.digest(json.loads(backend.read('event-00000000.json'))) != subset.INITIAL_SHA:
         raise RuntimeError('CHM subset initial event differs')
@@ -272,6 +306,37 @@ def _verify_once(store, *, candidate_marker=None):
             or final_head['state']['complete'] is not True or final_head['state']['pending'] is not None
             or final_head['state']['receipt'] != [row['path'] for row in withheld]):
         raise RuntimeError('CHM deletion journal is incomplete')
+    return head, final_head
+
+
+def _verify_once(store, *, candidate_marker=None):
+    marker_path = PREFIX + 'gc-release.json'
+    assert_bucket_available(store)
+    existing_marker, marker_raw, marker = _read_release_marker(store, marker_path, candidate_marker)
+    # Archive is mandatory because a future maintenance window may replace the
+    # mutable current cursor. Exact archive SHA is linked from the GC marker.
+    history_path = maintenance.DURABLE_HISTORY_PREFIX + marker['maintenance_sha256'] + '.json'
+    history_raw = store.read_bytes(ASSETS, history_path)
+    if sha(history_raw) != marker['maintenance_sha256']:
+        raise RuntimeError('CHM restored maintenance archive differs')
+    history = restored_state(history_raw)
+    if history['terminal_handoff']['sha256'] != marker['handoff_sha256']:
+        raise RuntimeError('CHM GC marker and maintenance handoff differ')
+    current_raw = store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
+    current = current_state(current_raw)
+    if current.get('maintenance_id') == preflight.OWNER:
+        restored_state(current_raw)
+        if current['terminal_handoff'] != history['terminal_handoff']:
+            raise RuntimeError('current CHM terminal handoff differs')
+    progress_raw, progress = _verify_original_evidence(store, history)
+    try:
+        store.read_bytes(ASSETS, locked.isolated.root_path(locked.IDENTITY['transaction_id']))
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError('temporary CHM 20-object root still exists')
+    plan, withheld = _bind_subset_plan(progress_raw, progress)
+    head, final_head = _verify_deletion_journals(store, plan, withheld)
     evidence_raw = store.read_bytes(ASSETS, history['terminal_handoff']['path'])
     validate_gc_snapshot(marker_raw, history_raw, current_raw, evidence_raw, head, final_head)
     try:

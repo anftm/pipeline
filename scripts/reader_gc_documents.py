@@ -64,12 +64,16 @@ class Store(S3BucketStore):
         super().delete(bucket, paths)
 
 
-def withdrawn_sidecar(sidecar, derived):
-    """Independent formats may publish while the document namespaces stay empty."""
+def _validate_withdrawn_sidecar(sidecar):
     if sidecar.get('v') != 1 or not isinstance(sidecar.get('f'), dict):
         raise ValueError('invalid withdrawn sidecar')
     if any(not isinstance(entry, dict) for entry in sidecar['f'].values()):
         raise ValueError('invalid withdrawn sidecar entry')
+
+
+def withdrawn_sidecar(sidecar, derived):
+    """Independent formats may publish while the document namespaces stay empty."""
+    _validate_withdrawn_sidecar(sidecar)
     retained = {entry[field] for entry in derived['files'] if not reset.is_djvu(entry)
                 for field in ('new_path', 'manifest_path') if entry.get(field)}
     for ref in publication.reader_lifecycle.sidecar_references(sidecar):
@@ -78,7 +82,15 @@ def withdrawn_sidecar(sidecar, derived):
             raise ValueError('withdrawn document resource was republished: ' + ref['path'])
 
 
-def preflight(store, reset_id, client):
+def _assert_ocr_unpublished(store):
+    try:
+        store.read_bytes(CCRD, 'control/ocr-current.json')
+    except FileNotFoundError:
+        return
+    raise ValueError('OCR library is still published')
+
+
+def _withdrawal_records(store, reset_id):
     receipt_raw = store.read_bytes(reset.ASSETS, reset.RECEIPT)
     receipt = reset.decode(receipt_raw)
     if receipt.get('reset_id') != reset_id or receipt.get('status') != 'withdrawn':
@@ -87,13 +99,11 @@ def preflight(store, reset_id, client):
     ccrd_raw = store.read_bytes(CCRD, ccrd_path)
     if reset.decode(ccrd_raw).get('status') != 'withdrawn':
         raise ValueError('OCR library withdrawal is not complete')
-    try:
-        store.read_bytes(CCRD, 'control/ocr-current.json')
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError('OCR library is still published')
-    pinned = {(reset.ASSETS, reset.RECEIPT): receipt_raw, (CCRD, ccrd_path): ccrd_raw}
+    _assert_ocr_unpublished(store)
+    return receipt, receipt_raw, ccrd_path, ccrd_raw
+
+
+def _pinned_catalog_state(store, receipt, reset_id, pinned):
     raw = store.read_bytes(reset.ASSETS, reset.SIDECAR)
     pinned[reset.ASSETS, reset.SIDECAR] = raw
     sidecar = reset.decode(raw)
@@ -104,6 +114,10 @@ def preflight(store, reset_id, client):
         raise ValueError('v3 document withdrawal changed')
     baseline = publication.pinned_base(store, catalog, {})
     pinned[reset.ASSETS, publication.POINTER] = store.read_bytes(reset.ASSETS, publication.POINTER)
+    return sidecar, pointer, catalog, baseline
+
+
+def _verify_document_registries(store, pinned):
     for name in reset.REGISTRIES:
         path = 'reader-index/' + name
         raw = store.read_bytes(reset.ASSETS, path)
@@ -114,8 +128,10 @@ def preflight(store, reset_id, client):
     if any(reset.is_djvu(entry) for entry in reset.decode(derived)['files']):
         raise ValueError('DJVU derived registry was repopulated')
     pinned[reset.PAGES, reset.DERIVED] = derived
-    for projection in (baseline, sidecar):
-        withdrawn_sidecar(projection, reset.decode(derived))
+    return derived
+
+
+def _verify_deployed_surfaces(client, sidecar, baseline, derived):
     for surface, url in [('hf', 'https://voiceofml-search.hf.space/api/reader-assets'),
                          ('pages', 'https://vomebook.github.io/search/data/reader_assets.json.gz')]:
         response = client.get(url, headers={'Cache-Control': 'no-cache'})
@@ -124,6 +140,9 @@ def preflight(store, reset_id, client):
         withdrawn_sidecar(deployed, reset.decode(derived))
         if deployed['f'] not in (sidecar['f'], baseline['f']):
             raise ValueError(surface + ' has not withdrawn the document routes')
+
+
+def _verify_live_ocr_withdrawn(client):
     response = client.get('https://vomebook-search.hf.space/api/index-status',
                           headers={'Cache-Control': 'no-cache'})
     response.raise_for_status()
@@ -131,6 +150,17 @@ def preflight(store, reset_id, client):
     if (not status.get('ready') or status.get('ocr_release') is not None
             or not {'CCRD', 'CW', 'RMRB', 'PLA'} <= set(status.get('loaded_sources', []))):
         raise ValueError('live OCR library is not withdrawn')
+
+
+def preflight(store, reset_id, client):
+    receipt, receipt_raw, ccrd_path, ccrd_raw = _withdrawal_records(store, reset_id)
+    pinned = {(reset.ASSETS, reset.RECEIPT): receipt_raw, (CCRD, ccrd_path): ccrd_raw}
+    sidecar, pointer, catalog, baseline = _pinned_catalog_state(store, receipt, reset_id, pinned)
+    derived = _verify_document_registries(store, pinned)
+    for projection in (baseline, sidecar):
+        withdrawn_sidecar(projection, reset.decode(derived))
+    _verify_deployed_surfaces(client, sidecar, baseline, derived)
+    _verify_live_ocr_withdrawn(client)
     control_paths = store.list_files(CCRD, ('control/',)) | {'current.json'}
     def read_control(path):
         raw = store.read_bytes(CCRD, path)
@@ -192,36 +222,21 @@ def processing_record_target(value):
                for ref in resources)
 
 
-def recover_processing_audit(store, records, receipt, run_id):
-    """Reuse a failed scan only if S3 proves the object predates that entire run."""
-    import io
-    import zipfile
-    import httpx
-    repository = os.environ.get('GITHUB_REPOSITORY', '')
+def _validate_recovery_origin(repository, run_id):
     if repository != 'anftm/pipeline' or not re.fullmatch(r'[1-9][0-9]*', run_id):
         raise ValueError('invalid processing recovery origin')
-    headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN']}
-    base = f'https://api.github.com/repos/{repository}/actions/runs/{run_id}'
-    def get(url):
-        response = httpx.get(url, headers=headers, timeout=120, follow_redirects=True)
-        response.raise_for_status()
-        return response
+
+
+def _recovery_run_metadata(get, base, receipt):
     run = get(base).json()
     if (run.get('status') != 'completed' or run.get('path') != '.github/workflows/reader-gc-collect.yml'
             or run.get('conclusion') != 'failure'
             or run.get('display_title') != 'Reader GC ' + receipt['reset_id']):
         raise ValueError('recovery requires a completed failed collector run')
-    began = datetime.fromisoformat(run['run_started_at'].replace('Z', '+00:00'))
-    artifacts = get(base + '/artifacts').json()['artifacts']
-    matches = [a for a in artifacts if a['name'] == 'reader-gc-collection' and not a['expired']]
-    if len(matches) != 1 or matches[0]['size_in_bytes'] > 64 * 1024 * 1024:
-        raise ValueError('processing recovery artifact missing or oversized')
-    archive = zipfile.ZipFile(io.BytesIO(get(matches[0]['archive_download_url']).content))
-    report = json.loads(archive.read('collection.json'))
-    if report.get('accepted_objects') != 0 or report.get('complete') is not False:
-        raise ValueError('recovery artifact is not a pre-deletion scan failure')
-    listed = getattr(store, 'object_etags', {}).get(reset.ASSETS, {})
-    modified = getattr(store, 'object_modified', {})
+    return datetime.fromisoformat(run['run_started_at'].replace('Z', '+00:00'))
+
+
+def _recovery_rows(store, records, archive, listed, modified, began, run_id):
     recovered = []
     for line in gzip.decompress(archive.read('processing-retirement.jsonl.gz')).splitlines():
         row = json.loads(line)
@@ -234,15 +249,39 @@ def recover_processing_audit(store, records, receipt, run_id):
         if not processing_record_target(value) or not re.fullmatch(r'[0-9a-f]{64}', row.get('sha256', '')):
             raise ValueError('invalid processing recovery evidence')
         recovered.append({**value, 'etag': listed[path], 'recovered_from_run': run_id})
+    return recovered
+
+
+def recover_processing_audit(store, records, receipt, run_id):
+    """Reuse a failed scan only if S3 proves the object predates that entire run."""
+    import io
+    import zipfile
+    import httpx
+    repository = os.environ.get('GITHUB_REPOSITORY', '')
+    _validate_recovery_origin(repository, run_id)
+    headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN']}
+    base = f'https://api.github.com/repos/{repository}/actions/runs/{run_id}'
+    def get(url):
+        response = httpx.get(url, headers=headers, timeout=120, follow_redirects=True)
+        response.raise_for_status()
+        return response
+    began = _recovery_run_metadata(get, base, receipt)
+    artifacts = get(base + '/artifacts').json()['artifacts']
+    matches = [a for a in artifacts if a['name'] == 'reader-gc-collection' and not a['expired']]
+    if len(matches) != 1 or matches[0]['size_in_bytes'] > 64 * 1024 * 1024:
+        raise ValueError('processing recovery artifact missing or oversized')
+    archive = zipfile.ZipFile(io.BytesIO(get(matches[0]['archive_download_url']).content))
+    report = json.loads(archive.read('collection.json'))
+    if report.get('accepted_objects') != 0 or report.get('complete') is not False:
+        raise ValueError('recovery artifact is not a pre-deletion scan failure')
+    listed = getattr(store, 'object_etags', {}).get(reset.ASSETS, {})
+    modified = getattr(store, 'object_modified', {})
+    recovered = _recovery_rows(store, records, archive, listed, modified, began, run_id)
     print(json.dumps({'stage': 'processing-audit-recovery', 'run': run_id, 'reused': len(recovered)}), flush=True)
     return recovered
 
 
-def scan_processing(store, records, receipt, workspace, *, persist=False, resume_run=None):
-    """Incremental classification pinned to current LIST/GET object versions."""
-    prefix = f"reader-index/gc/document-reset/{receipt['reset_id']}/document-control"
-    remote = prefix + '/processing-scan.json.gz'
-    local = workspace / 'processing-scan.json.gz'
+def _load_processing_checkpoint(store, local, remote, receipt, persist):
     prior = None
     if local.is_file():
         prior = reset.decode(local.read_bytes())
@@ -254,9 +293,22 @@ def scan_processing(store, records, receipt, workspace, *, persist=False, resume
     if prior and (prior.get('version') != 1 or prior.get('kind') != 'reader-processing-scan'
                   or prior.get('reset_id') != receipt['reset_id']):
         raise ValueError('processing scan checkpoint identity mismatch')
+    return prior
+
+
+def _resume_processing_records(prior, records, listed):
+    return {row['path']: row for row in (prior or {}).get('records', [])
+            if row['path'] in records and row.get('etag') and row['etag'] == listed.get(row['path'])}
+
+
+def scan_processing(store, records, receipt, workspace, *, persist=False, resume_run=None):
+    """Incremental classification pinned to current LIST/GET object versions."""
+    prefix = f"reader-index/gc/document-reset/{receipt['reset_id']}/document-control"
+    remote = prefix + '/processing-scan.json.gz'
+    local = workspace / 'processing-scan.json.gz'
+    prior = _load_processing_checkpoint(store, local, remote, receipt, persist)
     listed = getattr(store, 'object_etags', {}).get(reset.ASSETS, {})
-    completed = {row['path']: row for row in (prior or {}).get('records', [])
-                 if row['path'] in records and row.get('etag') and row['etag'] == listed.get(row['path'])}
+    completed = _resume_processing_records(prior, records, listed)
     if resume_run and not prior:
         completed.update((row['path'], row) for row in recover_processing_audit(store, records, receipt, resume_run))
     reused = len(completed)
@@ -390,8 +442,7 @@ def collect(store, bucket, prefixes, files, targets, *, workers, journal, barrie
     return journal
 
 
-def main():
-    import httpx
+def _parse_collection_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scope', choices=SCOPES, required=True)
     parser.add_argument('--reset-id', required=True)
@@ -402,26 +453,18 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.workers <= 16 or not re.fullmatch(r'[a-z0-9-]{8,80}', args.reset_id):
         parser.error('invalid reset ID or workers')
-    if args.apply:
-        assert_collector_context()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    store = Store()
+    return args
+
+
+def _load_completed(store, reset_id, scope):
     try:
         from .reader_document_reset_terminal import completed
     except ImportError:
         from reader_document_reset_terminal import completed
-    terminal = completed(store, args.reset_id, args.scope)
-    if terminal is not None:
-        args.output.write_bytes(reset.encode({**terminal, 'already_complete': True, 'remote_mutations': 0}))
-        print('document reset already completed; no inventory or deletion performed', flush=True)
-        return
-    if args.apply:
-        reader_gc_chm_window.require_clear(store)
-    fence = reset.DocumentProducerFence()
-    fence.check()
-    with httpx.Client(timeout=120, follow_redirects=True) as client:
-        receipt, pins, pointer, catalog = preflight(store, args.reset_id, client)
-    prefix = f'reader-index/gc/document-reset/{args.reset_id}/{args.scope}'
+    return completed(store, reset_id, scope)
+
+
+def _load_plan_or_inventory(store, args, prefix, receipt, pointer, catalog):
     try:
         saved_plan = reset.decode(store.read_bytes(reset.ASSETS, prefix + '/targets.json.gz'))
     except FileNotFoundError:
@@ -439,11 +482,18 @@ def main():
         bucket, prefixes, files, targets, audit = inventory_scope(
             store, args.scope, receipt, pointer, catalog, args.output.parent,
             persist=args.apply, resume_run=args.resume_scan_run)
-    report = {'version': 1, 'kind': 'reader-document-reset-collection', 'scope': args.scope,
-              'reset_id': args.reset_id, 'bucket': bucket, 'planned_objects': len(targets),
-              'planned_bytes': sum(store.object_sizes.get((bucket, p), 0) for p in targets),
-              'plan_sha256': reset.digest(reset.encode(sorted(targets))), 'applied': args.apply,
-              'complete': False, 'accepted_batches': [], 'accepted_objects': 0}
+    return saved_plan, bucket, prefixes, files, targets, audit
+
+
+def _initial_report(store, args, bucket, targets):
+    return {'version': 1, 'kind': 'reader-document-reset-collection', 'scope': args.scope,
+            'reset_id': args.reset_id, 'bucket': bucket, 'planned_objects': len(targets),
+            'planned_bytes': sum(store.object_sizes.get((bucket, p), 0) for p in targets),
+            'plan_sha256': reset.digest(reset.encode(sorted(targets))), 'applied': args.apply,
+            'complete': False, 'accepted_batches': [], 'accepted_objects': 0}
+
+
+def _restore_saved_journal(store, prefix, saved_plan, report):
     if saved_plan:
         try:
             prior = reset.decode(store.read_bytes(reset.ASSETS, prefix + '/collection.json'))
@@ -454,11 +504,40 @@ def main():
                 raise ValueError('saved deletion journal checksum mismatch')
             report.update(accepted_batches=prior.get('accepted_batches', []),
                           accepted_objects=prior.get('accepted_objects', 0))
-    plan = saved_plan or {'scope': args.scope, 'reset_id': args.reset_id, 'bucket': bucket,
+
+
+def _collection_plan(store, args, saved_plan, bucket, prefixes, files, targets):
+    return saved_plan or {'scope': args.scope, 'reset_id': args.reset_id, 'bucket': bucket,
                           'prefixes': list(prefixes), 'retained': sorted(files - targets),
                           'control_etags': {path: store.object_etags.get(bucket, {}).get(path)
                                             for path in sorted(targets) if args.scope == 'document-control'},
                           'targets': [[path, store.object_sizes[bucket, path]] for path in sorted(targets)]}
+
+
+def main():
+    import httpx
+    args = _parse_collection_args()
+    if args.apply:
+        assert_collector_context()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    store = Store()
+    terminal = _load_completed(store, args.reset_id, args.scope)
+    if terminal is not None:
+        args.output.write_bytes(reset.encode({**terminal, 'already_complete': True, 'remote_mutations': 0}))
+        print('document reset already completed; no inventory or deletion performed', flush=True)
+        return
+    if args.apply:
+        reader_gc_chm_window.require_clear(store)
+    fence = reset.DocumentProducerFence()
+    fence.check()
+    with httpx.Client(timeout=120, follow_redirects=True) as client:
+        receipt, pins, pointer, catalog = preflight(store, args.reset_id, client)
+    prefix = f'reader-index/gc/document-reset/{args.reset_id}/{args.scope}'
+    saved_plan, bucket, prefixes, files, targets, audit = _load_plan_or_inventory(
+        store, args, prefix, receipt, pointer, catalog)
+    report = _initial_report(store, args, bucket, targets)
+    _restore_saved_journal(store, prefix, saved_plan, report)
+    plan = _collection_plan(store, args, saved_plan, bucket, prefixes, files, targets)
     plan_path = args.output.with_name(args.scope + '-targets.json.gz')
     plan_path.write_bytes(gzip.compress(reset.encode(plan), mtime=0))
     last_save = [0.0]

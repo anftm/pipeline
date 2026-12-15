@@ -28,7 +28,7 @@ _RAW_REQUIRED_CHANGES = frozenset({space.ACTIVATION, space.RAW_ACTIVATION, str(s
 _RAW_PATHS = _RAW_REQUIRED_CHANGES.union(metadata.PATHS)
 
 
-def _plan(value: dict) -> dict:
+def _check_plan_header(value):
     if not isinstance(value, dict) or value.get('kind') != 'ccrd-space-activation-plan':
         raise ValueError('invalid CCRD activation intent')
     digest = value.get('plan_sha256')
@@ -36,9 +36,15 @@ def _plan(value: dict) -> dict:
     body = {key: item for key, item in value.items() if key != 'plan_sha256'}
     if hashlib.sha256(lifecycle.canonical(body)).hexdigest() != digest:
         raise ValueError('CCRD activation intent hash differs')
+
+
+def _check_plan_parent(value):
     if value.get('space') != space.SPACE or not isinstance(value.get('parent_revision'), str) \
             or not REVISION.fullmatch(value['parent_revision']):
         raise ValueError('invalid CCRD activation parent identity')
+
+
+def _original_activation(value):
     original_hex = value.get('parent_activation_hex')
     if not isinstance(original_hex, str) or len(original_hex) > 2 * space.MAX_ACTIVATION:
         raise ValueError('missing bounded original activation bytes')
@@ -48,6 +54,13 @@ def _plan(value: dict) -> dict:
         raise ValueError('invalid original activation bytes') from error
     if hashlib.sha256(original).hexdigest() != value.get('parent_activation_sha256'):
         raise ValueError('CCRD original activation identity differs')
+    return original
+
+
+def _plan(value: dict) -> dict:
+    _check_plan_header(value)
+    _check_plan_parent(value)
+    _original_activation(value)
     return value
 
 
@@ -175,20 +188,14 @@ class RuntimePending(ValueError):
     """Exact candidate files verified, but its deployment is still starting."""
 
 
-def observe(plan_value: dict, *, api, get=space._get, child_of=direct_child, exact_diff=exact_diff) -> dict:
-    """Observe current files and revision without mutations or live closure approval.
-
-    In raw mode an injected ``exact_diff(parent, child)`` must independently
-    verify that the two vomebook/Search commits have exactly that parent edge
-    and return the complete set of modified regular paths (as ``exact_diff``
-    above does). ``child_of`` alone is only sufficient for legacy plans.
-    """
-    value = _plan(plan_value)
-    raw_mode = space._raw_mode(value)
+def _current_revision(api):
     current = getattr(api.space_info(space.SPACE, timeout=20), 'sha', None)
     if not isinstance(current, str) or not REVISION.fullmatch(current):
         raise ValueError('CCRD recovery cannot establish current Space revision')
-    parent = value['parent_revision']
+    return current
+
+
+def _resolve_expected(value, parent, current, child_of, exact_diff, raw_mode):
     status = 'parent' if current == parent else 'candidate'
     if raw_mode:
         parent_files, candidate_files = _parent_map(value), _candidate_map(value)
@@ -198,21 +205,23 @@ def observe(plan_value: dict, *, api, get=space._get, child_of=direct_child, exa
             changed = exact_diff(parent, current)
             if type(changed) not in (set, frozenset) or changed != expected_changes:
                 raise ValueError('CCRD raw Space tree diff differs from the exact changed-identity paths')
-    elif status == 'parent':
-        expected = _parent_map(value)
-    else:
-        expected = _candidate_map(value)
-        if child_of(parent, current) is not True:
-            raise ValueError('CCRD current revision is not the exact direct child of the intended parent')
+        return status, expected
+    if status == 'parent':
+        return 'parent', _parent_map(value)
+    if child_of(parent, current) is not True:
+        raise ValueError('CCRD current revision is not the exact direct child of the intended parent')
+    return 'candidate', _candidate_map(value)
+
+
+def _verify_members(current, expected, get):
     for path, identity in expected.items():
         limit = identity['bytes']
         if type(limit) is not int or not 0 < limit <= space.MAX_MEMBER:
             raise ValueError('CCRD recovery member length is invalid')
         _identity(get(space._url(current, path), limit), identity, path)
-    if raw_mode:
-        space._ocr_disabled(api, current, get=get, raw_mode=True)
-    if api.space_info(space.SPACE, timeout=20).sha != current:
-        raise RuntimeError('CCRD Space changed during recovery inspection')
+
+
+def _verify_runtime(api, current, parent, status, raw_mode):
     runtime = api.get_space_runtime(space.SPACE)
     if raw_mode and api.space_info(space.SPACE, timeout=20).sha != current:
         raise RuntimeError('CCRD Space changed during recovery inspection')
@@ -224,6 +233,27 @@ def observe(plan_value: dict, *, api, get=space._get, child_of=direct_child, exa
                 and isinstance(details, dict) and sha in pending_revisions):
             raise RuntimePending('exact CCRD candidate deployment is still starting')
         raise ValueError('CCRD recovery runtime does not match the exact observed revision')
+
+
+def observe(plan_value: dict, *, api, get=space._get, child_of=direct_child, exact_diff=exact_diff) -> dict:
+    """Observe current files and revision without mutations or live closure approval.
+
+    In raw mode an injected ``exact_diff(parent, child)`` must independently
+    verify that the two vomebook/Search commits have exactly that parent edge
+    and return the complete set of modified regular paths (as ``exact_diff``
+    above does). ``child_of`` alone is only sufficient for legacy plans.
+    """
+    value = _plan(plan_value)
+    raw_mode = space._raw_mode(value)
+    current = _current_revision(api)
+    parent = value['parent_revision']
+    status, expected = _resolve_expected(value, parent, current, child_of, exact_diff, raw_mode)
+    _verify_members(current, expected, get)
+    if raw_mode:
+        space._ocr_disabled(api, current, get=get, raw_mode=True)
+    if api.space_info(space.SPACE, timeout=20).sha != current:
+        raise RuntimeError('CCRD Space changed during recovery inspection')
+    _verify_runtime(api, current, parent, status, raw_mode)
     return {'version': 2 if raw_mode else 1, 'kind': 'ccrd-space-recovery-observation', 'status': status,
             'revision': current, 'parent_revision': parent, 'plan_sha256': value['plan_sha256'],
             'files_verified': len(expected), 'remote_writes': 0,

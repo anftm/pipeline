@@ -30,10 +30,8 @@ jobs:
                "static/icons/icon-192.png","static/icons/icon-512.png",
                ".dockerignore",
                ".gitattributes",
-               "data/initial/global.json","data/initial/manifest.json",
-               "data/initial/sources/CCRD.json","data/initial/sources/CW.json",
-               "data/sidebar/global.json","data/sidebar/manifest.json",
-               "data/sidebar/sources/CCRD.json","data/sidebar/sources/CW.json",
+               "data/index-release.json","data/raw-release.json",
+               "prepare_raw_snapshot.py","corpus_archive.py",
                "tests/__init__.py","tests/test_search.py","app.py","build_fulltext_db.py","ocr_release.py",
                "Dockerfile","start.sh","requirements.txt","requirements-test.txt"]
             test: python3 -B -m unittest -v tests.test_search.FrontendContractTests
@@ -91,7 +89,7 @@ jobs:
               if names & (raw_helpers | {"data/raw-release.json"}):
                   if not raw_helpers <= names:
                       raise ValueError("incomplete CCRD raw snapshot helpers")
-                  files.extend(sorted(raw_helpers))
+                  files.extend(sorted(raw_helpers - set(files)))
               print(f"CCRD rolling revision: {revision}")
           for name in files:
               target = root / name
@@ -99,6 +97,16 @@ jobs:
               url = f"https://huggingface.co/spaces/{repo}/resolve/{revision}/{quote(name, safe='/')}?download=true"
               target.write_bytes(fetch(url))
           PY
+      - name: Materialize raw-snapshot sidebar fixture
+        if: matrix.name == 'CCRD'
+        working-directory: space
+        run: |
+          # Space now builds sidebar payloads from the pinned raw snapshot at runtime.
+          # FrontendContractTests only checks inline embedding, so provide the
+          # minimal payload files the runtime would otherwise materialize.
+          mkdir -p data/sidebar/sources
+          printf '%s\n' '{"sources":[{"slug":"CCRD"}]}' > data/sidebar/global.json
+          printf '%s\n' '{"source":"CCRD"}' > data/sidebar/sources/CCRD.json
       - name: Install test dependencies
         working-directory: space
         run: python3 -m pip install -r requirements-test.txt

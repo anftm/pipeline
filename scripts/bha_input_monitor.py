@@ -54,27 +54,46 @@ def _row(token: str, archive: int, helper: str, baseline: dict) -> dict:
             'upstream_parsed_equal': mirror['parsed'] == upstream['parsed']}
 
 
+def _selected_archives(ids) -> list:
+    if ids is None:
+        return list(range(32))
+    if (not isinstance(ids, list) or not ids or len(ids) > 32
+            or any(type(number) is not int or not 0 <= number <= 31 for number in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError('BHA archive selection must contain unique numbers 0 through 31')
+    return ids
+
+
+def _observations_changed(first, second, token, helper, helper_lookup) -> bool:
+    return first != second or helper_lookup(token, parsed.UPSTREAM_OWNER, 'ocr_helper', 'main') != helper
+
+
+def _observations_complete(selected, first) -> bool:
+    return all(isinstance(row, dict) and row.get('archive') == number
+               for number, row in zip(selected, first))
+
+
+def _archive_ids(rows, field):
+    return [row['archive'] for row in rows if row[field]]
+
+
 def inspect(token: str, baseline_path: Path, *, ids=None, lookup=_row, helper_lookup=parsed.ref_revision) -> dict:
     if not token:
         raise ValueError('existing GitHub credential is required')
-    selected = list(range(32)) if ids is None else ids
-    if (not isinstance(selected, list) or not selected or len(selected) > 32
-            or any(type(i) is not int or not 0 <= i <= 31 for i in selected)
-            or len(set(selected)) != len(selected)):
-        raise ValueError('BHA archive selection must contain unique numbers 0 through 31')
+    selected = _selected_archives(ids)
     baseline = load_baseline(baseline_path)
     helper = identity._sha(helper_lookup(token, parsed.UPSTREAM_OWNER, 'ocr_helper', 'main'))
     with ThreadPoolExecutor(max_workers=3) as pool:
         first = list(pool.map(lambda number: lookup(token, number, helper, baseline), selected))
     with ThreadPoolExecutor(max_workers=3) as pool:
         second = list(pool.map(lambda number: lookup(token, number, helper, baseline), selected))
-    if first != second or helper_lookup(token, parsed.UPSTREAM_OWNER, 'ocr_helper', 'main') != helper:
+    if _observations_changed(first, second, token, helper, helper_lookup):
         raise RuntimeError('BHA source inputs changed during the read-only inspection')
-    if any(not isinstance(row, dict) or row.get('archive') != number for number, row in zip(selected, first)):
+    if not _observations_complete(selected, first):
         raise ValueError('BHA input observations are incomplete')
     return {'version': 1, 'kind': 'bha-input-readonly-report', 'helper_revision': helper, 'archives': first,
-            'changed_archives': [row['archive'] for row in first if row['input_changed']],
-            'local_build_required': [row['archive'] for row in first if row['local_build_needed']],
+            'changed_archives': _archive_ids(first, 'input_changed'),
+            'local_build_required': _archive_ids(first, 'local_build_needed'),
             'inputs_observed_twice': True, 'remote_writes': 0, 'build_requested': False, 'publication_ready': False,
             'scope': 'fixed branch identities and baseline only; built parsed bytes and consumer delivery unverified'}
 

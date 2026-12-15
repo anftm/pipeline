@@ -145,10 +145,7 @@ def validate_head(raw: bytes) -> dict:
     return value
 
 
-def validate_record(raw: bytes) -> dict:
-    fields = {"version", "kind", "sequence", "transition", "prior", "prior_transition", "state", "parent_pointer",
-              "candidate", "source_revisions_sha256", "observed", "defaults", "pending"}
-    value = _exact(_json(raw), fields)
+def _validate_record_identity(value):
     if (type(value["version"]) is not int or value["version"] != 1
             or value["kind"] != "search-transition-record" or type(value["sequence"]) is not int
             or value["sequence"] < 0 or value["sequence"] > 1_000_000
@@ -158,72 +155,93 @@ def validate_record(raw: bytes) -> dict:
     _digest(value["prior"], optional=True)
     if value["prior_transition"] is not None:
         _id(value["prior_transition"])
+
+
+def _validate_observation_map(value, allowed, error):
+    evidence = _exact(value, {"pages", "space"})
+    for site in SITES:
+        _evidence(evidence[site])
+        if evidence[site]["generation"] not in allowed:
+            raise ValueError(error)
+    return evidence
+
+
+def _validate_pending_intent(pending, state):
+    fields = {"site", "operation", "operation_id", "expected_revision", "created_at", "config_before"}
+    # Pending operations written by older versions have no write_claim. They
+    # remain readable/reconcilable, but cannot be newly claimed for writing.
+    if isinstance(pending, dict) and "write_claim" in pending:
+        fields.add("write_claim")
+    pending = _exact(pending, fields)
+    if "write_claim" in pending and pending["write_claim"] is not None:
+        _id(pending["write_claim"])
+    if (not isinstance(pending["site"], str) or pending["site"] not in SITES
+            or not isinstance(pending["operation"], str)
+            or pending["operation"] not in {"apply", "rollback", "set-default"}):
+        raise ValueError("invalid pending site operation")
+    expected_state = {"apply": "applying", "rollback": "rolling-back", "set-default": "pointer-observed"}
+    if state != expected_state[pending["operation"]]:
+        raise ValueError("pending operation does not match transition state")
+    _id(pending["operation_id"])
+    if not isinstance(pending["expected_revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", pending["expected_revision"]):
+        raise ValueError("invalid operation expected revision")
+    _intent_timestamp(pending["created_at"])
+    return pending
+
+
+def _validate_pending_observations(pending, parent, candidate, observed, defaults):
+    config = pending["config_before"]
+    if pending["site"] == "space" and pending["operation"] in {"apply", "rollback"}:
+        config = _exact(config, {"generation", "updated_at"})
+        _generation(config["generation"])
+        if config["generation"] != observed["space"]["generation"]:
+            raise ValueError("Space configured generation differs from last observed generation")
+        _intent_timestamp(config["updated_at"])
+    elif config is not None:
+        raise ValueError("unexpected operation configuration snapshot")
+    target = parent if pending["operation"] == "rollback" else candidate
+    evidence = defaults if pending["operation"] == "set-default" else observed
+    if evidence[pending["site"]]["generation"] == target:
+        raise ValueError("pending operation already observed its target")
+
+
+def _all_generations(evidence, generation):
+    return all(evidence[site]["generation"] == generation for site in SITES)
+
+
+def _validate_record_state(state, observed, defaults, parent, candidate):
+    if state == "prepared" and not (_all_generations(observed, parent) and _all_generations(defaults, parent)):
+        raise ValueError("prepared transition must start from the parent")
+    if state in {"verified", "publishing", "pointer-observed", "complete"} and not _all_generations(observed, candidate):
+        raise ValueError("candidate is not observed by both consumers")
+    if state == "rolled-back" and not _all_generations(observed, parent):
+        raise ValueError("parent is not observed by both consumers")
+    if state not in {"pointer-observed", "complete"} and not _all_generations(defaults, parent):
+        raise ValueError("site defaults changed before pointer publication")
+    if state == "complete" and not _all_generations(defaults, candidate):
+        raise ValueError("candidate is not configured as both site defaults")
+
+
+def validate_record(raw: bytes) -> dict:
+    fields = {"version", "kind", "sequence", "transition", "prior", "prior_transition", "state", "parent_pointer",
+              "candidate", "source_revisions_sha256", "observed", "defaults", "pending"}
+    value = _exact(_json(raw), fields)
+    _validate_record_identity(value)
     parent = _pointer(value["parent_pointer"])
-    _generation(value["candidate"])
-    if parent["desired"] == value["candidate"]:
+    candidate = value["candidate"]
+    _generation(candidate)
+    if parent["desired"] == candidate:
         raise ValueError("transition candidate equals parent")
     if parent["transition"] == value["transition"]:
         raise ValueError("transition identity equals parent pointer identity")
     _digest(value["source_revisions_sha256"])
-    observed = _exact(value["observed"], {"pages", "space"})
-    for site in SITES:
-        _evidence(observed[site])
-        if observed[site]["generation"] not in {parent["desired"], value["candidate"]}:
-            raise ValueError("site observation is outside this transition")
-    defaults = _exact(value["defaults"], {"pages", "space"})
-    for site in SITES:
-        _evidence(defaults[site])
-        if defaults[site]["generation"] not in {parent["desired"], value["candidate"]}:
-            raise ValueError("default observation is outside this transition")
-    pending = value["pending"]
-    if pending is not None:
-        fields = {"site", "operation", "operation_id", "expected_revision", "created_at", "config_before"}
-        # Pending operations written by older versions have no write_claim. They
-        # remain readable/reconcilable, but cannot be newly claimed for writing.
-        if isinstance(pending, dict) and "write_claim" in pending:
-            fields.add("write_claim")
-        pending = _exact(pending, fields)
-        if "write_claim" in pending and pending["write_claim"] is not None:
-            _id(pending["write_claim"])
-        if (not isinstance(pending["site"], str) or pending["site"] not in SITES
-                or not isinstance(pending["operation"], str)
-                or pending["operation"] not in {"apply", "rollback", "set-default"}):
-            raise ValueError("invalid pending site operation")
-        expected_state = {"apply": "applying", "rollback": "rolling-back", "set-default": "pointer-observed"}
-        if value["state"] != expected_state[pending["operation"]]:
-            raise ValueError("pending operation does not match transition state")
-        _id(pending["operation_id"])
-        if not isinstance(pending["expected_revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", pending["expected_revision"]):
-            raise ValueError("invalid operation expected revision")
-        _intent_timestamp(pending["created_at"])
-        config = pending["config_before"]
-        if pending["site"] == "space" and pending["operation"] in {"apply", "rollback"}:
-            config = _exact(config, {"generation", "updated_at"})
-            _generation(config["generation"])
-            if config["generation"] != observed["space"]["generation"]:
-                raise ValueError("Space configured generation differs from last observed generation")
-            _intent_timestamp(config["updated_at"])
-        elif config is not None:
-            raise ValueError("unexpected operation configuration snapshot")
-        target = parent["desired"] if pending["operation"] == "rollback" else value["candidate"]
-        evidence = defaults if pending["operation"] == "set-default" else observed
-        if evidence[pending["site"]]["generation"] == target:
-            raise ValueError("pending operation already observed its target")
-    if value["state"] == "prepared" and any(
-            observed[s]["generation"] != parent["desired"] or defaults[s]["generation"] != parent["desired"]
-            for s in SITES):
-        raise ValueError("prepared transition must start from the parent")
-    if (value["state"] in {"verified", "publishing", "pointer-observed", "complete"}
-            and any(observed[site]["generation"] != value["candidate"] for site in SITES)):
-        raise ValueError("candidate is not observed by both consumers")
-    if (value["state"] == "rolled-back"
-            and any(observed[site]["generation"] != parent["desired"] for site in SITES)):
-        raise ValueError("parent is not observed by both consumers")
-    if value["state"] not in {"pointer-observed", "complete"} and any(
-            defaults[s]["generation"] != parent["desired"] for s in SITES):
-        raise ValueError("site defaults changed before pointer publication")
-    if value["state"] == "complete" and any(defaults[s]["generation"] != value["candidate"] for s in SITES):
-        raise ValueError("candidate is not configured as both site defaults")
+    allowed = {parent["desired"], candidate}
+    observed = _validate_observation_map(value["observed"], allowed, "site observation is outside this transition")
+    defaults = _validate_observation_map(value["defaults"], allowed, "default observation is outside this transition")
+    if value["pending"] is not None:
+        pending = _validate_pending_intent(value["pending"], value["state"])
+        _validate_pending_observations(pending, parent["desired"], candidate, observed, defaults)
+    _validate_record_state(value["state"], observed, defaults, parent["desired"], candidate)
     if ((value["sequence"] == 0) != (value["prior"] is None)
             or (value["prior"] is None) != (value["prior_transition"] is None)):
         raise ValueError("invalid transition predecessor")
@@ -238,86 +256,120 @@ def record_key(value: dict, raw: bytes) -> str:
     return _record_key(value['transition'], hashlib.sha256(raw).hexdigest())
 
 
+def _validate_next_transition(previous, value):
+    expected = (previous["candidate"] if previous["state"] == "complete"
+                else previous["parent_pointer"]["desired"])
+    if (previous["state"] not in {"complete", "rolled-back"} or value["state"] != "prepared"
+            or value["parent_pointer"]["desired"] != expected):
+        raise ValueError("invalid next transition")
+    if previous["state"] == "rolled-back" and value["parent_pointer"] != previous["parent_pointer"]:
+        raise ValueError("rolled-back parent identity changed")
+    if previous["state"] == "complete" and (
+            value["parent_pointer"]["transition"] != previous["transition"]
+            or value["parent_pointer"]["previous"] != previous["parent_pointer"]["desired"]):
+        raise ValueError("completed parent identity changed")
+
+
+def _validate_write_claim(previous, value, old_pending, new_pending):
+    if ("write_claim" not in old_pending or old_pending["write_claim"] is not None
+            or "write_claim" not in new_pending or new_pending["write_claim"] is None
+            or {**old_pending, "write_claim": new_pending["write_claim"]} != new_pending
+            or previous["state"] != value["state"] or previous["observed"] != value["observed"]
+            or previous["defaults"] != value["defaults"]):
+        raise ValueError("invalid site write claim")
+
+
+def _validate_site_intent(previous, value, pending):
+    allowed = {"apply": {"prepared", "applying"},
+               "rollback": {"prepared", "applying", "verified", "rolling-back"},
+               "set-default": {"pointer-observed"}}[pending["operation"]]
+    if (previous["state"] not in allowed or previous["observed"] != value["observed"]
+            or previous["defaults"] != value["defaults"]
+            or ("write_claim" in pending and pending["write_claim"] is not None)):
+        raise ValueError("invalid site-operation intent")
+
+
+def _validate_default_observation(previous, value, site):
+    if (value["state"] != "pointer-observed" or previous["observed"] != value["observed"]
+            or value["defaults"][site]["generation"] != value["candidate"]
+            or any(value["defaults"][s] != previous["defaults"][s] for s in SITES - {site})):
+        raise ValueError("invalid default-configuration observation")
+
+
+def _site_observation_states(operation, observed, target):
+    all_observed = _all_generations(observed, target)
+    if operation == "apply":
+        return {"verified"} if all_observed else {"applying"}
+    # Historical journals may have ended directly after the last rollback
+    # observation. New operations require an explicit fresh two-site finish.
+    return {"rolling-back", "rolled-back"} if all_observed else {"rolling-back"}
+
+
+def _unchanged_apply_recovery(previous, value, site, operation):
+    return (operation == "apply" and value["state"] == "rolling-back"
+            and previous["observed"][site]["generation"] == value["parent_pointer"]["desired"]
+            and value["observed"][site]["generation"] == value["parent_pointer"]["desired"])
+
+
+def _validate_site_observation(previous, value, pending):
+    site, operation = pending["site"], pending["operation"]
+    if operation == "set-default":
+        _validate_default_observation(previous, value, site)
+        return
+    target = value["candidate"] if operation == "apply" else value["parent_pointer"]["desired"]
+    before, after = previous["observed"], value["observed"]
+    expected_states = _site_observation_states(operation, after, target)
+    unchanged_recovery = _unchanged_apply_recovery(previous, value, site, operation)
+    if ((after[site]["generation"] != target or value["state"] not in expected_states) and not unchanged_recovery
+            or any(after[s] != before[s] for s in SITES - {site}) or previous["defaults"] != value["defaults"]):
+        raise ValueError("invalid site-operation observation")
+
+
+def _retains_parent_observations(previous, value):
+    parent = value["parent_pointer"]["desired"]
+    return all(previous["observed"][s]["generation"] == value["observed"][s]["generation"] == parent
+               and previous["defaults"][s]["generation"] == value["defaults"][s]["generation"] == parent
+               for s in SITES)
+
+
+def _validate_unpending_advance(previous, value):
+    states = previous["state"], value["state"]
+    before, after = previous["observed"], value["observed"]
+    defaults_before, defaults_after = previous["defaults"], value["defaults"]
+    if states == ("verified", "publishing") and defaults_before == defaults_after and all(
+            after[s]["generation"] == before[s]["generation"] == value["candidate"] for s in SITES):
+        return
+    if (states in {("publishing", "pointer-observed"), ("pointer-observed", "complete"), ("publishing", "rolling-back")}
+            and before == after and defaults_before == defaults_after):
+        if states[1] != "complete" or _all_generations(defaults_after, value["candidate"]):
+            return
+    if states in {("prepared", "rolled-back"), ("rolling-back", "rolled-back")} and _retains_parent_observations(previous, value):
+        # Final acceptance deliberately replaces old receipts with freshly
+        # observed ones. Their hashes may differ while generation stays exact.
+        return
+    raise ValueError("invalid transition state change")
+
+
 def validate_advance(previous: dict, value: dict, *, prior_digest: str) -> None:
     """Validate a successor independently of the command that proposed it."""
     if (value["sequence"] != previous["sequence"] + 1 or value["prior"] != prior_digest
             or value["prior_transition"] != previous["transition"]):
         raise ValueError("transition predecessor changed")
-    common = {"version", "kind", "transition", "parent_pointer", "candidate", "source_revisions_sha256"}
     if value["transition"] != previous["transition"]:
-        expected = (previous["candidate"] if previous["state"] == "complete"
-                    else previous["parent_pointer"]["desired"])
-        if (previous["state"] not in {"complete", "rolled-back"} or value["state"] != "prepared"
-                or value["parent_pointer"]["desired"] != expected):
-            raise ValueError("invalid next transition")
-        if previous["state"] == "rolled-back" and value["parent_pointer"] != previous["parent_pointer"]:
-            raise ValueError("rolled-back parent identity changed")
-        if previous["state"] == "complete" and (
-                value["parent_pointer"]["transition"] != previous["transition"]
-                or value["parent_pointer"]["previous"] != previous["parent_pointer"]["desired"]):
-            raise ValueError("completed parent identity changed")
+        _validate_next_transition(previous, value)
         return
+    common = {"version", "kind", "transition", "parent_pointer", "candidate", "source_revisions_sha256"}
     if any(value[k] != previous[k] for k in common):
         raise ValueError("transition immutable fields changed")
-    a, b = previous["state"], value["state"]
-    before, after = previous["observed"], value["observed"]
-    defaults_before, defaults_after = previous["defaults"], value["defaults"]
     old_pending, new_pending = previous["pending"], value["pending"]
     if old_pending is not None and new_pending is not None:
-        if ("write_claim" not in old_pending or old_pending["write_claim"] is not None
-                or "write_claim" not in new_pending or new_pending["write_claim"] is None
-                or {**old_pending, "write_claim": new_pending["write_claim"]} != new_pending
-                or a != b or before != after or defaults_before != defaults_after):
-            raise ValueError("invalid site write claim")
-        return
-    if old_pending is None and new_pending is not None:
-        allowed = {"apply": {"prepared", "applying"},
-                   "rollback": {"prepared", "applying", "verified", "rolling-back"},
-                   "set-default": {"pointer-observed"}}[new_pending["operation"]]
-        if (a not in allowed or before != after or defaults_before != defaults_after
-                or ("write_claim" in new_pending and new_pending["write_claim"] is not None)):
-            raise ValueError("invalid site-operation intent")
-        return
-    if old_pending is not None and new_pending is None:
-        site = old_pending["site"]
-        if old_pending["operation"] == "set-default":
-            if (b != "pointer-observed" or before != after or defaults_after[site]["generation"] != value["candidate"]
-                    or any(defaults_after[s] != defaults_before[s] for s in SITES - {site})):
-                raise ValueError("invalid default-configuration observation")
-            return
-        target = value["candidate"] if old_pending["operation"] == "apply" else value["parent_pointer"]["desired"]
-        # Historical journals may have ended directly after the last rollback
-        # observation. New operations require an explicit fresh two-site finish.
-        expected_states = ({"verified"} if all(after[s]["generation"] == target for s in SITES) else {"applying"}) \
-            if old_pending["operation"] == "apply" else (
-                {"rolling-back", "rolled-back"} if all(after[s]["generation"] == target for s in SITES)
-                else {"rolling-back"})
-        unchanged_recovery = (old_pending["operation"] == "apply" and b == "rolling-back"
-                              and before[site]["generation"] == value["parent_pointer"]["desired"]
-                              and after[site]["generation"] == value["parent_pointer"]["desired"])
-        if ((after[site]["generation"] != target or b not in expected_states) and not unchanged_recovery
-                or any(after[s] != before[s] for s in SITES - {site}) or defaults_before != defaults_after):
-            raise ValueError("invalid site-operation observation")
-        return
-    if old_pending is None and new_pending is None:
-        if (a, b) == ("verified", "publishing") and defaults_before == defaults_after and all(
-                after[s]["generation"] == before[s]["generation"] == value["candidate"] for s in SITES):
-            return
-        if (a, b) == ("publishing", "pointer-observed") and before == after and defaults_before == defaults_after:
-            return
-        if ((a, b) == ("pointer-observed", "complete") and before == after and defaults_before == defaults_after
-                and all(defaults_after[s]["generation"] == value["candidate"] for s in SITES)):
-            return
-        if ((a, b) == ("publishing", "rolling-back") and before == after and defaults_before == defaults_after):
-            return
-        if ((a, b) in {("prepared", "rolled-back"), ("rolling-back", "rolled-back")}
-                and all(before[s]["generation"] == after[s]["generation"] == value["parent_pointer"]["desired"]
-                        and defaults_before[s]["generation"] == defaults_after[s]["generation"] == value["parent_pointer"]["desired"]
-                        for s in SITES)):
-            # Final acceptance deliberately replaces old receipts with freshly
-            # observed ones. Their hashes may differ while generation stays exact.
-            return
-    raise ValueError("invalid transition state change")
+        _validate_write_claim(previous, value, old_pending, new_pending)
+    elif new_pending is not None:
+        _validate_site_intent(previous, value, new_pending)
+    elif old_pending is not None:
+        _validate_site_observation(previous, value, old_pending)
+    else:
+        _validate_unpending_advance(previous, value)
 
 
 def _store_receipt(store: TransitionStore, transition: str, receipt: bytes) -> str:
@@ -410,14 +462,8 @@ def load(store: TransitionStore) -> Current | None:
     return Current(head, raw, etag, record, record_raw)
 
 
-def audit_history(store: TransitionStore, current: Current, *, max_records: int = 10_000) -> int:
-    """Verify all linked records and receipts; a cap is never treated as complete."""
-    if type(max_records) is not int or not 1 <= max_records <= 1_000_000:
-        raise ValueError("invalid history audit limit")
-    record, count = current.record, 0
-    audited = store._audited_tips if isinstance(store, CachedTransitionStore) else None
-    # Use the record itself rather than trusting the caller's mutable head dict.
-    tip = key = record_key(record, search_snapshot.canonical(record)) if audited is not None else None
+def _audit_history_records(store, record, *, audited, key, max_records):
+    count = 0
     while True:
         # A verified tip includes its chain to sequence zero. The link into it
         # was checked before this shortcut, and its full length counts toward the cap.
@@ -437,6 +483,18 @@ def audit_history(store: TransitionStore, current: Current, *, max_records: int 
                                    error="transition history has a missing or altered record")
         validate_advance(previous, record, prior_digest=record["prior"])
         record = previous
+    return count
+
+
+def audit_history(store: TransitionStore, current: Current, *, max_records: int = 10_000) -> int:
+    """Verify all linked records and receipts; a cap is never treated as complete."""
+    if type(max_records) is not int or not 1 <= max_records <= 1_000_000:
+        raise ValueError("invalid history audit limit")
+    record = current.record
+    audited = store._audited_tips if isinstance(store, CachedTransitionStore) else None
+    # Use the record itself rather than trusting the caller's mutable head dict.
+    tip = record_key(record, search_snapshot.canonical(record)) if audited is not None else None
+    count = _audit_history_records(store, record, audited=audited, key=tip, max_records=max_records)
     if audited is not None:
         audited.add(tip)
     return count
@@ -506,10 +564,7 @@ def _commit(store: TransitionStore, value: dict, current: Current | None, *,
     return result
 
 
-def begin(store: TransitionStore, *, parent_pointer: bytes, candidate: str, source_revisions_sha256: str,
-          pages_receipt: bytes, space_receipt: bytes, pages_default: bytes, space_default: bytes,
-          transition: str | None = None) -> Current:
-    previous = load(store)
+def _begin_parent(store, previous, parent_pointer):
     if previous is not None and previous.record["state"] not in {"complete", "rolled-back"}:
         raise ValueError("transition journal has unfinished work; inspect before beginning")
     if previous is not None:
@@ -517,17 +572,27 @@ def begin(store: TransitionStore, *, parent_pointer: bytes, candidate: str, sour
     parent = decode_pointer(parent_pointer)
     if store.read_pointer() != parent_pointer:
         raise ValueError("actual pointer differs from expected parent")
-    if previous is not None:
-        expected = (previous.record["candidate"] if previous.record["state"] == "complete"
-                    else previous.record["parent_pointer"]["desired"])
-        if parent["desired"] != expected:
+    if previous is None:
+        return parent
+    record = previous.record
+    if record["state"] == "complete":
+        if parent["desired"] != record["candidate"]:
             raise ValueError("parent differs from the preceding terminal transition")
-        if previous.record["state"] == "complete" and (
-                parent["transition"] != previous.record["transition"]
-                or parent["previous"] != previous.record["parent_pointer"]["desired"]):
+        if parent["transition"] != record["transition"] or parent["previous"] != record["parent_pointer"]["desired"]:
             raise ValueError("completed transition pointer identity differs")
-        if previous.record["state"] == "rolled-back" and parent != previous.record["parent_pointer"]:
+    else:
+        if parent["desired"] != record["parent_pointer"]["desired"]:
+            raise ValueError("parent differs from the preceding terminal transition")
+        if parent != record["parent_pointer"]:
             raise ValueError("rolled-back transition parent pointer differs")
+    return parent
+
+
+def begin(store: TransitionStore, *, parent_pointer: bytes, candidate: str, source_revisions_sha256: str,
+          pages_receipt: bytes, space_receipt: bytes, pages_default: bytes, space_default: bytes,
+          transition: str | None = None) -> Current:
+    previous = load(store)
+    parent = _begin_parent(store, previous, parent_pointer)
     _generation(candidate)
     if candidate == parent["desired"]:
         raise ValueError("transition candidate equals parent")
@@ -665,9 +730,7 @@ def observe_failed_apply(store: TransitionStore, current: Current, *, site: str,
     return _commit(store, _next(current, observed=observed, pending=None, state='rolling-back'), current)
 
 
-def finish_rollback(store: TransitionStore, current: Current, *, pages_receipt: bytes, space_receipt: bytes,
-                    pages_default: bytes, space_default: bytes, prepared_head: str | None = None) -> Current:
-    """Record both parents; an exact untouched prepared head needs no site write."""
+def _check_rollback_head(store, current, prepared_head):
     state = 'rolling-back' if prepared_head is None else 'prepared'
     if (current.record['state'] != state or current.record['pending'] is not None
             or (prepared_head is not None and current.head['record'] != prepared_head)):
@@ -679,6 +742,13 @@ def finish_rollback(store: TransitionStore, current: Current, *, pages_receipt: 
     parent_raw = search_snapshot.canonical(current.record['parent_pointer'])
     if store.read_pointer() != parent_raw:
         raise ValueError('actual pointer changed before rollback completion')
+    return parent_raw
+
+
+def finish_rollback(store: TransitionStore, current: Current, *, pages_receipt: bytes, space_receipt: bytes,
+                    pages_default: bytes, space_default: bytes, prepared_head: str | None = None) -> Current:
+    """Record both parents; an exact untouched prepared head needs no site write."""
+    parent_raw = _check_rollback_head(store, current, prepared_head)
     parent = current.record['parent_pointer']['desired']
     for site, actual, configured in (('pages', pages_receipt, pages_default),
                                      ('space', space_receipt, space_default)):

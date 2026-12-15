@@ -232,44 +232,49 @@ def upload_archive(api: HfApi, archive_id: int, files: dict[str, dict], updates:
     print(f"archive{archive_id}: commit complete", flush=True)
 
 
-def mirror_archive(api: HfApi, temp_dir: str, archive_id: int, files: dict[str, dict]) -> int:
-    urls = source_urls(archive_id)
-    print(f"archive{archive_id}: {len(urls)} source URLs", flush=True)
-    pending = [url for url in urls if url not in files]
-    if not pending:
-        print(f"archive{archive_id}: no new files", flush=True)
-        return 0
+def _download_concurrent(archive_id: int, pending: list[str], temp_dir: str):
+    print(f"archive{archive_id}: downloading with {DOWNLOAD_CONCURRENCY} concurrent workers", flush=True)
+    downloads: list[tuple[str, str, int, Path] | None] = []
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_CONCURRENCY) as pool:
+        futures = {pool.submit(_download_one, url, temp_dir): url for url in pending}
+        completed = 0
+        for future in as_completed(futures):
+            url = futures[future]
+            try:
+                downloads.append(future.result())
+            except Exception as exc:
+                pool.shutdown(cancel_futures=True)
+                raise RuntimeError(f"archive{archive_id}: download failed for {url}: {exc}") from exc
+            completed += 1
+            if completed % 50 == 0 or completed == len(pending):
+                print(f"archive{archive_id}: [{completed}/{len(pending)}] files downloaded", flush=True)
+    return downloads
 
-    print(f"archive{archive_id}: {len(pending)} new file(s) to download", flush=True)
-    downloads: list[tuple[str, str, int, Path]] = []
+
+def _download_pending(archive_id: int, pending: list[str], temp_dir: str):
     if DOWNLOAD_CONCURRENCY > 1:
-        print(f"archive{archive_id}: downloading with {DOWNLOAD_CONCURRENCY} concurrent workers", flush=True)
-        with ThreadPoolExecutor(max_workers=DOWNLOAD_CONCURRENCY) as pool:
-            futures = {pool.submit(_download_one, url, temp_dir): url for url in pending}
-            completed = 0
-            for future in as_completed(futures):
-                url = futures[future]
-                try:
-                    downloads.append(future.result())
-                except Exception as exc:
-                    pool.shutdown(cancel_futures=True)
-                    raise RuntimeError(f"archive{archive_id}: download failed for {url}: {exc}") from exc
-                completed += 1
-                if completed % 50 == 0 or completed == len(pending):
-                    print(f"archive{archive_id}: [{completed}/{len(pending)}] files downloaded", flush=True)
-    else:
-        for url in pending:
-            downloads.append(_download_one(url, temp_dir))
+        return _download_concurrent(archive_id, pending, temp_dir)
+    return [_download_one(url, temp_dir) for url in pending]
 
-    downloads = [item for item in downloads if item is not None]
-    if not downloads:
-        print(
-            f"archive{archive_id}: all {len(pending)} source file(s) missing upstream (404), "
-            "nothing to mirror",
-            flush=True,
-        )
-        return 0
 
+def _remove_created_paths(temp_dir: str, created_paths: list[Path]) -> None:
+    for target in created_paths:
+        target.unlink(missing_ok=True)
+    directories: set[Path] = set()
+    for target in created_paths:
+        directory = target.parent
+        while directory != Path(temp_dir) and directory != directory.parent:
+            directories.add(directory)
+            directory = directory.parent
+    directories = sorted(directories, key=lambda item: len(item.parts), reverse=True)
+    for directory in directories:
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _stage_downloads(archive_id: int, temp_dir: str, downloads: list[tuple[str, str, int, Path]]) -> dict[str, dict]:
     updates: dict[str, dict] = {}
     created_paths: list[Path] = []
     try:
@@ -288,22 +293,30 @@ def mirror_archive(api: HfApi, temp_dir: str, archive_id: int, files: dict[str, 
             flush=True,
         )
     except Exception:
-        for target in created_paths:
-            target.unlink(missing_ok=True)
-        directories: set[Path] = set()
-        for target in created_paths:
-            directory = target.parent
-            while directory != Path(temp_dir) and directory != directory.parent:
-                directories.add(directory)
-                directory = directory.parent
-        directories = sorted(directories, key=lambda item: len(item.parts), reverse=True)
-        for directory in directories:
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
+        _remove_created_paths(temp_dir, created_paths)
         raise
+    return updates
 
+
+def mirror_archive(api: HfApi, temp_dir: str, archive_id: int, files: dict[str, dict]) -> int:
+    urls = source_urls(archive_id)
+    print(f"archive{archive_id}: {len(urls)} source URLs", flush=True)
+    pending = [url for url in urls if url not in files]
+    if not pending:
+        print(f"archive{archive_id}: no new files", flush=True)
+        return 0
+
+    print(f"archive{archive_id}: {len(pending)} new file(s) to download", flush=True)
+    downloads = [item for item in _download_pending(archive_id, pending, temp_dir) if item is not None]
+    if not downloads:
+        print(
+            f"archive{archive_id}: all {len(pending)} source file(s) missing upstream (404), "
+            "nothing to mirror",
+            flush=True,
+        )
+        return 0
+
+    updates = _stage_downloads(archive_id, temp_dir, downloads)
     if not updates:
         print(f"archive{archive_id}: no new files", flush=True)
         return 0

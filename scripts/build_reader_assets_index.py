@@ -17,6 +17,30 @@ STATUS = {"ready": 2, "failed": 4}
 MODE = {"pdf": "p", "epub": "e", "foliate": "e", "docx": "d", "html": "h", "text": "t", "markdown": "k", "image": "i", "audio": "a", "video": "v", "swf": "f"}
 
 
+def _add_ready_fields(compact: dict, entry: dict) -> None:
+    compact.update({"m": MODE[entry["reader_mode"]], "p": entry["path"]})
+    if entry.get("bucket") and not (entry["reader_mode"] == "pdf" and entry["path"].endswith("/document.pdf")):
+        compact["b"] = entry["bucket"]
+    if entry.get("chapter_manifest"):
+        compact["c"] = entry["chapter_manifest"]
+        if entry.get("chapter_bucket"):
+            compact["cb"] = entry["chapter_bucket"]
+    if entry.get("fallback_path"):
+        compact["f"] = entry["fallback_path"]
+
+
+def _merge_ocr_entries(files: dict, spreadsheet_keys: set, ocr_manifest: dict | None) -> None:
+    for key, entry in (ocr_manifest or {}).get("files", {}).items():
+        if key in spreadsheet_keys:
+            continue
+        # OCR status never turns a historical DjVu page stream into a route.
+        if entry.get("status") != "ready" or not isinstance(entry.get("ocr_manifest"), str):
+            continue
+        merged = shared.merge_pdf_ocr_sidecar_entry(files.get(key), entry)
+        if merged:
+            files[key] = merged
+
+
 def build_index(manifest: dict, pdf_manifest: dict | None = None,
                 ocr_manifest: dict | None = None) -> dict:
     files = {}
@@ -31,25 +55,9 @@ def build_index(manifest: dict, pdf_manifest: dict | None = None,
             continue
         compact = {"s": STATUS[status]}
         if status == "ready":
-            compact.update({"m": MODE[entry["reader_mode"]], "p": entry["path"]})
-            if entry.get("bucket") and not (entry["reader_mode"] == "pdf" and entry["path"].endswith("/document.pdf")):
-                compact["b"] = entry["bucket"]
-            if entry.get("chapter_manifest"):
-                compact["c"] = entry["chapter_manifest"]
-                if entry.get("chapter_bucket"):
-                    compact["cb"] = entry["chapter_bucket"]
-            if entry.get("fallback_path"):
-                compact["f"] = entry["fallback_path"]
+            _add_ready_fields(compact, entry)
         files[key] = compact
-    for key, entry in (ocr_manifest or {}).get("files", {}).items():
-        if key in spreadsheet_keys:
-            continue
-        # OCR status never turns a historical DjVu page stream into a route.
-        if entry.get("status") != "ready" or not isinstance(entry.get("ocr_manifest"), str):
-            continue
-        merged = shared.merge_pdf_ocr_sidecar_entry(files.get(key), entry)
-        if merged:
-            files[key] = merged
+    _merge_ocr_entries(files, spreadsheet_keys, ocr_manifest)
     return {"v": 1, "f": dict(sorted(files.items()))}
 
 

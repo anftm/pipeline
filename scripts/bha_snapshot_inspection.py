@@ -52,35 +52,48 @@ def _hash(key: str, expected_bytes: int, *, opener=urlopen) -> str:
     return digest.hexdigest()
 
 
-def inspect(expected: dict[str, str], *, full_sidecars: bool = False, expected_generation: str | None = None,
-            not_before: int | None = None, get=_get, hash_object=_hash) -> dict:
-    target = planning._trees(expected, 'snapshot target revisions')
+def _inspection_options(full_sidecars, expected_generation, not_before):
     if type(full_sidecars) is not bool: raise ValueError('BHA sidecar inspection mode must be explicit')
     if expected_generation is not None and (not isinstance(expected_generation, str) or not GEN.fullmatch(expected_generation)):
         raise ValueError('BHA expected snapshot generation is invalid')
     if not_before is not None and (type(not_before) is not int or not_before < 0):
         raise ValueError('BHA snapshot minimum time is invalid')
-    raw = get('current.json', MAX_MANIFEST)
-    value = json.loads(raw)
+
+
+def _snapshot_metadata(value, target):
     metadata = value.get('index_metadata') if isinstance(value, dict) else None
     if (not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] != 3
             or not isinstance(metadata, dict) or planning._trees(metadata.get('archive_revisions'), 'snapshot revisions') != target
             or type(value.get('document_count')) is not int or value['document_count'] < 1):
         raise ValueError('BHA durable snapshot does not describe the target revisions')
+    return metadata
+
+
+def _snapshot_generation(value, expected_generation, not_before):
     generation, snapshot = value.get('generation'), value.get('snapshot')
     if (not isinstance(generation, str) or not GEN.fullmatch(generation) or generation != snapshot
             or expected_generation is not None and generation != expected_generation
-            or not_before is not None and (type(value.get('created_at')) is not int or value['created_at'] < not_before)
-            or metadata.get('archive_start') != 0 or metadata.get('archive_end') != 31
+            or not_before is not None and (type(value.get('created_at')) is not int or value['created_at'] < not_before)):
+        raise ValueError('BHA durable snapshot identity is malformed')
+    return generation
+
+
+def _snapshot_build_identity(metadata):
+    if (metadata.get('archive_start') != 0 or metadata.get('archive_end') != 31
             or not isinstance(metadata.get('version'), str) or not metadata['version']
             or not isinstance(metadata.get('source_fingerprint'), str) or not DIGEST.fullmatch(metadata['source_fingerprint'])
-            or not isinstance(metadata.get('build_fingerprint'), str) or not DIGEST.fullmatch(metadata['build_fingerprint'])
-            or not isinstance(value.get('index_name'), str) or not value['index_name']
+            or not isinstance(metadata.get('build_fingerprint'), str) or not DIGEST.fullmatch(metadata['build_fingerprint'])):
+        raise ValueError('BHA durable snapshot identity is malformed')
+
+
+def _snapshot_index_identity(value):
+    if (not isinstance(value.get('index_name'), str) or not value['index_name']
             or not isinstance(value.get('physical_index'), str)
             or not value['physical_index'].startswith(value['index_name'] + '-')):
         raise ValueError('BHA durable snapshot identity is malformed')
-    planning._trees(value.get('archive_commits'), 'snapshot commits')
-    sidecars = value.get('sidecars')
+
+
+def _snapshot_sidecars(sidecars, generation, full_sidecars, hash_object):
     if not isinstance(sidecars, dict) or set(sidecars) != {'docs', 'facets'}:
         raise ValueError('BHA durable snapshot sidecars are incomplete')
     receipts = {}
@@ -95,6 +108,21 @@ def inspect(expected: dict[str, str], *, full_sidecars: bool = False, expected_g
             if digest != details['sha256']:
                 raise ValueError('BHA durable snapshot sidecar bytes differ')
         receipts[name] = {'bytes': details['bytes'], 'sha256': details['sha256'], 'full_bytes_verified': full_sidecars}
+    return receipts
+
+
+def inspect(expected: dict[str, str], *, full_sidecars: bool = False, expected_generation: str | None = None,
+            not_before: int | None = None, get=_get, hash_object=_hash) -> dict:
+    target = planning._trees(expected, 'snapshot target revisions')
+    _inspection_options(full_sidecars, expected_generation, not_before)
+    raw = get('current.json', MAX_MANIFEST)
+    value = json.loads(raw)
+    metadata = _snapshot_metadata(value, target)
+    generation = _snapshot_generation(value, expected_generation, not_before)
+    _snapshot_build_identity(metadata)
+    _snapshot_index_identity(value)
+    planning._trees(value.get('archive_commits'), 'snapshot commits')
+    receipts = _snapshot_sidecars(value.get('sidecars'), generation, full_sidecars, hash_object)
     if get('current.json', MAX_MANIFEST) != raw:
         raise ValueError('BHA durable snapshot changed during inspection')
     return {'kind': 'bha-durable-snapshot-observation', 'generation': generation,
@@ -104,6 +132,16 @@ def inspect(expected: dict[str, str], *, full_sidecars: bool = False, expected_g
             'manifest_verified': True, 'sidecars_verified': full_sidecars, 'restore_verified': False,
             'remote_writes': 0, 'publication_ready': False, 'external_writers_verified': False,
             'scope': 'manifest and optional sidecar hashes only; Elasticsearch snapshot blobs not restored or checked'}
+
+
+def _live_snapshot_state(before):
+    state = before.get('bucket_snapshot') if isinstance(before, dict) else None
+    if (not isinstance(state, dict) or state.get('state') not in {'published', 'restored'}
+            or state.get('stage') != 'complete' or not isinstance(state.get('snapshot'), str)
+            or not GEN.fullmatch(state['snapshot'])
+            or state.get('state') == 'restored' and state.get('source_stale') is not False):
+        raise ValueError('BHA live snapshot is not a complete current publication or restore')
+    return state
 
 
 def inspect_live(*, get=_get, fetch=None) -> dict:
@@ -120,12 +158,7 @@ def inspect_live(*, get=_get, fetch=None) -> dict:
         fetch = samples.get
     before = samples._object(fetch(samples.BASE + '/api/health', samples.MAX_HEALTH), 'health')
     ready = samples.health(json.dumps(before).encode('utf-8'))
-    state = before.get('bucket_snapshot') if isinstance(before, dict) else None
-    if (not isinstance(state, dict) or state.get('state') not in {'published', 'restored'}
-            or state.get('stage') != 'complete' or not isinstance(state.get('snapshot'), str)
-            or not GEN.fullmatch(state['snapshot'])
-            or state.get('state') == 'restored' and state.get('source_stale') is not False):
-        raise ValueError('BHA live snapshot is not a complete current publication or restore')
+    state = _live_snapshot_state(before)
     raw = get('current.json', MAX_MANIFEST)
     value = json.loads(raw)
     metadata = value.get('index_metadata') if isinstance(value, dict) else None

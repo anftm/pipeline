@@ -54,10 +54,14 @@ def make_record(operation: str, plan_sha256: str, root: str, created_at: str) ->
             'release_policy': 'explicit-publisher-handoff', 'plan_sha256': plan_sha256}
 
 
-def validate(path: str, raw: bytes) -> dict:
+def _key_match(path):
     match = PROTECTION.fullmatch(path) if isinstance(path, str) else None
     if not match or int(match.group(2)) > 2:
         raise ValueError('EPUB protection key is outside the exact allowlist')
+    return match
+
+
+def _parse_record(raw):
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_RECORD:
         raise ValueError('invalid EPUB protection bytes')
     try:
@@ -66,11 +70,22 @@ def validate(path: str, raw: bytes) -> dict:
         raise ValueError('invalid EPUB protection JSON') from error
     if not isinstance(value, dict) or search_snapshot.canonical(value) != raw:
         raise ValueError('EPUB protection must use canonical JSON')
+    return value
+
+
+def _resource_root(value):
     resources = value.get('resources')
     if (not isinstance(resources, list) or len(resources) != 1 or not isinstance(resources[0], dict)
             or set(resources[0]) != {'bucket', 'root'} or resources[0]['bucket'] != READER_ASSETS_BUCKET):
         raise ValueError('EPUB protection resource is invalid')
-    expected = make_record(match.group(1), value.get('plan_sha256'), resources[0]['root'], value.get('created_at'))
+    return resources[0]['root']
+
+
+def validate(path: str, raw: bytes) -> dict:
+    match = _key_match(path)
+    value = _parse_record(raw)
+    root = _resource_root(value)
+    expected = make_record(match.group(1), value.get('plan_sha256'), root, value.get('created_at'))
     if value != expected:
         raise ValueError('EPUB protection identity or status differs')
     return value
@@ -88,9 +103,7 @@ class S3EpubProtections:
         self.store = store
 
     def _location(self, path):
-        match = PROTECTION.fullmatch(path) if isinstance(path, str) else None
-        if not match or int(match.group(2)) > 2:
-            raise ValueError('EPUB protection key is outside the exact allowlist')
+        _key_match(path)
         namespace, bucket = self.store._location(READER_ASSETS_BUCKET)
         if (namespace, bucket) != ('vomebook', 'reader-assets-v2'):
             raise ValueError('unexpected EPUB protection bucket mapping')

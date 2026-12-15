@@ -51,7 +51,7 @@ def _newer(new, old):
         raise ValueError('candidate EPUB checkpoint is not newer than its parent')
 
 
-def inspect(index_store,stage_store,operation,canonical,shard,*,protections,objects,revalidate):
+def _load_operation(index_store,stage_store,operation):
     index_current=index_tx.load(index_store,operation)
     staged=stage_tx.load(stage_store,operation)
     if index_current is None or index_current['record']['state']!='observed':
@@ -63,6 +63,10 @@ def inspect(index_store,stage_store,operation,canonical,shard,*,protections,obje
             or staged.record['intent_sha256']!=intent['stage_intent_sha256']
             or operation!=plan['operation']):
         raise ValueError('EPUB staged parent does not match index intent')
+    return index_current,staged,intent,plan,staging
+
+
+def _validate_observed_indexes(index_store,operation,index_current,intent,plan,staging,canonical,shard,revalidate):
     old=_rows(canonical,'canonical');current=_rows(shard,'shard')
     if index_tx.digest(canonical)!=intent['parent_canonical_sha256']:
         raise ValueError('EPUB canonical parent changed')
@@ -73,6 +77,10 @@ def inspect(index_store,stage_store,operation,canonical,shard,*,protections,obje
     revalidate.after_write(plan,staging,shard)
     if index_tx.load(index_store,operation)['head_raw']!=index_current['head_raw']:
         raise ValueError('EPUB index journal changed during inspection')
+    return old,current
+
+
+def _validate_shard_scope(intent,plan,canonical,shard,current):
     selected={row['key'] for row in plan['sources']}
     if len(selected)!=len(plan['sources']):raise ValueError('duplicate selected EPUB source')
     parent_rows=_rows(intent['parent_shard'],'previous shard') if intent['parent_shard'] else {}
@@ -81,31 +89,42 @@ def inspect(index_store,stage_store,operation,canonical,shard,*,protections,obje
         raise ValueError('EPUB observed shard changes unrelated data')
     if any(row['key'] in selected for row in canonical.get('failures',[])):
         raise ValueError('EPUB canonical parent has selected source failures')
-    new_rows=[];prior={}
-    for source,action in zip(plan['sources'],staging['actions']):
-        key=source['key'];old_row=old.get(key);candidate=current.get(key)
-        if not isinstance(candidate,dict):raise ValueError('EPUB selected candidate row is missing')
-        if (old_row is None)!=(source['previous_manifest'] is None):
-            raise ValueError('EPUB canonical source presence differs')
-        if old_row is not None:
-            if (old_row.get('manifest')!=source['previous_manifest']
-                    or old_row.get('source_revision')!=source['previous_revision']
-                    or old_row.get('source_sha256')!=source['previous_source_sha256']):
-                raise ValueError('EPUB canonical source differs from approved parent')
-            _newer(candidate,old_row)
-        if (not candidate or candidate.get('manifest')!=action['root']+'/chapter-manifest.json'
-                or candidate.get('source_sha256')!=action['source_sha256']
-                or candidate.get('source_revision')!=source['source_revision']
-                or candidate.get('processing_roots')!=[action['protection_path']]):
-            raise ValueError('EPUB shard candidate does not match staged content')
-        expected=search_snapshot.canonical(protection.make_record(
-            operation,plan['plan_sha256'],action['root'],staged.intent['created_at']))
-        if protections.inspect(action['protection_path'])!=expected:
-            raise ValueError('EPUB staged protection differs')
-        for item in action['files']:
-            if objects.inspect(action['root'],item['path'])!={'sha256':item['sha256'],'bytes':item['bytes']}:
-                raise ValueError('EPUB staged object differs')
-        prior[key]=old_row;new_rows.append(candidate)
+    return selected
+
+
+def _validate_previous_row(old_row,source):
+    if (old_row is None)!=(source['previous_manifest'] is None):
+        raise ValueError('EPUB canonical source presence differs')
+    if old_row is not None:
+        if (old_row.get('manifest')!=source['previous_manifest']
+                or old_row.get('source_revision')!=source['previous_revision']
+                or old_row.get('source_sha256')!=source['previous_source_sha256']):
+            raise ValueError('EPUB canonical source differs from approved parent')
+
+
+def _validate_candidate_row(candidate,source,action,old_row):
+    if not isinstance(candidate,dict):raise ValueError('EPUB selected candidate row is missing')
+    _validate_previous_row(old_row,source)
+    if old_row is not None:_newer(candidate,old_row)
+    if (not candidate or candidate.get('manifest')!=action['root']+'/chapter-manifest.json'
+            or candidate.get('source_sha256')!=action['source_sha256']
+            or candidate.get('source_revision')!=source['source_revision']
+            or candidate.get('processing_roots')!=[action['protection_path']]):
+        raise ValueError('EPUB shard candidate does not match staged content')
+
+
+def _validate_staged_action(operation,plan,staged,protections,objects,source,action,old_row,candidate):
+    _validate_candidate_row(candidate,source,action,old_row)
+    expected=search_snapshot.canonical(protection.make_record(
+        operation,plan['plan_sha256'],action['root'],staged.intent['created_at']))
+    if protections.inspect(action['protection_path'])!=expected:
+        raise ValueError('EPUB staged protection differs')
+    for item in action['files']:
+        if objects.inspect(action['root'],item['path'])!={'sha256':item['sha256'],'bytes':item['bytes']}:
+            raise ValueError('EPUB staged object differs')
+
+
+def _merge_candidate(canonical,old,new_rows,selected,operation):
     # The operation's target rows are the only rows admitted into the
     # canonical merge. Legacy full-index shard copies are not bulk merged.
     candidate=streams.merge_indexes(canonical,new_rows,[],KIND)
@@ -115,11 +134,18 @@ def inspect(index_store,stage_store,operation,canonical,shard,*,protections,obje
         raise ValueError('EPUB canonical preview changes unselected sources')
     if candidate.get('failures',[])!=canonical.get('failures',[]):
         raise ValueError('EPUB canonical preview changes failure records')
+    return candidate
+
+
+def _verify_final_journals(index_store,stage_store,operation,index_current,staged,plan,staging,shard,revalidate):
     revalidate.after_write(plan,staging,shard)
     again=index_tx.load(index_store,operation);stage_again=stage_tx.load(stage_store,operation)
     if (again is None or again['head_raw']!=index_current['head_raw'] or again['etag']!=index_current['etag']
             or stage_again is None or stage_again.head_raw!=staged.head_raw or stage_again.etag!=staged.etag):
         raise ValueError('EPUB journal changed during canonical preview')
+
+
+def _preview_result(operation,index_current,staged,intent,candidate,selected,prior):
     result={'version':1,'kind':'reader-epub-canonical-preview','operation':operation,
             'index_record_sha256':index_current['head']['record'],'stage_record_sha256':staged.head['record'],
             'parent_canonical_sha256':intent['parent_canonical_sha256'],
@@ -129,3 +155,18 @@ def inspect(index_store,stage_store,operation,canonical,shard,*,protections,obje
             'publication_ready':False,'external_writers_verified':False}
     result['preview_sha256']=hashlib.sha256(search_snapshot.canonical(result)).hexdigest()
     return result
+
+
+def inspect(index_store,stage_store,operation,canonical,shard,*,protections,objects,revalidate):
+    index_current,staged,intent,plan,staging=_load_operation(index_store,stage_store,operation)
+    old,current=_validate_observed_indexes(index_store,operation,index_current,intent,plan,staging,
+                                           canonical,shard,revalidate)
+    selected=_validate_shard_scope(intent,plan,canonical,shard,current)
+    new_rows=[];prior={}
+    for source,action in zip(plan['sources'],staging['actions']):
+        key=source['key'];old_row=old.get(key);candidate=current.get(key)
+        _validate_staged_action(operation,plan,staged,protections,objects,source,action,old_row,candidate)
+        prior[key]=old_row;new_rows.append(candidate)
+    candidate=_merge_candidate(canonical,old,new_rows,selected,operation)
+    _verify_final_journals(index_store,stage_store,operation,index_current,staged,plan,staging,shard,revalidate)
+    return _preview_result(operation,index_current,staged,intent,candidate,selected,prior)

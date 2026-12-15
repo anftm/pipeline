@@ -42,6 +42,12 @@ class ChmSubsetRetirementTests(unittest.TestCase):
                                  'chapter_count': 1}]}
         self.evidence = {manifest(7): 'a' * 64, manifest(8): 'b' * 64}
 
+    def assert_rejected(self, message, check, *args, **kwargs):
+        with self.assertRaises(ValueError) as error:
+            check(*args, **kwargs)
+        self.assertEqual(str(error.exception), message)
+        return error.exception
+
     def partition(self):
         return subset.verify_exact_partition(self.rows, self.batches, self.selected, self.withheld)
 
@@ -83,6 +89,31 @@ class ChmSubsetRetirementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'receipt'):
             self.partition()
 
+    def test_partition_rejects_in_inventory_receipt_then_subset_order(self):
+        cases = (
+            (None, None, None, None, 'invalid exact CHM inventory'),
+            ([row(1), row(1)], None, None, None, 'invalid or duplicate exact CHM inventory'),
+            (self.rows, None, None, None, 'missing exact CHM inventory or prior receipts'),
+            (self.rows, [None], None, None, 'invalid old CHM receipt'),
+            (self.rows, [{**self.batches[0], 'paths': [[]]}], None, None, 'invalid or duplicate old CHM receipt'),
+            (self.rows, self.batches, None, [None], 'subset is not a list'),
+            (self.rows, self.batches, [None], None, 'invalid subset row'),
+            (self.rows, self.batches, self.selected, self.selected, 'subset does not partition every unsubmitted target'),
+        )
+        for rows, batches, selected, withheld, error in cases:
+            with self.subTest(error=error):
+                self.assert_rejected(error, subset.verify_exact_partition, rows, batches, selected, withheld)
+
+    def test_partition_validates_digest_without_normalizing_the_inventory_row(self):
+        number_digest = int('1' * 64)
+        self.rows[1]['sha256'] = self.selected[0]['sha256'] = number_digest
+        self.assertEqual(self.partition(), {
+            'old_receipts': 1, 'old_receipt_bytes': 2, 'selected': 3, 'withheld': 1,
+            'selected_bytes': 12, 'withheld_bytes': 6, 'remote_mutations': 0, 'deletion_authorized': False,
+        })
+        self.selected[0]['sha256'] = str(number_digest)
+        self.assert_rejected('subset row differs from the reviewed exact inventory', self.partition)
+
     def test_cross_source_fallback_uses_route_not_target_sha(self):
         result = self.checklist()
         self.assertEqual(set(result['manifests']), {manifest(7), manifest(8)})
@@ -118,6 +149,39 @@ class ChmSubsetRetirementTests(unittest.TestCase):
             subset.verify_route_limit_inputs(self.rows, [row(3)], self.history,
                                               self.current, self.index, self.evidence)
 
+    def test_route_rejects_in_inventory_history_current_index_then_evidence_order(self):
+        args = [self.rows, self.selected[:1], self.history, self.current, self.index, self.evidence]
+        bad_inputs = (
+            (None, 'invalid route target inventory'),
+            ([{**self.selected[0], 'extra': True}], 'selected target differs from exact inventory'),
+            ({}, 'selected targets or historical routes missing'),
+            ({'v': 2, 'f': {}}, 'invalid current sidecar'),
+            ({'files': [self.index['files'][0]] * 2}, 'invalid or duplicate chapter index key'),
+            (None, 'invalid chapter manifest evidence'),
+        )
+        for pos, (value, error) in enumerate(bad_inputs):
+            with self.subTest(error=error):
+                self.assert_rejected(error, subset.verify_route_limit_inputs,
+                                     *args[:pos], value, *([None] * (5 - pos)))
+
+    def test_route_validates_fallback_shape_even_if_the_key_is_unselected(self):
+        earlier = {'v': 1, 'f': {'no-fallback': {}, 'unrelated': {'f': epub(42)}}}
+        self.history = {'earlier': earlier, **self.history}
+        self.assertEqual(self.checklist()['manifests'], self.evidence)
+        earlier['f']['unrelated']['f'] = []
+        self.assert_rejected('invalid historical fallback', self.checklist)
+
+    def test_malformed_historical_routes_precede_missing_current_mapping(self):
+        self.current['f'].clear()
+        routes = self.history['old-v3']['f']
+        original = routes[self.key]
+        routes[self.key] = None
+        self.assert_rejected('invalid historical route', self.checklist)
+        routes[self.key] = {**original, 'p': manifest(1)}
+        self.assert_rejected('historical CHM route is not evidenced', self.checklist)
+        routes[self.key] = original
+        self.assert_rejected('current CHM route or index is missing', self.checklist)
+
     def graph_proof(self):
         return {'mode': 'actual', 'graph_complete': True, 'buckets': list(graph.BUCKETS),
                 'root_recheck_complete': True, 'reader_acceptance_complete': True,
@@ -142,14 +206,56 @@ class ChmSubsetRetirementTests(unittest.TestCase):
 
     def test_graph_requires_four_buckets_both_sites_aliases_and_no_blockers(self):
         changes = {'mode': 'simulated', 'buckets': list(graph.BUCKETS)[:3], 'graph_complete': False,
+                   'root_recheck_complete': 1, 'reader_acceptance_complete': False,
                    'consumer_receipts': {'hf': True, 'pages': False}, 'rollback_alias_count': 4,
-                   'blockers': ['missing'], 'ambiguous_paths': ['ambiguous']}
+                   'blockers': ['missing'], 'ambiguous_paths': ['ambiguous'], 'remote_mutations': 1}
         for field, value in changes.items():
             with self.subTest(field=field):
                 proof = self.graph_proof()
                 proof[field] = value
                 with self.assertRaisesRegex(ValueError, 'incomplete'):
                     subset.verify_subset_graph_evidence(proof, self.selected, self.withheld)
+
+    def test_graph_scopes_and_withheld_references_are_checked_first(self):
+        check = subset.verify_subset_graph_evidence
+        for chosen, kept, error in (
+            ([], None, 'empty selected or withheld graph scope'),
+            ([None], None, 'invalid or duplicate graph target'),
+            (self.selected * 2, None, 'invalid or duplicate graph target'),
+            (self.selected, self.selected, 'graph target scopes overlap'),
+        ):
+            with self.subTest(error=error):
+                self.assert_rejected(error, check, None, chosen, kept)
+        proof = self.graph_proof()
+        proof['unreferenced_targets'] = None
+        correct = proof['protected_targets'][0]
+        for protected, error in (
+            ([{**correct, 'bytes': 1}], 'invalid graph target references'),
+            ([correct, correct], 'duplicate graph target references'),
+            ([], 'actual graph does not match selected and withheld sets'),
+            ([correct], 'invalid graph target references'),
+        ):
+            with self.subTest(error=error):
+                self.assert_rejected(error, check, {**proof, 'protected_targets': protected},
+                                     self.selected, self.withheld)
+
+    def test_graph_hash_identity_includes_bucket_and_root_evidence_is_first(self):
+        proof = self.graph_proof()
+        root = proof['root_sha256'][0]
+        proof['root_sha256'] = [{**root, 'bucket': bucket} for bucket in graph.BUCKETS]
+        proof['closure_sha256'] = copy.deepcopy(proof['root_sha256'])
+        check = subset.verify_subset_graph_evidence
+        result = check(proof, self.selected, self.withheld)
+        self.assertEqual((result['roots'], result['closure']), (4, 4))
+        proof['closure_sha256'][-1]['sha256'] = 'e' * 64
+        self.assert_rejected('graph root hashes are not bound to the closure', check,
+                             proof, self.selected, self.withheld)
+        proof['closure_sha256'] = None
+        proof['root_sha256'].append(root)
+        self.assert_rejected('duplicate graph SHA-256 evidence', check, proof, self.selected, self.withheld)
+        proof['root_sha256'].pop()
+        self.assert_rejected('actual graph SHA-256 evidence is incomplete', check,
+                             proof, self.selected, self.withheld)
 
     def test_graph_sha_must_bind_root_to_closure_without_duplicates(self):
         proof = self.graph_proof()
@@ -191,6 +297,19 @@ class ChmSubsetRetirementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Reader limits'):
             subset.verify_manifest_bytes({manifest(7): hashlib.sha256(raw).hexdigest()}, {manifest(7): raw})
 
+    def test_manifest_first_rejection_uses_sorted_raw_byte_inventory(self):
+        check = subset.verify_manifest_bytes
+        broken = b'{'
+        broken_sha = hashlib.sha256(broken).hexdigest()
+        expected = {manifest(8): 'a' * 64, manifest(7): broken_sha}
+        raw = {manifest(8): b'wrong bytes', manifest(7): broken}
+        error = self.assert_rejected('selected CHM manifest fails Reader limits', check, expected, raw)
+        self.assertIsInstance(error.__cause__, json.JSONDecodeError)
+        self.assert_rejected('CHM manifest byte identity differs', check, expected,
+                             {**raw, manifest(7): bytearray(broken)})
+        raw.pop(manifest(8))
+        self.assert_rejected('exact CHM manifest byte inventory differs', check, expected, raw)
+
     def cursor(self):
         return {'receipts': [], 'pending': None, 'subset_complete': False,
                 'original_complete': False, 'producer_restore_authorized': False}
@@ -203,6 +322,32 @@ class ChmSubsetRetirementTests(unittest.TestCase):
         self.assertEqual((result['verified'], result['pending']), (1, 2))
         self.assertFalse(result['original_complete'])
         self.assertFalse(result['producer_restore_authorized'])
+
+    def test_cursor_scopes_are_checked_before_claims_receipts_and_pending(self):
+        check = subset.verify_subset_cursor
+        for chosen, kept, error in (
+            ([None], [], 'invalid selected or withheld cursor scope'),
+            ([None], self.withheld, 'cursor scope contains an invalid target'),
+            (self.selected * 2, self.withheld, 'cursor scope contains duplicate targets'),
+            (self.selected[::-1], self.withheld, 'cursor scopes overlap or are not in deterministic order'),
+        ):
+            with self.subTest(error=error):
+                self.assert_rejected(error, check, chosen, kept, None)
+        pending = {'bucket': A, 'status': 'submitted', 'paths': [epub(5)]}
+        receipt = {'bucket': A, 'status': 'verified-absent', 'paths': [epub(2)]}
+        state = {**self.cursor(), 'pending': pending}
+        for extra, error in (
+            ({'original_complete': 0, 'receipts': [None]}, 'invalid subset cursor or original transaction claim'),
+            ({'receipts': [receipt, {'paths': []}]}, 'subset receipt is malformed'),
+            ({'receipts': [receipt, receipt]}, 'subset receipts are duplicated or out of exact order'),
+            ({'receipts': [receipt], 'subset_complete': True}, 'subset pending intent is outside exact order'),
+        ):
+            with self.subTest(error=error):
+                self.assert_rejected(error, check, self.selected, self.withheld, {**state, **extra})
+        result = check(self.selected, self.withheld, self.cursor())
+        self.assertEqual(result, {'verified': 0, 'pending': 0, 'subset_complete': False, 'original_complete': False,
+                                  'producer_restore_authorized': False, 'remote_mutations': 0,
+                                  'deletion_authorized': False})
 
     def test_subset_cursor_rejects_withheld_or_out_of_order_intent(self):
         for pending in ([epub(5)], [epub(3)], [epub(2), epub(2)]):
@@ -250,6 +395,21 @@ class ChmSubsetRetirementTests(unittest.TestCase):
                                                 planned_retention_sha256='c' * 64)
         self.assertEqual(result['root_members'], 2)
         self.assertFalse(result['deletion_authorized'])
+
+    def test_closure_first_rejection_order_and_non_root_shrinkage(self):
+        before, after, ref = self.closure_proofs()
+        check = subset.compare_subset_closure
+        identity = {'old_retention_ref': ref, 'planned_retention_sha256': 'c' * 64}
+        self.assert_rejected('invalid exact retention transition identity', check, None, None,
+                             **{**identity, 'old_retention_ref': list(ref)})
+        self.assert_rejected('actual graph proof incomplete', check, {'mode': 'simulated'}, None, **identity)
+        self.assert_rejected('invalid old root members', check, {**before, 'root_members': None},
+                             {**after, 'root_members': [None]}, **identity)
+        self.assert_rejected('invalid new root members entry', check, before,
+                             {**after, 'root_members': [None], 'closure_sha256': None}, **identity)
+        before['closure_sha256'].append({'bucket': A, 'path': 'no-longer-reachable', 'sha256': 'd' * 64})
+        result = check(before, after, **identity)
+        self.assertEqual((result['old_closure'], result['new_closure']), (3, 2))
 
     def test_closure_rejects_unreviewed_changes(self):
         before, after, ref = self.closure_proofs()
@@ -325,6 +485,10 @@ class ChmSubsetRetirementTests(unittest.TestCase):
                                                 self.withheld, before_raw=raw)
         with self.assertRaisesRegex(ValueError, 'before bytes'):
             subset.compare_subset_overlay_graph(before, after, self.withheld, before_raw=raw + b' ')
+        self.assert_rejected('overlay before bytes do not match the original graph retention SHA',
+                             subset.compare_subset_overlay_graph, None, after, self.withheld, before_raw=raw)
+        self.assert_rejected('withheld target identity is invalid or duplicate', subset.compare_subset_overlay_graph,
+                             None, after, self.withheld * 2, before_raw=raw)
         before, after, ref = self.closure_proofs()
         before['root_members'].pop(0)
         after['root_members'].pop(0)

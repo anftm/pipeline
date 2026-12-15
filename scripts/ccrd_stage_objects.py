@@ -47,69 +47,141 @@ def _identity(path: Path) -> dict:
     return {'sha256': digest.hexdigest(), 'bytes': size}
 
 
-def _validate(plan: dict) -> dict:
+def _validate_plan_header(plan: dict) -> None:
     if (not isinstance(plan, dict) or plan.get('version') != 1
             or plan.get('kind') != 'ccrd-cw0-local-staging-plan' or plan.get('publication_ready') is not False
             or plan.get('remote_writes') != 0 or not isinstance(plan.get('manifest'), dict)):
         raise ValueError('invalid inert CCRD staging plan')
+
+
+def _validate_generation_identity(plan: dict) -> tuple[str, dict]:
     generation, manifest, identity = plan.get('generation'), plan['manifest'], plan.get('identity')
     if (not isinstance(generation, str) or not GEN.fullmatch(generation)
             or not isinstance(identity, dict) or generation != 'ccrd-four-' + hashlib.sha256(lifecycle.canonical(identity)).hexdigest()
             or manifest.get('generation') != generation):
         raise ValueError('CCRD staging generation identity differs')
+    return generation, manifest
+
+
+def _validate_manifest_identity(plan: dict, manifest: dict) -> list[dict]:
     refs = lifecycle.references(manifest, 'current.json')
     if hashlib.sha256(lifecycle.canonical(manifest)).hexdigest() != plan.get('manifest_sha256'):
         raise ValueError('CCRD staging manifest identity differs')
+    return refs
+
+
+def _validate_object_list(plan: dict) -> list[dict]:
     entries = plan.get('objects')
     if not isinstance(entries, list) or not entries:
         raise ValueError('CCRD staging plan has no objects')
+    return entries
+
+
+def _expected_object_paths(refs: list[dict], generation: str, entries: list[dict]) -> dict:
     target_refs = [item for item in refs if item['path'].startswith(f'generations/{generation}/')]
     expected_paths = {item['path']: (item['sha256'], item['bytes']) for item in target_refs}
     if len(expected_paths) != len(target_refs) or len(expected_paths) != len(entries):
         raise ValueError('CCRD staging object count differs from manifest')
+    return expected_paths
+
+
+def _validate_staging_entry(entry: dict, generation: str, expected_paths: dict) -> None:
+    if not isinstance(entry, dict) or set(entry) != {'kind', 'source', 'source_path', 'target', 'sha256', 'bytes'}:
+        raise ValueError('invalid CCRD staging entry')
+    target = entry['target']
+    if not isinstance(target, str) or not target.startswith(f'generations/{generation}/'):
+        raise ValueError('invalid CCRD staging target')
+    lifecycle.safe_path(target)
+    if (entry['kind'] not in {'metadata', 'archive', 'CW database'} or entry['source'] not in {'parent', 'candidate'}
+            or type(entry['bytes']) is not int or entry['bytes'] < 1 or entry['bytes'] > MAX_BYTES
+            or expected_paths.pop(target, None) != (entry['sha256'], entry['bytes'])):
+        raise ValueError('CCRD staging entry is not an exact manifest member')
+    lifecycle.sha(entry['sha256'])
+
+
+def _validate_staging_entries(entries: list[dict], generation: str, expected_paths: dict) -> None:
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {'kind', 'source', 'source_path', 'target', 'sha256', 'bytes'}:
-            raise ValueError('invalid CCRD staging entry')
-        target = entry['target']
-        if not isinstance(target, str) or not target.startswith(f'generations/{generation}/'):
-            raise ValueError('invalid CCRD staging target')
-        lifecycle.safe_path(target)
-        if (entry['kind'] not in {'metadata', 'archive', 'CW database'} or entry['source'] not in {'parent', 'candidate'}
-                or type(entry['bytes']) is not int or entry['bytes'] < 1 or entry['bytes'] > MAX_BYTES
-                or expected_paths.pop(target, None) != (entry['sha256'], entry['bytes'])):
-            raise ValueError('CCRD staging entry is not an exact manifest member')
-        lifecycle.sha(entry['sha256'])
+        _validate_staging_entry(entry, generation, expected_paths)
     if expected_paths:
         raise ValueError('CCRD staging plan omits manifest members')
+
+
+def _validate(plan: dict) -> dict:
+    _validate_plan_header(plan)
+    generation, manifest = _validate_generation_identity(plan)
+    refs = _validate_manifest_identity(plan, manifest)
+    entries = _validate_object_list(plan)
+    expected_paths = _expected_object_paths(refs, generation, entries)
+    _validate_staging_entries(entries, generation, expected_paths)
     return manifest
 
 
-def _local_map(plan: dict, parent_root: Path, candidate_root: Path, candidate_cw: Path) -> dict[str, Path]:
+def _parent_prefix(plan: dict) -> str:
     parent = plan['identity']['parent_generation']
     if not isinstance(parent, str) or not GEN.fullmatch(parent):
         raise ValueError('CCRD staging plan lacks an exact parent generation')
-    prefix = f'generations/{parent}/'
+    return f'generations/{parent}/'
+
+
+def _local_entry_path(plan: dict, entry: dict, source: str, prefix: str,
+                      parent_root: Path, candidate_root: Path, candidate_cw: Path) -> Path:
+    if entry['kind'] == 'CW database':
+        if entry['source'] != 'candidate' or source != plan['identity']['cw_database']['parent_path']:
+            raise ValueError('invalid CW database staging origin')
+        return candidate_cw
+    if not source.startswith(prefix):
+        raise ValueError('CCRD staging source is outside the parent generation')
+    relative = source[len(prefix):]
+    expected_source = 'parent' if entry['kind'] == 'archive' else (
+        'candidate' if relative in metadata.PATHS else 'parent')
+    if entry['source'] != expected_source:
+        raise ValueError('CCRD staging origin is not permitted')
+    return metadata._input(candidate_root if expected_source == 'candidate' else parent_root, relative)
+
+
+def _local_map(plan: dict, parent_root: Path, candidate_root: Path, candidate_cw: Path) -> dict[str, Path]:
+    prefix = _parent_prefix(plan)
     result = {}
     for entry in plan['objects']:
         source = entry['source_path']
         if not isinstance(source, str):
             raise TypeError('invalid CCRD staging source')
         lifecycle.safe_path(source)
-        if entry['kind'] == 'CW database':
-            if entry['source'] != 'candidate' or source != plan['identity']['cw_database']['parent_path']:
-                raise ValueError('invalid CW database staging origin')
-            path = candidate_cw
-        else:
-            if not source.startswith(prefix):
-                raise ValueError('CCRD staging source is outside the parent generation')
-            relative = source[len(prefix):]
-            expected_source = 'parent' if entry['kind'] == 'archive' else (
-                'candidate' if relative in metadata.PATHS else 'parent')
-            if entry['source'] != expected_source:
-                raise ValueError('CCRD staging origin is not permitted')
-            path = metadata._input(candidate_root if expected_source == 'candidate' else parent_root, relative)
-        result[entry['target']] = path
+        result[entry['target']] = _local_entry_path(
+            plan, entry, source, prefix, parent_root, candidate_root, candidate_cw)
     return result
+
+
+def _verify_local_files(entries: list[dict], local_files: dict) -> None:
+    if not isinstance(local_files, dict) or set(local_files) != {item['target'] for item in entries}:
+        raise ValueError('local staging files do not exactly cover the generation')
+    for item in entries:
+        expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
+        if _identity(local_files[item['target']]) != expected:
+            raise ValueError('CCRD staging local file differs: ' + item['target'])
+
+
+def _stage_object(store: Store, item: dict, local_files: dict, before_create) -> bool:
+    expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
+    key, path = item['target'], local_files[item['target']]
+    observed = store.inspect(key)
+    created = False
+    if observed is None:
+        # The caller rechecks live source, journal and parent for each
+        # object. This is not an external-writer fence or cross-object CAS.
+        before_create()
+        try:
+            store.create(key, path, expected)
+        except Exception:
+            observed = store.inspect(key)
+            if observed != expected:
+                raise
+        else:
+            observed = store.inspect(key)
+        created = True
+    if observed != expected:
+        raise ValueError('CCRD staged object readback differs: ' + key)
+    return created
 
 
 def stage(plan: dict, *, approved_description: dict, parent_root: Path, candidate_root: Path,
@@ -120,32 +192,11 @@ def stage(plan: dict, *, approved_description: dict, parent_root: Path, candidat
         raise ValueError('CCRD staging plan differs from the approved four-source candidate')
     entries = plan['objects']
     local_files = _local_map(plan, parent_root, candidate_root, candidate_cw)
-    if not isinstance(local_files, dict) or set(local_files) != {item['target'] for item in entries}:
-        raise ValueError('local staging files do not exactly cover the generation')
-    for item in entries:
-        expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
-        if _identity(local_files[item['target']]) != expected:
-            raise ValueError('CCRD staging local file differs: ' + item['target'])
+    _verify_local_files(entries, local_files)
     written = 0
     for item in entries:
-        expected = {'sha256': item['sha256'], 'bytes': item['bytes']}
-        key, path = item['target'], local_files[item['target']]
-        observed = store.inspect(key)
-        if observed is None:
-            # The caller rechecks live source, journal and parent for each
-            # object. This is not an external-writer fence or cross-object CAS.
-            before_create()
-            try:
-                store.create(key, path, expected)
-            except Exception:
-                observed = store.inspect(key)
-                if observed != expected:
-                    raise
-            else:
-                observed = store.inspect(key)
+        if _stage_object(store, item, local_files, before_create):
             written += 1
-        if observed != expected:
-            raise ValueError('CCRD staged object readback differs: ' + key)
     if store.parent_pointer() != parent:
         raise ValueError('CCRD current pointer changed while staging')
     return {'version': 1, 'kind': 'ccrd-cw0-staged-objects', 'generation': manifest['generation'],

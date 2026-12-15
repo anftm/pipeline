@@ -34,25 +34,33 @@ def validated(catalog):
     return redirects
 
 
+def _validate_rewrite_base(base):
+    if not isinstance(base, dict) or base.get('v') != 1 or not isinstance(base.get('f'), dict):
+        raise ValueError('invalid base sidecar')
+
+
+def _rewrite_entry(entry, redirects):
+    if not isinstance(entry, dict):
+        raise ValueError('invalid canonical sidecar entry')
+    default = entry.get('b') or shared.READER_ASSETS_BUCKET
+    touched = False
+    for field, qualifier in PATH_FIELDS:
+        value = entry.get(field)
+        bucket = entry.get(qualifier) or default
+        if isinstance(value, str) and value in redirects and bucket == BUCKET:
+            entry[field] = redirects[value]
+            touched = True
+    return touched
+
+
 def rewrite(base, redirects):
     """Rewrite only exact bucket-qualified compact route paths, including aliases."""
     validated({FIELD: redirects})
-    if not isinstance(base, dict) or base.get('v') != 1 or not isinstance(base.get('f'), dict):
-        raise ValueError('invalid base sidecar')
+    _validate_rewrite_base(base)
     result = copy.deepcopy(base)
     changed = 0
     for entry in result['f'].values():
-        if not isinstance(entry, dict):
-            raise ValueError('invalid canonical sidecar entry')
-        default = entry.get('b') or shared.READER_ASSETS_BUCKET
-        touched = False
-        for field, qualifier in PATH_FIELDS:
-            value = entry.get(field)
-            bucket = entry.get(qualifier) or default
-            if isinstance(value, str) and value in redirects and bucket == BUCKET:
-                entry[field] = redirects[value]
-                touched = True
-        changed += int(touched)
+        changed += int(_rewrite_entry(entry, redirects))
     # No exact old path may silently survive in an unknown field or metadata.
     # A cross-bucket collision is conservatively blocked as well.
     import json

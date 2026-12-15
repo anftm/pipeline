@@ -107,6 +107,10 @@ def branch_revisions(token: str, owner: str, repo: str) -> dict[str, str]:
         if all(revisions.get(branch) for branch in required) or len(data) < 100:
             break
         page += 1
+    return _require_branch_revisions(owner, repo, required, revisions)
+
+
+def _require_branch_revisions(owner, repo, required, revisions):
     missing = [branch for branch in required if not revisions.get(branch)]
     if missing:
         raise RuntimeError(f"{owner}/{repo} is missing branches: {', '.join(missing)}")
@@ -227,6 +231,101 @@ def sanitize_repository(repository: Path) -> None:
     hooks.mkdir()
 
 
+def _discard_source_author(author):
+    return (not isinstance(author, str) or AUTHOR_IMAGE_RE.fullmatch(author)
+            or AUTHOR_LAYOUT_RESIDUE_RE.fullmatch(author) or RAW_RECORD_AUTHOR_RE.search(author)
+            or AUTHOR_ANGLE_RESIDUE_RE.fullmatch(author))
+
+
+def _clean_author_layout(author):
+    author = AUTHOR_LAYOUT_MARK_RE.sub("", author).strip()
+    author = AUTHOR_IMAGE_FRAGMENT_RE.sub("", author).strip()
+    author = clean_legacy_image_markup(author)
+    return AUTHOR_ANGLE_NOTE_RE.sub(r"\1", author).strip(" <>\t\r\n")
+
+
+def _clean_author_brackets(author):
+    author = NON_AUTHOR_BRACKET_SEGMENT_RE.sub("", author)
+    author = SQUARE_BRACKET_RE.sub("", author).strip()
+    return TRUNCATED_LATIN_ANNOTATION_RE.sub("", author).strip()
+
+
+def _trim_unclosed_author_parentheses(author):
+    if author.count("(") > author.count(")") and author.rfind("(") > 0:
+        author = author[:author.rfind("(")].strip()
+    if author.count("（") > author.count("）") and author.rfind("（") > 0:
+        author = author[:author.rfind("（")].strip()
+    return author
+
+
+def _trim_author_parenthesis_edges(author):
+    if author.startswith("(") and ")" not in author:
+        author = author[1:].strip()
+    elif author.endswith(")") and "(" not in author:
+        author = author[:-1].strip()
+    if author.startswith("（") and "）" not in author:
+        author = author[1:].strip()
+    elif author.endswith("）") and "（" not in author:
+        author = author[:-1].strip()
+    return author
+
+
+def _trim_unbalanced_author_edges(author):
+    return _trim_author_parenthesis_edges(_trim_unclosed_author_parentheses(author))
+
+
+def _clean_author_wrappers(author):
+    match = WRAPPED_AUTHOR_RE.fullmatch(author)
+    value = next((group for group in match.groups() if group is not None), None) if match else None
+    return value.strip() if value is not None else author
+
+
+def _clean_author_credits(author):
+    match = AUTHOR_MISSING_BOOK_OPEN_RE.fullmatch(author)
+    if match:
+        author = f"《{match.group(1)}》{match.group(2)}"
+    match = AUTHOR_PUBLISHER_CREDIT_RE.fullmatch(author)
+    if match:
+        author = match.group(1).strip()
+    return author
+
+
+def _clean_legacy_author(author):
+    if _discard_source_author(author):
+        return None
+    author = _clean_author_layout(author)
+    if NON_AUTHOR_ANGLE_NOTE_RE.fullmatch(author):
+        return None
+    author = _clean_author_brackets(author)
+    author = _trim_unbalanced_author_edges(author)
+    author = _clean_author_wrappers(author)
+    author = _clean_author_credits(author)
+    author = AUTHOR_REVIEW_NOTE_RE.sub("", author)
+    author = author.replace("？", "/").rstrip("、，；：/").strip()
+    if _invalid_cleaned_author(author):
+        return None
+    return author or None
+
+
+def _invalid_cleaned_author(author):
+    if (len(author) > 80 or AUTHOR_PLACEHOLDER_RE.search(author)
+            or AUTHOR_TITLE_PREFIX_RE.search(author) or AUTHOR_DATE_STATEMENT_RE.search(author)
+            or AUTHOR_PURE_NOISE_RE.fullmatch(author) or AUTHOR_OCR_RESIDUE_RE.fullmatch(author)
+            or AUTHOR_MISPARSED_PROSE_RE.search(author)):
+        return True
+    return any(author.count(opening) != author.count(closing)
+               for opening, closing in AUTHOR_DELIMITER_PAIRS)
+
+
+def _clean_author_list(authors):
+    normalized = []
+    for author in authors:
+        cleaned = _clean_legacy_author(author)
+        if cleaned:
+            normalized.append(cleaned)
+    return normalized
+
+
 def clean_legacy_image_markup(value):
     if isinstance(value, str):
         cleaned = value
@@ -243,56 +342,7 @@ def clean_legacy_image_markup(value):
         cleaned = {key: clean_legacy_image_markup(item) for key, item in value.items()}
         authors = value.get("authors")
         if isinstance(authors, list):
-            normalized = []
-            for author in authors:
-                if (not isinstance(author, str) or AUTHOR_IMAGE_RE.fullmatch(author)
-                        or AUTHOR_LAYOUT_RESIDUE_RE.fullmatch(author) or RAW_RECORD_AUTHOR_RE.search(author)
-                        or AUTHOR_ANGLE_RESIDUE_RE.fullmatch(author)):
-                    continue
-                author = AUTHOR_LAYOUT_MARK_RE.sub("", author).strip()
-                author = AUTHOR_IMAGE_FRAGMENT_RE.sub("", author).strip()
-                author = clean_legacy_image_markup(author)
-                author = AUTHOR_ANGLE_NOTE_RE.sub(r"\1", author).strip(" <>\t\r\n")
-                if NON_AUTHOR_ANGLE_NOTE_RE.fullmatch(author):
-                    continue
-                author = NON_AUTHOR_BRACKET_SEGMENT_RE.sub("", author)
-                author = SQUARE_BRACKET_RE.sub("", author).strip()
-                author = TRUNCATED_LATIN_ANNOTATION_RE.sub("", author).strip()
-                if author.count("(") > author.count(")") and author.rfind("(") > 0:
-                    author = author[:author.rfind("(")].strip()
-                if author.count("（") > author.count("）") and author.rfind("（") > 0:
-                    author = author[:author.rfind("（")].strip()
-                if author.startswith("(") and ")" not in author:
-                    author = author[1:].strip()
-                elif author.endswith(")") and "(" not in author:
-                    author = author[:-1].strip()
-                if author.startswith("（") and "）" not in author:
-                    author = author[1:].strip()
-                elif author.endswith("）") and "（" not in author:
-                    author = author[:-1].strip()
-                match = WRAPPED_AUTHOR_RE.fullmatch(author)
-                value = next((group for group in match.groups() if group is not None), None) if match else None
-                author = value.strip() if value is not None else author
-                match = AUTHOR_MISSING_BOOK_OPEN_RE.fullmatch(author)
-                if match:
-                    author = f"《{match.group(1)}》{match.group(2)}"
-                match = AUTHOR_PUBLISHER_CREDIT_RE.fullmatch(author)
-                if match:
-                    author = match.group(1).strip()
-                author = AUTHOR_REVIEW_NOTE_RE.sub("", author)
-                author = author.replace("？", "/").rstrip("、，；：/").strip()
-                if (len(author) > 80 or AUTHOR_PLACEHOLDER_RE.search(author)
-                        or AUTHOR_TITLE_PREFIX_RE.search(author)
-                        or AUTHOR_DATE_STATEMENT_RE.search(author)
-                        or AUTHOR_PURE_NOISE_RE.fullmatch(author)
-                        or AUTHOR_OCR_RESIDUE_RE.fullmatch(author)
-                        or AUTHOR_MISPARSED_PROSE_RE.search(author)
-                        or any(author.count(opening) != author.count(closing)
-                               for opening, closing in AUTHOR_DELIMITER_PAIRS)):
-                    continue
-                if author:
-                    normalized.append(author)
-            cleaned["authors"] = normalized
+            cleaned["authors"] = _clean_author_list(authors)
         return cleaned
     return value
 
@@ -334,105 +384,119 @@ def article_id(article: dict) -> str:
     return hashlib.md5(value.encode()).hexdigest()[:10]
 
 
+def _validate_metadata_override(override, override_path, publication_id, old_article_id):
+    if (not isinstance(override, dict) or override.get("version") != 1
+            or override.get("publication_id") != publication_id or override.get("article_id") != old_article_id
+            or not isinstance(override.get("new_article_id"), str)
+            or not isinstance(override.get("article"), dict) or not isinstance(override.get("metadata"), dict)
+            or set(override["metadata"]) - {"title", "authors", "dates", "tags"}):
+        raise RuntimeError(f"invalid article metadata override: {override_path}")
+
+
+def _locate_override_source(parsed, publication_id, old_article_id, override_path):
+    matches = []
+    for metadata_path in parsed.glob("*/*/*.metadata"):
+        if metadata_path.stem == publication_id:
+            matches.extend(metadata_path.parent.glob(f"*/{old_article_id}.json"))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"article metadata override expected one parsed article, found {len(matches)}: {override_path}"
+        )
+    return matches[0]
+
+
+def _override_identity_matches(article, expected):
+    identity_fields = ("title", "authors", "dates", "is_range_date")
+    defaults = {"title": [], "authors": [], "dates": [], "is_range_date": False}
+    return (isinstance(article, dict) and all(
+        article.get(key, defaults[key]) == expected.get(key, defaults[key]) for key in identity_fields))
+
+
+def _apply_one_metadata_override(parsed, override_path):
+    publication_id, old_article_id = override_path.parent.name, override_path.stem
+    override = json.loads(override_path.read_text(encoding="utf-8"))
+    _validate_metadata_override(override, override_path, publication_id, old_article_id)
+    source = _locate_override_source(parsed, publication_id, old_article_id, override_path)
+    article = json.loads(source.read_text(encoding="utf-8"))
+    if not _override_identity_matches(article, override["article"]):
+        raise RuntimeError(f"article metadata override source identity changed: {override_path}")
+    article.update({key: value for key, value in override["metadata"].items() if key != "tags"})
+    new_article_id = article_id(article)
+    if new_article_id != override["new_article_id"]:
+        raise RuntimeError(f"article metadata override target identity changed: {override_path}")
+    target = source.parent.parent / new_article_id[:3] / f"{new_article_id}.json"
+    target_tags, source_tags = target.with_suffix(".tags"), source.with_suffix(".tags")
+    if target != source and (target.exists() or target_tags.exists()):
+        raise RuntimeError(f"article metadata override target already exists: {override_path}")
+    source.write_text(json.dumps(article, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if "tags" in override["metadata"]:
+        source_tags.write_text(json.dumps(override["metadata"]["tags"], ensure_ascii=False, separators=(",", ":")),
+                               encoding="utf-8")
+    if target != source:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        if source_tags.exists():
+            source_tags.rename(target_tags)
+
+
 def apply_metadata_overrides(parsed: Path, config: Path) -> None:
     root = config / "metadata_overrides"
     if not root.exists():
         return
     for override_path in sorted(root.glob("*/*.json")):
-        publication_id = override_path.parent.name
-        old_article_id = override_path.stem
-        override = json.loads(override_path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(override, dict) or override.get("version") != 1
-            or override.get("publication_id") != publication_id
-            or override.get("article_id") != old_article_id
-            or not isinstance(override.get("new_article_id"), str)
-            or not isinstance(override.get("article"), dict)
-            or not isinstance(override.get("metadata"), dict)
-            or set(override["metadata"]) - {"title", "authors", "dates", "tags"}
-        ):
-            raise RuntimeError(f"invalid article metadata override: {override_path}")
-        matches = []
-        for metadata_path in parsed.glob("*/*/*.metadata"):
-            if metadata_path.stem == publication_id:
-                matches.extend(metadata_path.parent.glob(f"*/{old_article_id}.json"))
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"article metadata override expected one parsed article, found {len(matches)}: {override_path}"
-            )
-        source = matches[0]
-        article = json.loads(source.read_text(encoding="utf-8"))
-        identity_fields = ("title", "authors", "dates", "is_range_date")
-        if not isinstance(article, dict) or any(
-            article.get(key, False if key == "is_range_date" else []) != override["article"].get(
-                key, False if key == "is_range_date" else []
-            )
-            for key in identity_fields
-        ):
-            raise RuntimeError(f"article metadata override source identity changed: {override_path}")
-        article.update({key: value for key, value in override["metadata"].items() if key != "tags"})
-        new_article_id = article_id(article)
-        if new_article_id != override["new_article_id"]:
-            raise RuntimeError(f"article metadata override target identity changed: {override_path}")
-        target = source.parent.parent / new_article_id[:3] / f"{new_article_id}.json"
-        target_tags = target.with_suffix(".tags")
-        source_tags = source.with_suffix(".tags")
-        if target != source and (target.exists() or target_tags.exists()):
-            raise RuntimeError(f"article metadata override target already exists: {override_path}")
-        source.write_text(json.dumps(article, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        if "tags" in override["metadata"]:
-            source_tags.write_text(
-                json.dumps(override["metadata"]["tags"], ensure_ascii=False, separators=(",", ":")),
-                encoding="utf-8",
-            )
-        if target != source:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source.rename(target)
-            if source_tags.exists():
-                source_tags.rename(target_tags)
+        _apply_one_metadata_override(parsed, override_path)
+
+
+def _clean_archive9_authors(authors):
+    cleaned = []
+    for author in authors:
+        if author == "××":
+            continue
+        if author == "贵州省委工作组?":
+            author = "贵州省委工作组"
+        if author == "—毛远新给毛泽东的报告":
+            author = "毛远新给毛泽东的报告"
+        if author == ARCHIVE9_JOINED_CREDIT:
+            cleaned.append(author.replace("/", "、"))
+            continue
+        cleaned.extend(part.strip() for part in re.split(r"[/；;]", author) if part.strip())
+    return cleaned
+
+
+def _clean_archive24_authors(authors):
+    return [part.strip() for author in authors for part in author.split("/") if part.strip()]
+
+
+def _clean_article_authors(cleaned, archive_id):
+    if not isinstance(cleaned, dict) or not isinstance(cleaned.get("authors"), list):
+        return cleaned
+    if archive_id == 9:
+        cleaned["authors"] = _clean_archive9_authors(cleaned["authors"])
+    elif archive_id == 24:
+        cleaned["authors"] = _clean_archive24_authors(cleaned["authors"])
+    return cleaned
+
+
+def _clean_article_file(article_path, archive_id):
+    article = json.loads(article_path.read_text(encoding="utf-8"))
+    cleaned = clean_legacy_image_markup(article)
+    if archive_id == 24 and has_replacement_character(cleaned):
+        article_path.unlink()
+        article_path.with_suffix(".tags").unlink(missing_ok=True)
+        return True
+    if archive_id in DROP_EMPTY_CONTENT_ARCHIVE_IDS and not has_article_content(cleaned):
+        article_path.unlink()
+        article_path.with_suffix(".tags").unlink(missing_ok=True)
+        return False
+    cleaned = _clean_article_authors(cleaned, archive_id)
+    article_path.write_text(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return False
 
 
 def clean_selected_archive_parsed(parsed: Path, archive_id: int) -> None:
     if archive_id not in CLEANUP_ARCHIVE_IDS:
         return
-    corrupt_articles_removed = 0
-    for article_path in parsed.rglob("*.json"):
-        article = json.loads(article_path.read_text(encoding="utf-8"))
-        cleaned = clean_legacy_image_markup(article)
-        if archive_id == 24 and has_replacement_character(cleaned):
-            article_path.unlink()
-            article_path.with_suffix(".tags").unlink(missing_ok=True)
-            corrupt_articles_removed += 1
-            continue
-        if archive_id in DROP_EMPTY_CONTENT_ARCHIVE_IDS and not has_article_content(cleaned):
-            article_path.unlink()
-            article_path.with_suffix(".tags").unlink(missing_ok=True)
-            continue
-        if archive_id == 9 and isinstance(cleaned, dict) and isinstance(cleaned.get("authors"), list):
-            authors = []
-            for author in cleaned["authors"]:
-                if author == "××":
-                    continue
-                if author == "贵州省委工作组?":
-                    author = "贵州省委工作组"
-                if author == "—毛远新给毛泽东的报告":
-                    author = "毛远新给毛泽东的报告"
-                if author == ARCHIVE9_JOINED_CREDIT:
-                    authors.append(author.replace("/", "、"))
-                    continue
-                authors.extend(part.strip() for part in re.split(r"[/；;]", author) if part.strip())
-            cleaned["authors"] = authors
-        elif archive_id == 24 and isinstance(cleaned, dict) and isinstance(cleaned.get("authors"), list):
-            cleaned["authors"] = [
-                part.strip()
-                for author in cleaned["authors"]
-                for part in author.split("/")
-                if part.strip()
-            ]
-        article_path.write_text(
-            json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+    corrupt_articles_removed = sum(_clean_article_file(path, archive_id) for path in parsed.rglob("*.json"))
     if corrupt_articles_removed:
         print(f"archive {archive_id}: removed {corrupt_articles_removed} articles containing U+FFFD text")
 
@@ -532,22 +596,22 @@ def build_candidate(token: str, helper: Path, root: Path, archive_id: int, revis
             'diff_name_status': diff, 'content_review': content_review, 'remote_writes': 0}
 
 
-def publish_candidate(token: str, root: Path, candidate: dict, *, checkpoint) -> bool:
-    """Publish one exact local candidate, with source rechecks and one leased push."""
+def _validate_publish_candidate(candidate):
     archive_id = candidate.get('archive')
     if (candidate.get('kind') != 'bha-parsed-local-candidate' or candidate.get('version') != 1
             or type(archive_id) is not int or not 0 <= archive_id < 32
             or type(candidate.get('changed')) is not bool or candidate.get('remote_writes') != 0):
         raise ValueError('invalid parsed candidate')
     revisions = candidate['revisions']
+    identities = [*revisions.values(), candidate['helper_revision'], candidate['tree'],
+                  candidate['commit'], candidate['before_tree']]
     if set(revisions) != {*INPUT_BRANCHES, PARSED_BRANCH} or any(
-            not re.fullmatch(r'[0-9a-f]{40}', str(x)) for x in
-            [*revisions.values(), candidate['helper_revision'], candidate['tree'], candidate['commit'], candidate['before_tree']]):
+            not re.fullmatch(r'[0-9a-f]{40}', str(value)) for value in identities):
         raise ValueError('candidate identities incomplete')
-    repo = f'{REPOSITORY_PREFIX}{archive_id}'
-    parsed = root / repo / PARSED_BRANCH
-    secure_home = root / repo / 'push-home'
-    env = clean_environment(); env['HOME'] = str(secure_home)
+    return archive_id, revisions
+
+
+def _verify_candidate_checkout(parsed, env, candidate, revisions):
     if run_output(['git', 'rev-parse', candidate['commit'] + '^{tree}'], cwd=parsed, env=env) != candidate['tree']:
         raise ValueError('candidate commit/tree mismatch')
     if run_output(['git', 'rev-parse', revisions[PARSED_BRANCH] + '^{tree}'], cwd=parsed, env=env) != candidate['before_tree']:
@@ -557,22 +621,28 @@ def publish_candidate(token: str, root: Path, candidate: dict, *, checkpoint) ->
         raise ValueError('candidate reviewed changes differ')
     if candidate['changed'] != (candidate['tree'] != candidate['before_tree']):
         raise ValueError('candidate change flag differs')
-    def fresh():
-        if (branch_revisions(token, MIRROR_OWNER, repo) != revisions
-                or ref_revision(token, UPSTREAM_OWNER, 'ocr_helper', 'main') != candidate['helper_revision']):
-            raise RuntimeError('parsed build inputs changed; review a new candidate')
-    fresh()
-    if not candidate['changed']:
-        if candidate['commit'] != revisions[PARSED_BRANCH]:
-            raise ValueError('no-op candidate commit differs')
-        checkpoint({'status': 'no-change', 'candidate': candidate, 'push_attempts': 0})
-        fresh()
-        return False
+
+
+def _assert_publish_inputs_fresh(token, repo, revisions, candidate):
+    if (branch_revisions(token, MIRROR_OWNER, repo) != revisions
+            or ref_revision(token, UPSTREAM_OWNER, 'ocr_helper', 'main') != candidate['helper_revision']):
+        raise RuntimeError('parsed build inputs changed; review a new candidate')
+
+
+def _publish_no_change(token, repo, revisions, candidate, checkpoint):
+    if candidate['commit'] != revisions[PARSED_BRANCH]:
+        raise ValueError('no-op candidate commit differs')
+    checkpoint({'status': 'no-change', 'candidate': candidate, 'push_attempts': 0})
+    _assert_publish_inputs_fresh(token, repo, revisions, candidate)
+    return False
+
+
+def _push_candidate(token, repo, parsed, secure_home, env, revisions, candidate, checkpoint):
     identity = run_output(['git', 'show', '-s', '--format=%an <%ae>|%cn <%ce>', candidate['commit']], cwd=parsed, env=env)
     if identity != 'vomebook <vomebook@gmail.com>|vomebook <vomebook@gmail.com>':
         raise ValueError('candidate author/committer differs')
     checkpoint({'status': 'push-intent', 'candidate': candidate, 'push_attempts': 1})
-    fresh()
+    _assert_publish_inputs_fresh(token, repo, revisions, candidate)
     error = None
     try:
         run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'http.proxy=',
@@ -589,6 +659,20 @@ def publish_candidate(token: str, root: Path, candidate: dict, *, checkpoint) ->
     checkpoint({'status': 'published', 'candidate': candidate, 'push_attempts': 1,
                 'observed_commit': observed, 'push_error': error})
     return True
+
+
+def publish_candidate(token: str, root: Path, candidate: dict, *, checkpoint) -> bool:
+    """Publish one exact local candidate, with source rechecks and one leased push."""
+    archive_id, revisions = _validate_publish_candidate(candidate)
+    repo = f'{REPOSITORY_PREFIX}{archive_id}'
+    parsed = root / repo / PARSED_BRANCH
+    secure_home = root / repo / 'push-home'
+    env = clean_environment(); env['HOME'] = str(secure_home)
+    _verify_candidate_checkout(parsed, env, candidate, revisions)
+    _assert_publish_inputs_fresh(token, repo, revisions, candidate)
+    if not candidate['changed']:
+        return _publish_no_change(token, repo, revisions, candidate, checkpoint)
+    return _push_candidate(token, repo, parsed, secure_home, env, revisions, candidate, checkpoint)
 
 
 def build_archive(token: str, helper: Path, root: Path, archive_id: int, revisions: dict[str, str]) -> bool:
@@ -631,6 +715,59 @@ def output(name: str, value: str) -> None:
     print(f"{name}={value}")
 
 
+def _current_revisions(token, selected):
+    current = {}
+    for archive_id in selected:
+        repo = f"{REPOSITORY_PREFIX}{archive_id}"
+        current[archive_id] = branch_revisions(token, MIRROR_OWNER, repo)
+    return current
+
+
+def _changed_archives(selected, archives, current, helper_revision):
+    return [archive_id for archive_id in selected
+            if FORCE_REBUILD or archives.get(str(archive_id)) != source_snapshot(current[archive_id], helper_revision)]
+
+
+def _process_archive(token, root, archive_id, upstream, current, helper_revision, helper, built, synced):
+    repo = f"{REPOSITORY_PREFIX}{archive_id}"
+    if FORCE_REBUILD or needs_local_build(current, upstream):
+        helper = helper or prepare_helper(root, git_environment(token), helper_revision)
+        build_archive(token, helper, root, archive_id, current)
+        built.append(archive_id)
+    elif current[PARSED_BRANCH] != upstream[PARSED_BRANCH]:
+        latest = branch_revisions(token, MIRROR_OWNER, repo)
+        if latest != current:
+            raise RuntimeError(f"{MIRROR_OWNER}/{repo} changed before parsed synchronization; retry the workflow")
+        sync_parsed(token, root, archive_id, current, upstream)
+        synced.append(archive_id)
+    return helper
+
+
+def _prepare_changed_archives(token, changed, current, helper_revision, archives):
+    if not changed:
+        return [], []
+    upstreams = {archive_id: branch_revisions(token, UPSTREAM_OWNER, f"{REPOSITORY_PREFIX}{archive_id}")
+                 for archive_id in changed}
+    built, synced = [], []
+    with tempfile.TemporaryDirectory(prefix="bha-parsed-") as temporary:
+        root, helper = Path(temporary), None
+        for archive_id in changed:
+            helper = _process_archive(token, root, archive_id, upstreams[archive_id], current[archive_id],
+                                      helper_revision, helper, built, synced)
+            archives[str(archive_id)] = source_snapshot(current[archive_id], helper_revision)
+    return built, synced
+
+
+def _write_candidate(state, archives, changed, built, synced):
+    candidate = {"version": 1, "archives": archives}
+    CANDIDATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CANDIDATE_PATH.write_text(json.dumps(candidate, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output("state_changed", str(candidate != state).lower())
+    output("changed_archives", ",".join(map(str, changed)))
+    output("built_archives", ",".join(map(str, built)))
+    output("synced_archives", ",".join(map(str, synced)))
+
+
 def main() -> None:
     token = os.environ.get("GH_PAT") or os.environ.get("GITHUB_TOKEN", "")
     if not token:
@@ -639,47 +776,10 @@ def main() -> None:
     archives = dict(state["archives"])
     helper_revision = ref_revision(token, "banned-historical-archives", "ocr_helper", "main")
     selected = selected_archive_ids()
-    current = {}
-    for archive_id in selected:
-        repo = f"{REPOSITORY_PREFIX}{archive_id}"
-        current[archive_id] = branch_revisions(token, MIRROR_OWNER, repo)
-
-    changed = [
-        archive_id for archive_id in selected
-        if FORCE_REBUILD or archives.get(str(archive_id)) != source_snapshot(current[archive_id], helper_revision)
-    ]
-    built = []
-    synced = []
-    if changed:
-        upstreams = {
-            archive_id: branch_revisions(token, UPSTREAM_OWNER, f"{REPOSITORY_PREFIX}{archive_id}")
-            for archive_id in changed
-        }
-        with tempfile.TemporaryDirectory(prefix="bha-parsed-") as temporary:
-            root = Path(temporary)
-            helper = None
-            for archive_id in changed:
-                repo = f"{REPOSITORY_PREFIX}{archive_id}"
-                upstream = upstreams[archive_id]
-                if FORCE_REBUILD or needs_local_build(current[archive_id], upstream):
-                    helper = helper or prepare_helper(root, git_environment(token), helper_revision)
-                    build_archive(token, helper, root, archive_id, current[archive_id])
-                    built.append(archive_id)
-                elif current[archive_id][PARSED_BRANCH] != upstream[PARSED_BRANCH]:
-                    latest = branch_revisions(token, MIRROR_OWNER, repo)
-                    if latest != current[archive_id]:
-                        raise RuntimeError(f"{MIRROR_OWNER}/{repo} changed before parsed synchronization; retry the workflow")
-                    sync_parsed(token, root, archive_id, current[archive_id], upstream)
-                    synced.append(archive_id)
-                archives[str(archive_id)] = source_snapshot(current[archive_id], helper_revision)
-
-    candidate = {"version": 1, "archives": archives}
-    CANDIDATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CANDIDATE_PATH.write_text(json.dumps(candidate, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    output("state_changed", str(candidate != state).lower())
-    output("changed_archives", ",".join(map(str, changed)))
-    output("built_archives", ",".join(map(str, built)))
-    output("synced_archives", ",".join(map(str, synced)))
+    current = _current_revisions(token, selected)
+    changed = _changed_archives(selected, archives, current, helper_revision)
+    built, synced = _prepare_changed_archives(token, changed, current, helper_revision, archives)
+    _write_candidate(state, archives, changed, built, synced)
 
 
 if __name__ == "__main__":

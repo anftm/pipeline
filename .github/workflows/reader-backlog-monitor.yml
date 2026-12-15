@@ -76,7 +76,8 @@ jobs:
         if: ${{ always() && steps.threshold.outcome == 'success' }}
         run: |
           python -B scripts/reader_threshold_autobuild.py verify \
-            --decision output/reader-backlog/threshold-decision.json --output output/reader-shadow
+            --decision output/reader-backlog/threshold-decision.json --output output/reader-shadow \
+            --allow-policy-deferred-profile-upgrades
       - name: Preserve only conversion reports
         if: ${{ always() && steps.threshold.outcome == 'success' }}
         uses: actions/upload-artifact@v7

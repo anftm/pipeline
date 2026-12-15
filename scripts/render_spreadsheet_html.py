@@ -35,6 +35,117 @@ def csv_filter_options(source: Path) -> str:
     return f"{ord(separator)},34,76,1"
 
 
+def _available_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def _start_office(profile, port):
+    return subprocess.Popen([
+        "libreoffice", "--headless", "--nologo", "--nodefault", "--nofirststartwizard",
+        "-env:UserInstallation=" + Path(profile).resolve().as_uri(),
+        f"--accept=socket,host=127.0.0.1,port={port};urp;StarOffice.ServiceManager",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _connect_desktop(uno, port, process):
+    local = uno.getComponentContext()
+    resolver = local.ServiceManager.createInstanceWithContext(
+        "com.sun.star.bridge.UnoUrlResolver", local
+    )
+    remote = None
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            remote = resolver.resolve(
+                f"uno:socket,host=127.0.0.1,port={port};urp;StarOffice.ComponentContext"
+            )
+            break
+        except Exception:
+            if process.poll() is not None:
+                raise RuntimeError("LibreOffice stopped before spreadsheet export")
+            time.sleep(0.25)
+    if remote is None:
+        raise RuntimeError("LibreOffice UNO service did not start")
+    return remote.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", remote)
+
+
+def _load_properties(uno, source):
+    properties = (
+        property_value(uno, "Hidden", True),
+        property_value(uno, "ReadOnly", True),
+        property_value(uno, "UpdateDocMode", 3),
+    )
+    if source.suffix.lower() == ".csv":
+        filter_options = csv_filter_options(source)
+        properties += (
+            property_value(uno, "FilterName", "Text - txt - csv (StarCalc)"),
+            property_value(uno, "FilterOptions", filter_options),
+        )
+    return properties
+
+
+def _load_document(uno, desktop, source, source_url, load_properties):
+    try:
+        document = desktop.loadComponentFromURL(source_url, "_blank", 0, load_properties)
+    except Exception as automatic_error:
+        if source.suffix.lower() != ".xls":
+            raise
+        try:
+            document = desktop.loadComponentFromURL(
+                source_url, "_blank", 0,
+                (*load_properties, property_value(uno, "FilterName", "MS Excel 97")),
+            )
+        except Exception:
+            raise automatic_error
+    if document is None:
+        raise RuntimeError("LibreOffice could not open the spreadsheet")
+    return document
+
+
+def _render_sheet(uno, document, sheets, names, index, name, output):
+    sheets.getByName(name).IsVisible = True
+    for other in names:
+        if other != name:
+            sheets.getByName(other).IsVisible = False
+    document.getCurrentController().setActiveSheet(sheets.getByName(name))
+    directory = output / f"sheet-{index:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "sheet.html"
+    document.storeToURL(
+        uno.systemPathToFileUrl(str(target.resolve())),
+        (property_value(uno, "FilterName", "HTML (StarCalc)"),
+         property_value(uno, "Overwrite", True)),
+    )
+    if not target.is_file() or target.stat().st_size == 0:
+        raise RuntimeError(f"LibreOffice produced no HTML for worksheet {index}")
+
+
+def _render_worksheets(uno, document, output):
+    sheets = document.getSheets()
+    names = list(sheets.getElementNames())
+    if not names:
+        raise RuntimeError("spreadsheet has no worksheets")
+    for index, name in enumerate(names, 1):
+        _render_sheet(uno, document, sheets, names, index, name, output)
+    return len(names)
+
+
+def _shutdown(document, process):
+    if document is not None:
+        try:
+            document.close(True)
+        except Exception:
+            pass
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
@@ -44,96 +155,19 @@ def main():
 
     import uno
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = _available_port()
     with tempfile.TemporaryDirectory(prefix="lo-spreadsheet-render-") as profile:
-        process = subprocess.Popen([
-            "libreoffice", "--headless", "--nologo", "--nodefault", "--nofirststartwizard",
-            "-env:UserInstallation=" + Path(profile).resolve().as_uri(),
-            f"--accept=socket,host=127.0.0.1,port={port};urp;StarOffice.ServiceManager",
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        process = _start_office(profile, port)
         document = None
         try:
-            local = uno.getComponentContext()
-            resolver = local.ServiceManager.createInstanceWithContext(
-                "com.sun.star.bridge.UnoUrlResolver", local
-            )
-            remote = None
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                try:
-                    remote = resolver.resolve(
-                        f"uno:socket,host=127.0.0.1,port={port};urp;StarOffice.ComponentContext"
-                    )
-                    break
-                except Exception:
-                    if process.poll() is not None:
-                        raise RuntimeError("LibreOffice stopped before spreadsheet export")
-                    time.sleep(0.25)
-            if remote is None:
-                raise RuntimeError("LibreOffice UNO service did not start")
-            desktop = remote.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", remote)
+            desktop = _connect_desktop(uno, port, process)
             source_url = uno.systemPathToFileUrl(str(args.source.resolve()))
-            load_properties = (
-                property_value(uno, "Hidden", True),
-                property_value(uno, "ReadOnly", True),
-                property_value(uno, "UpdateDocMode", 3),
-            )
-            if args.source.suffix.lower() == ".csv":
-                filter_options = csv_filter_options(args.source)
-                load_properties += (
-                    property_value(uno, "FilterName", "Text - txt - csv (StarCalc)"),
-                    property_value(uno, "FilterOptions", filter_options),
-                )
-            try:
-                document = desktop.loadComponentFromURL(source_url, "_blank", 0, load_properties)
-            except Exception as automatic_error:
-                if args.source.suffix.lower() != ".xls":
-                    raise
-                try:
-                    document = desktop.loadComponentFromURL(
-                        source_url, "_blank", 0,
-                        (*load_properties, property_value(uno, "FilterName", "MS Excel 97")),
-                    )
-                except Exception:
-                    raise automatic_error
-            if document is None:
-                raise RuntimeError("LibreOffice could not open the spreadsheet")
-            sheets = document.getSheets()
-            names = list(sheets.getElementNames())
-            if not names:
-                raise RuntimeError("spreadsheet has no worksheets")
-            for index, name in enumerate(names, 1):
-                sheets.getByName(name).IsVisible = True
-                for other in names:
-                    if other != name:
-                        sheets.getByName(other).IsVisible = False
-                document.getCurrentController().setActiveSheet(sheets.getByName(name))
-                directory = args.output / f"sheet-{index:04d}"
-                directory.mkdir(parents=True, exist_ok=True)
-                target = directory / "sheet.html"
-                document.storeToURL(
-                    uno.systemPathToFileUrl(str(target.resolve())),
-                    (property_value(uno, "FilterName", "HTML (StarCalc)"),
-                     property_value(uno, "Overwrite", True)),
-                )
-                if not target.is_file() or target.stat().st_size == 0:
-                    raise RuntimeError(f"LibreOffice produced no HTML for worksheet {index}")
-            print(len(names))
+            load_properties = _load_properties(uno, args.source)
+            document = _load_document(uno, desktop, args.source, source_url, load_properties)
+            print(_render_worksheets(uno, document, args.output))
             return 0
         finally:
-            if document is not None:
-                try:
-                    document.close(True)
-                except Exception:
-                    pass
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            _shutdown(document, process)
 
 
 if __name__ == "__main__":

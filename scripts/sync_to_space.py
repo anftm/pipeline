@@ -51,6 +51,27 @@ WORD_INDEX_MAGIC = b"VWI2"
 WORD_INDEX_TOKENIZER = "jieba-0.42.1-cjk-char-v1"
 
 
+def _indexed_value(values, index, default):
+    if isinstance(index, int) and 0 <= index < len(values):
+        return values[index]
+    return default
+
+
+def _decode_search_record(item, repos, folders):
+    if not isinstance(item, list) or len(item) < 6:
+        return None
+    repo = _indexed_value(repos, item[0], "")
+    folder = _indexed_value(folders, item[3], [])
+    return {
+        "Repo": repo,
+        "File": item[1],
+        "Extension": item[2],
+        "Folder": folder,
+        "Size": item[4],
+        "HasTxt": bool(item[5]),
+    }
+
+
 def decode_search_payload(data):
     if isinstance(data, list):
         return data
@@ -60,18 +81,9 @@ def decode_search_payload(data):
     folders = data.get("fd", []) or []
     records = []
     for item in data.get("rc", []) or []:
-        if not isinstance(item, list) or len(item) < 6:
-            continue
-        repo = repos[item[0]] if isinstance(item[0], int) and 0 <= item[0] < len(repos) else ""
-        folder = folders[item[3]] if isinstance(item[3], int) and 0 <= item[3] < len(folders) else []
-        records.append({
-            "Repo": repo,
-            "File": item[1],
-            "Extension": item[2],
-            "Folder": folder,
-            "Size": item[4],
-            "HasTxt": bool(item[5]),
-        })
+        record = _decode_search_record(item, repos, folders)
+        if record is not None:
+            records.append(record)
     return records
 
 
@@ -426,7 +438,7 @@ def create_space_if_missing(token: str, username: str) -> bool:
 # 主流程
 # ═══════════════════════════════════════════════════════════
 
-def main():
+def _require_inputs() -> tuple[str, str]:
     token = os.environ.get("HF_TOKEN", "")
     username = os.environ.get("HF_USERNAME", "VoiceOfML")
 
@@ -440,22 +452,10 @@ def main():
     if not FOLDER_TREE_JSON.exists() or not FOLDER_BROWSER_JSON.exists():
         print("❌ 目录元数据不存在，请先运行 fetch_and_parse.py")
         sys.exit(1)
+    return token, username
 
-    print("=" * 60)
-    print("📤 VoiceOfML Search Pipeline — sync_to_space")
-    print("=" * 60)
 
-    # ── 1. 读取本地 search_data.json ───────────────────
-    print(f"\n📖 读取 {SOURCE_JSON} ...")
-    records = decode_search_payload(json.loads(SOURCE_JSON.read_text(encoding="utf-8")))
-    print(f"   共 {len(records)} 条记录")
-
-    # ── 2. 克隆 Space 仓库 ─────────────────────────────
-    print(f"\n📥 克隆 Space 仓库: {SPACE_REPO} ...")
-    tmpdir = tempfile.mkdtemp(prefix="hf_space_sync_")
-    clone_url = f"https://huggingface.co/spaces/{SPACE_REPO}"
-    auth_env = git_auth_env("huggingface.co", username, token)
-
+def _clone_space_repository(clone_url: str, tmpdir: str, auth_env: dict, token: str, username: str) -> None:
     ret, out, err = clone_space_repo(clone_url, tmpdir, auth_env)
 
     if ret != 0:
@@ -483,13 +483,11 @@ def main():
             shutil.rmtree(tmpdir, ignore_errors=True)
             sys.exit(1)
 
-    print("   ✅ 克隆成功")
 
-    # ── 3. 退役旧 Space-txt OCR 标记，保留 v2 字段布局 ──
+def _write_space_outputs(tmpdir: str, records: list[dict]) -> bool:
     browser_data = json.loads(FOLDER_BROWSER_JSON.read_text(encoding="utf-8"))
     clear_legacy_ocr_flags(records, browser_data)
 
-    # ── 4. 写入并压缩 data/search_data.json ────────────
     data_dir = Path(tmpdir) / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -521,23 +519,24 @@ def main():
     missing = [path for path in SEARCH_OUTPUT_PATHS if not (Path(tmpdir) / path).exists()]
     if missing:
         print("   ❌ 搜索输出不完整，停止发布: " + ", ".join(missing))
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
-    # ── 5. Git commit & push ───────────────────────────
-    print(f"\n📤 提交并推送...")
+        return False
+    return True
+
+
+def _commit_and_push(tmpdir: str, auth_env: dict) -> bool:
     run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], cwd=tmpdir)
     run(["git", "config", "user.name", "github-actions[bot]"], cwd=tmpdir)
     ret, out, err = run(["git", "add", "-A", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
     if ret != 0:
         print(f"   ❌ git add 失败: {err}")
         shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
+        return False
 
     ret, out, err = run(["git", "status", "--porcelain", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
     if ret != 0:
         print(f"   ❌ git status 失败: {err}")
         shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
+        return False
     if not out:
         print("   ⚠ 文件无变化，跳过提交")
     else:
@@ -549,12 +548,44 @@ def main():
         if ret != 0:
             print(f"   ❌ git commit 失败: {err}")
             shutil.rmtree(tmpdir, ignore_errors=True)
-            return 1
+            return False
 
         if not push_with_retry(tmpdir, auth_env):
             shutil.rmtree(tmpdir, ignore_errors=True)
             print("   ❌ 推送失败，未发布生成数据")
-            return 1
+            return False
+    return True
+
+
+def main():
+    token, username = _require_inputs()
+
+    print("=" * 60)
+    print("📤 VoiceOfML Search Pipeline — sync_to_space")
+    print("=" * 60)
+
+    # ── 1. 读取本地 search_data.json ───────────────────
+    print(f"\n📖 读取 {SOURCE_JSON} ...")
+    records = decode_search_payload(json.loads(SOURCE_JSON.read_text(encoding="utf-8")))
+    print(f"   共 {len(records)} 条记录")
+
+    # ── 2. 克隆 Space 仓库 ─────────────────────────────
+    print(f"\n📥 克隆 Space 仓库: {SPACE_REPO} ...")
+    tmpdir = tempfile.mkdtemp(prefix="hf_space_sync_")
+    clone_url = f"https://huggingface.co/spaces/{SPACE_REPO}"
+    auth_env = git_auth_env("huggingface.co", username, token)
+    _clone_space_repository(clone_url, tmpdir, auth_env, token, username)
+    print("   ✅ 克隆成功")
+
+    # ── 3. 退役旧 Space-txt OCR 标记，保留 v2 字段布局 ──
+    # ── 4. 写入并压缩 data/search_data.json ────────────
+    if not _write_space_outputs(tmpdir, records):
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return 1
+    # ── 5. Git commit & push ───────────────────────────
+    print(f"\n📤 提交并推送...")
+    if not _commit_and_push(tmpdir, auth_env):
+        return 1
 
     # ── 6. 清理临时目录 ────────────────────────────────
     shutil.rmtree(tmpdir, ignore_errors=True)

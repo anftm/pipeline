@@ -144,20 +144,29 @@ class FixedS3:
             raise chain.OutcomeUnknown('journal PUT response ambiguous; do not retry')
         return True
 
-    def delete_once(self, paths):
+    def _assert_delete_scope(self, paths):
         if (not isinstance(paths, list) or not paths or len(paths) > 100
                 or any(not isinstance(path, str) for path in paths)
                 or len(paths) != len(set(paths)) or not set(paths) <= self.allowed):
             raise ValueError('delete exceeds fixed 352-target scope')
+
+    @staticmethod
+    def _delete_response_valid(result, paths):
+        meta = result.get('ResponseMetadata', {})
+        deleted = result.get('Deleted')
+        if (meta.get('HTTPStatusCode') != 200 or meta.get('RetryAttempts', 0) != 0
+                or result.get('Errors') or not isinstance(deleted, list)
+                or len(deleted) != len(paths)):
+            return False
+        return (all(isinstance(row, dict) for row in deleted)
+                and {row.get('Key') for row in deleted} == set(paths))
+
+    def delete_once(self, paths):
+        self._assert_delete_scope(paths)
         try:
             result = self.client.delete_objects(Bucket=BUCKET, Delete={
                 'Objects': [{'Key': path} for path in paths], 'Quiet': False})
         except Exception as error:
             raise DeleteUnknown('delete response unknown; reconcile pending paths, never blindly retry') from error
-        meta = result.get('ResponseMetadata', {})
-        deleted = result.get('Deleted')
-        if (meta.get('HTTPStatusCode') != 200 or meta.get('RetryAttempts', 0) != 0
-                or result.get('Errors') or not isinstance(deleted, list)
-                or len(deleted) != len(paths) or any(not isinstance(row, dict) for row in deleted)
-                or {row.get('Key') for row in deleted} != set(paths)):
+        if not self._delete_response_valid(result, paths):
             raise DeleteUnknown('delete response partial or ambiguous; reconcile pending paths')

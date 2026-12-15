@@ -85,10 +85,23 @@ def source_extension(record: dict) -> str:
     return str(record.get("Extension") or "").lower().lstrip(".")
 
 
-def selected_records(path: Path, revisions: dict, kind: str, wanted: set[str],
-                     media_extension: str = "all") -> list[dict]:
+def _media_selection(record, ext, repo, rel, media_extension, wanted):
+    if ext not in MEDIA_EXTENSIONS or (media_extension != "all" and ext != media_extension):
+        return False, None
+    contract = bucket_conversion_contract(repo, rel, ext, int(record.get("Size") or 0))
+    media_kind = contract[1] if contract else ("swf" if ext == "swf" else "")
+    # Media worker names are audio/video/swf, while source extensions vary.
+    return media_kind in wanted, media_kind
+
+
+def _validate_media_selection(kind, media_extension):
     if media_extension != "all" and (kind != "media" or media_extension not in MEDIA_EXTENSIONS):
         raise ValueError(f"unsupported media extension for {kind}: {media_extension}")
+
+
+def selected_records(path: Path, revisions: dict, kind: str, wanted: set[str],
+                     media_extension: str = "all") -> list[dict]:
+    _validate_media_selection(kind, media_extension)
     records = decode_search_payload(json.loads(path.read_text(encoding="utf-8")))
     result = []
     for record in records:
@@ -102,12 +115,8 @@ def selected_records(path: Path, revisions: dict, kind: str, wanted: set[str],
             # The image worker verifies the pinned source length before upload.
             continue
         if kind == "media":
-            if ext not in MEDIA_EXTENSIONS or (media_extension != "all" and ext != media_extension):
-                continue
-            contract = bucket_conversion_contract(repo, rel, ext, int(record.get("Size") or 0))
-            media_kind = contract[1] if contract else ("swf" if ext == "swf" else "")
-            # Media worker names are audio/video/swf, while source extensions vary.
-            if media_kind not in wanted:
+            selected, media_kind = _media_selection(record, ext, repo, rel, media_extension, wanted)
+            if not selected:
                 continue
             ext = media_kind
         elif ext not in wanted:
@@ -136,18 +145,22 @@ def root_for(kind: str, extension: str) -> str:
     }[kind]
 
 
+def _add_completed_entry(completed, entry, field, profile):
+    if isinstance(entry, dict) and entry.get("key"):
+        if field == "files" and not reusable_entry(entry):
+            return
+        if profile is not None and entry.get("profile") != profile:
+            return
+        completed[entry["key"]] = entry.get("source_revision")
+
+
 def completed_entries(index: dict, retry_failures: bool = False,
                       profile: str | None = None) -> dict[str, str]:
     completed = {}
     fields = ("files",) if retry_failures else ("files", "failures")
     for field in fields:
         for entry in index.get(field, []):
-            if isinstance(entry, dict) and entry.get("key"):
-                if field == "files" and not reusable_entry(entry):
-                    continue
-                if profile is not None and entry.get("profile") != profile:
-                    continue
-                completed[entry["key"]] = entry.get("source_revision")
+            _add_completed_entry(completed, entry, field, profile)
     if retry_failures:
         for failure in index.get('failures', []):
             if profile is None or failure.get('profile') in (None, profile):
@@ -155,14 +168,30 @@ def completed_entries(index: dict, retry_failures: bool = False,
     return completed
 
 
-def rebuild_preview(a: argparse.Namespace) -> int:
-    """Validate the preview handoff, never produce a live-worker matrix."""
-    if (a.kind != "ebook" or a.scope not in (LIBRARY_SCOPE, ALL_SEARCH_SCOPE)
-            or a.rebuild_plan is None or a.report is None or a.extensions
-            or a.shard_index is not None or a.shard_count != REBUILD_SHARDS
-            or a.retry_failures or a.verify_source_sha):
-        raise ValueError("Ebook preview requires an exact rebuild scope, eight shards and no legacy filters")
-    all_search = a.scope == ALL_SEARCH_SCOPE
+def _invalid_plan_shape(plan):
+    return (not isinstance(plan, dict) or plan.get("kind") != "reader-ebook-full-rebuild-plan"
+            or type(plan.get("version")) is not int or plan["version"] != 1)
+
+
+def _invalid_plan_limits(plan):
+    return (type(plan.get("shards")) is not int or plan["shards"] != REBUILD_SHARDS
+            or type(plan.get("max_attempts_per_shard")) is not int
+            or plan["max_attempts_per_shard"] != REBUILD_ATTEMPTS
+            or type(plan.get("remote_writes")) is not int or plan["remote_writes"] != 0)
+
+
+def _invalid_plan_pins(plan, pins, expected_sha):
+    return (any(plan.get(field) != value for field, value in pins.items())
+            or plan.get("publication_ready", False) is not False
+            or plan.get("expected_sha", expected_sha) != expected_sha)
+
+
+def _rebuild_plan_header_invalid(plan, pins, expected_sha):
+    return (_invalid_plan_shape(plan) or _invalid_plan_limits(plan)
+            or _invalid_plan_pins(plan, pins, expected_sha))
+
+
+def _rebuild_pins(a, all_search):
     pins = {"search_generation": a.search_generation}
     if all_search:
         if a.source_revision is not None:
@@ -170,80 +199,129 @@ def rebuild_preview(a: argparse.Namespace) -> int:
     else:
         pins["source_revision"] = a.source_revision
     pins["reader_generation"] = a.reader_generation
+    return pins
+
+
+def _invalid_rebuild_args(a):
+    return (a.kind != "ebook" or a.scope not in (LIBRARY_SCOPE, ALL_SEARCH_SCOPE)
+            or a.rebuild_plan is None or a.report is None or a.extensions
+            or a.shard_index is not None or a.shard_count != REBUILD_SHARDS
+            or a.retry_failures or a.verify_source_sha)
+
+
+def _validate_rebuild_pin_values(pins):
     for field, value in pins.items():
         pattern = r"[0-9a-f]{40}" if field == "source_revision" else r"[0-9a-f]{64}"
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
             raise ValueError(f"Ebook preview requires an immutable {field}")
-    if not a.expected_sha or not re.fullmatch(r"[0-9a-f]{40}", a.expected_sha):
-        raise ValueError("Ebook preview requires a pinned pipeline SHA")
+
+
+def _validate_rebuild_paths(a):
     if len({path.resolve() for path in (a.rebuild_plan, a.output, a.report)}) != 3:
         raise ValueError("Ebook plan, report and matrix paths must be distinct")
 
-    raw = a.rebuild_plan.read_bytes()
-    plan = json.loads(raw)
-    if (not isinstance(plan, dict) or plan.get("kind") != "reader-ebook-full-rebuild-plan"
-            or type(plan.get("version")) is not int or plan["version"] != 1
-            or type(plan.get("shards")) is not int or plan["shards"] != REBUILD_SHARDS
-            or type(plan.get("max_attempts_per_shard")) is not int or plan["max_attempts_per_shard"] != REBUILD_ATTEMPTS
-            or type(plan.get("remote_writes")) is not int or plan["remote_writes"] != 0
-            or any(plan.get(field) != value for field, value in pins.items())
-            or plan.get("publication_ready", False) is not False
-            or plan.get("expected_sha", a.expected_sha) != a.expected_sha):
-        raise ValueError("Ebook rebuild plan differs from the read-only preview pins")
-    rows = plan.get("rows")
-    if all_search:
-        revisions, unmapped = plan.get("source_revisions"), plan.get("unmapped")
-        if (plan.get("scope") != ALL_SEARCH_SCOPE or "repo" in plan or "source_revision" in plan
-                or not isinstance(revisions, dict) or not revisions
-                or any(not re.fullmatch(r"VoiceOfML/[A-Za-z0-9._-]+", repo)
-                       or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
-                       for repo, revision in revisions.items())
-                or not isinstance(unmapped, list)):
-            raise ValueError("All-Search rebuild plan requires a sealed repository revision map and unmapped rows")
-        changed = plan.get("source_heads_changed", [])
-        if (not isinstance(changed, list) or any(not isinstance(repo, str) or repo not in revisions for repo in changed)
-                or len(set(changed)) != len(changed)):
-            raise ValueError("All-Search source head changes must name unique pinned repositories")
-    else:
-        if plan.get("repo") != LIBRARY_SCOPE:
-            raise ValueError("Library rebuild plan differs from the scoped repository")
-        revisions, unmapped = {LIBRARY_SCOPE: a.source_revision}, []
-    if not isinstance(rows, list) or not (rows or unmapped):
-        raise ValueError("Ebook rebuild plan contains no chapter sources")
 
+def _validate_rebuild_args(a):
+    if _invalid_rebuild_args(a):
+        raise ValueError("Ebook preview requires an exact rebuild scope, eight shards and no legacy filters")
+    all_search = a.scope == ALL_SEARCH_SCOPE
+    pins = _rebuild_pins(a, all_search)
+    _validate_rebuild_pin_values(pins)
+    if not a.expected_sha or not re.fullmatch(r"[0-9a-f]{40}", a.expected_sha):
+        raise ValueError("Ebook preview requires a pinned pipeline SHA")
+    _validate_rebuild_paths(a)
+    return all_search, pins
+
+
+def _invalid_all_search_plan(plan):
+    revisions, unmapped = plan.get("source_revisions"), plan.get("unmapped")
+    return (plan.get("scope") != ALL_SEARCH_SCOPE or "repo" in plan or "source_revision" in plan
+            or not isinstance(revisions, dict) or not revisions
+            or any(not re.fullmatch(r"VoiceOfML/[A-Za-z0-9._-]+", repo)
+                   or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
+                   for repo, revision in revisions.items())
+            or not isinstance(unmapped, list))
+
+
+def _all_search_plan_parts(plan):
+    if _invalid_all_search_plan(plan):
+        raise ValueError("All-Search rebuild plan requires a sealed repository revision map and unmapped rows")
+    revisions, unmapped = plan.get("source_revisions"), plan.get("unmapped")
+    changed = plan.get("source_heads_changed", [])
+    if (not isinstance(changed, list)
+            or any(not isinstance(repo, str) or repo not in revisions for repo in changed)
+            or len(set(changed)) != len(changed)):
+        raise ValueError("All-Search source head changes must name unique pinned repositories")
+    return revisions, unmapped, changed
+
+
+def _invalid_row_path(path):
+    return (not isinstance(path, str) or "\\" in path
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+            or any(part in {"", ".", ".."} for part in path.split("/")))
+
+
+def _invalid_row_identity(row, revisions):
+    repo, key, path, _ext, _shard = (row.get(f) for f in ("repo", "key", "path", "extension", "shard"))
+    return (not isinstance(repo, str) or repo not in revisions
+            or row.get("revision") != revisions[repo]
+            or _invalid_row_path(path)
+            or key != f"{repo}\0{path}")
+
+
+def _invalid_row_target(row, repo, key, path, ext, shard, scheduled, counts, seen):
+    shard_checked = scheduled or "shard" in row
+    return (not isinstance(ext, str) or ext not in counts[repo]
+            or not path.lower().endswith("." + ext)
+            or (shard_checked and (type(shard) is not int or shard != shard_for(key, REBUILD_SHARDS)))
+            or key in seen)
+
+
+def _validate_rebuild_row(row, scheduled, revisions, counts, seen):
+    if not isinstance(row, dict):
+        raise ValueError("invalid ebook rebuild source")
+    repo, key, path, ext, shard = (row.get(f) for f in ("repo", "key", "path", "extension", "shard"))
+    if (_invalid_row_identity(row, revisions)
+            or _invalid_row_target(row, repo, key, path, ext, shard, scheduled, counts, seen)):
+        raise ValueError("Ebook rebuild source differs from the scoped plan or shard assignment")
+    seen.add(key)
+    return repo, key, path, ext, shard
+
+
+def _validate_unmapped_row(row):
+    size = row.get("bytes")
+    old_manifest = row.get("old_manifest")
+    if type(size) is not int or size < 0 or old_manifest is not None:
+        raise ValueError("Invalid unmapped ebook rebuild source")
+
+
+def _validate_scheduled_row(row, repo, ext, shard, counts):
+    old_digest, old_manifest = row.get("source_sha256"), row.get("old_manifest")
+    size = row.get("bytes")
+    if (type(size) is not int or size <= 0
+            or not isinstance(old_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", old_digest)
+            or not isinstance(old_manifest, str) or not re.fullmatch(
+                rf"chapters/ebook/{ext}/{old_digest}/[0-9a-f]{{16}}/chapter-manifest\.json", old_manifest)):
+        raise ValueError("Ebook rebuild source lacks a pinned prior chapter route")
+    counts[repo][ext][shard] += 1
+    if counts[repo][ext][shard] > REBUILD_ATTEMPTS:
+        raise ValueError(f"Ebook rebuild exceeds 200 attempts for {repo} {ext} shard {shard}; "
+                         "refusing a partial plan")
+
+
+def _validate_rebuild_rows(rows, unmapped, revisions, counts):
     seen = set()
-    extensions = sorted(KINDS["ebook"]["extensions"])
-    counts = {repo: {ext: [0] * REBUILD_SHARDS for ext in extensions} for repo in sorted(revisions)}
     for scheduled, sources in ((True, rows), (False, unmapped)):
         for row in sources:
-            if not isinstance(row, dict):
-                raise ValueError("invalid ebook rebuild source")
-            repo, key, path, ext, shard = (row.get(f) for f in ("repo", "key", "path", "extension", "shard"))
-            if (not isinstance(repo, str) or repo not in revisions or row.get("revision") != revisions[repo]
-                    or not isinstance(path, str) or "\\" in path or any(ord(c) < 32 or ord(c) == 127 for c in path)
-                    or any(part in {"", ".", ".."} for part in path.split("/")) or key != f"{repo}\0{path}"
-                    or not isinstance(ext, str) or ext not in counts[repo] or not path.lower().endswith("." + ext)
-                    or ((scheduled or "shard" in row)
-                        and (type(shard) is not int or shard != shard_for(key, REBUILD_SHARDS)))
-                    or key in seen):
-                raise ValueError("Ebook rebuild source differs from the scoped plan or shard assignment")
-            seen.add(key)
-            old_digest, old_manifest = row.get("source_sha256"), row.get("old_manifest")
-            size = row.get("bytes")
+            repo, _key, _path, ext, shard = _validate_rebuild_row(
+                row, scheduled, revisions, counts, seen)
             if not scheduled:
-                if type(size) is not int or size < 0 or old_manifest is not None:
-                    raise ValueError("Invalid unmapped ebook rebuild source")
+                _validate_unmapped_row(row)
                 continue
-            if (type(size) is not int or size <= 0
-                    or not isinstance(old_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", old_digest)
-                    or not isinstance(old_manifest, str) or not re.fullmatch(
-                        rf"chapters/ebook/{ext}/{old_digest}/[0-9a-f]{{16}}/chapter-manifest\.json", old_manifest)):
-                raise ValueError("Ebook rebuild source lacks a pinned prior chapter route")
-            counts[repo][ext][shard] += 1
-            if counts[repo][ext][shard] > REBUILD_ATTEMPTS:
-                raise ValueError(f"Ebook rebuild exceeds 200 attempts for {repo} {ext} shard {shard}; "
-                                 "refusing a partial plan")
+            _validate_scheduled_row(row, repo, ext, shard, counts)
 
+
+def _write_rebuild_preview(a, all_search, pins, revisions, changed, counts, rows, unmapped, raw):
     if all_search:
         report_kind = "reader-all-search-repositories-ebook-rebuild-preview"
         totals = {"source_revisions": revisions, "source_heads_changed": changed,
@@ -261,14 +339,32 @@ def rebuild_preview(a: argparse.Namespace) -> int:
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text('{"include":[]}\n', encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False))
+
+
+def rebuild_preview(a: argparse.Namespace) -> int:
+    """Validate the preview handoff, never produce a live-worker matrix."""
+    all_search, pins = _validate_rebuild_args(a)
+    raw = a.rebuild_plan.read_bytes()
+    plan = json.loads(raw)
+    if _rebuild_plan_header_invalid(plan, pins, a.expected_sha):
+        raise ValueError("Ebook rebuild plan differs from the read-only preview pins")
+    rows = plan.get("rows")
+    if all_search:
+        revisions, unmapped, changed = _all_search_plan_parts(plan)
+    else:
+        if plan.get("repo") != LIBRARY_SCOPE:
+            raise ValueError("Library rebuild plan differs from the scoped repository")
+        revisions, unmapped, changed = {LIBRARY_SCOPE: a.source_revision}, [], []
+    if not isinstance(rows, list) or not (rows or unmapped):
+        raise ValueError("Ebook rebuild plan contains no chapter sources")
+    extensions = sorted(KINDS["ebook"]["extensions"])
+    counts = {repo: {ext: [0] * REBUILD_SHARDS for ext in extensions} for repo in sorted(revisions)}
+    _validate_rebuild_rows(rows, unmapped, revisions, counts)
+    _write_rebuild_preview(a, all_search, pins, revisions, changed, counts, rows, unmapped, raw)
     return 0
 
 
-def main() -> int:
-    a = args()
-    if any(getattr(a, field, None) is not None for field in
-           ("scope", "rebuild_plan", "search_generation", "source_revision", "reader_generation", "expected_sha")):
-        return rebuild_preview(a)
+def _wanted_extensions(a):
     if a.shard_count < 1:
         raise ValueError("shard-count must be positive")
     shard_index = getattr(a, 'shard_index', None)
@@ -280,6 +376,122 @@ def main() -> int:
     invalid = wanted - set(config["extensions"])
     if invalid:
         raise ValueError(f"unsupported extensions: {sorted(invalid)}")
+    return config, wanted, shard_index
+
+
+def _image_indexes(fs, a, root):
+    try:
+        from .pilot_image_page_stream import shard_baseline
+    except ImportError:
+        from pilot_image_page_stream import shard_baseline
+    canonical = read_json(fs, a.bucket, f'{root}/index-v2.json')
+    if not canonical:
+        raise ValueError('canonical image index is missing')
+    indexes = [read_json(fs, a.bucket, f'{root}/index-v2-{shard:02d}.json')
+               for shard in range(a.shard_count)]
+    baselines = [shard_baseline(index or {'files': []}, canonical, number, a.shard_count)
+                 for number, index in enumerate(indexes)]
+    combined = {'files': [entry for index in baselines for entry in index['files']],
+                'failures': [entry for index in baselines for entry in index.get('failures', [])]}
+    return indexes, baselines, combined
+
+
+def _stream_indexes(fs, a, root, extension, candidates):
+    canonical = read_json(fs, a.bucket, f'{root}/index.json')
+    indexes = [read_json(fs, a.bucket, f'{root}/index-{shard:02d}.json')
+               for shard in range(a.shard_count)]
+    source_extensions = {extension}
+    if a.kind == "media":
+        source_extensions = {str(x["key"].rsplit(".", 1)[-1]).lower() for x in candidates}
+    combined = merge_shards(canonical, [(number, index) for number, index in enumerate(indexes) if index],
+                            "stream-index", source_extensions, a.shard_count)
+    return indexes, combined
+
+
+def _unchanged_candidates(a, candidates, combined, expected, token):
+    if a.verify_source_sha:
+        # Reuse must obey the same profile gate as completion: a bundle
+        # from another profile is stale even when its bytes match.
+        # An explicit or future retry must not be suppressed by a
+        # same-SHA success from before the recorded failure.
+        failed_keys = {entry['key'] for entry in combined.get('failures', [])}
+        reuse = {**combined, "files": [entry for entry in combined.get("files", [])
+                 if entry['key'] not in failed_keys
+                 and (expected is None or entry.get("profile") == expected)]}
+        return unchanged_sources(candidates, reuse, token)
+    return set()
+
+
+def _pending_shards(a, shard_index, indexes, baselines, combined, candidates, expected, unchanged, extension, include):
+    pending_count = 0
+    for shard in range(a.shard_count):
+        if shard_index is not None and shard != shard_index:
+            continue
+        index = baselines[shard] if a.kind == 'image' else indexes[shard]
+        completed = completed_entries(index, a.retry_failures, expected)
+        if a.kind != 'image':
+            completed.update(completed_entries(combined, a.retry_failures, expected))
+        pending = [x for x in candidates if completed.get(x["key"]) != x["revision"] and
+                    x["key"] not in unchanged and
+                    shard_for(x["key"], a.shard_count) == shard]
+        pending_count += len(pending)
+        if pending:
+            include.append({"extension": extension, "shard": shard})
+    return pending_count
+
+
+def _plan_sharded(fs, a, extension, candidates, expected, token, shard_index, include):
+    root = root_for(a.kind, extension)
+    baselines = None
+    if a.kind == 'image':
+        indexes, baselines, combined = _image_indexes(fs, a, root)
+    else:
+        indexes, combined = _stream_indexes(fs, a, root, extension, candidates)
+    unchanged = _unchanged_candidates(a, candidates, combined, expected, token)
+    pending_count = _pending_shards(a, shard_index, indexes, baselines, combined, candidates,
+                                    expected, unchanged, extension, include)
+    return {"extension": extension, "sources": len(candidates), "pending": pending_count,
+            "unchanged_sha": len(unchanged), "checkpoint_failures": len(combined.get("failures", []))}
+
+
+def _plan_unsharded(fs, a, extension, candidates, expected, token, include):
+    index = read_json(fs, a.bucket, f"{root_for(a.kind, extension)}/index.json")
+    if a.kind == 'static-pdf':
+        try:
+            from .pilot_static_pdf_stream import pending_sources as static_pending
+        except ImportError:
+            from pilot_static_pdf_stream import pending_sources as static_pending
+        pending, unchanged = static_pending(candidates, index, extension, token,
+                                             retry_failures=a.retry_failures)
+        pending_count = len(pending)
+    else:
+        completed = completed_entries(index, a.retry_failures, expected)
+        pending_count = sum(completed.get(x['key']) != x['revision'] for x in candidates)
+    if pending_count:
+        include.append({"extension": extension})
+    return {"extension": extension, "sources": len(candidates),
+            "pending": pending_count, "checkpoint_failures": len(index.get("failures", [])),
+            **({'unchanged_sha': len(unchanged)} if a.kind == 'static-pdf' else {})}
+
+
+def _write_matrix(a, include, summaries):
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    a.output.write_text(json.dumps({"include": include}, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(json.dumps({"include": include}, ensure_ascii=False))
+    if a.report:
+        a.report.parent.mkdir(parents=True, exist_ok=True)
+        a.report.write_text(json.dumps({"kind": a.kind, "extensions": summaries}, ensure_ascii=False,
+                                      indent=2) + "\n", encoding="utf-8")
+        for summary in summaries:
+            print(json.dumps(summary, ensure_ascii=False))
+
+
+def main() -> int:
+    a = args()
+    if any(getattr(a, field, None) is not None for field in
+           ("scope", "rebuild_plan", "search_generation", "source_revision", "reader_generation", "expected_sha")):
+        return rebuild_preview(a)
+    config, wanted, shard_index = _wanted_extensions(a)
     revisions = json.loads(a.revisions.read_text(encoding="utf-8"))
     records = selected_records(a.search_data, revisions, a.kind, wanted,
                                getattr(a, "media_extension", "all"))
@@ -297,85 +509,11 @@ def main() -> int:
         candidates = [item for item in records if item["extension"] == extension]
         expected = chapter_profile(extension) if chapter_profile else None
         if config["sharded"]:
-            root = root_for(a.kind, extension)
-            if a.kind == 'image':
-                try:
-                    from .pilot_image_page_stream import shard_baseline
-                except ImportError:
-                    from pilot_image_page_stream import shard_baseline
-                canonical = read_json(fs, a.bucket, f'{root}/index-v2.json')
-                if not canonical:
-                    raise ValueError('canonical image index is missing')
-                indexes = [read_json(fs, a.bucket, f'{root}/index-v2-{shard:02d}.json')
-                           for shard in range(a.shard_count)]
-                baselines = [shard_baseline(index or {'files': []}, canonical, number, a.shard_count)
-                             for number, index in enumerate(indexes)]
-                combined = {'files': [entry for index in baselines for entry in index['files']],
-                            'failures': [entry for index in baselines for entry in index.get('failures', [])]}
-            else:
-                canonical = read_json(fs, a.bucket, f'{root}/index.json')
-                indexes = [read_json(fs, a.bucket, f'{root}/index-{shard:02d}.json')
-                           for shard in range(a.shard_count)]
-                source_extensions = {extension}
-                if a.kind == "media":
-                    source_extensions = {str(x["key"].rsplit(".", 1)[-1]).lower() for x in candidates}
-                combined = merge_shards(canonical, [(number, index) for number, index in enumerate(indexes) if index],
-                                        "stream-index", source_extensions, a.shard_count)
-            if a.verify_source_sha:
-                # Reuse must obey the same profile gate as completion: a bundle
-                # from another profile is stale even when its bytes match.
-                # An explicit or future retry must not be suppressed by a
-                # same-SHA success from before the recorded failure.
-                failed_keys = {entry['key'] for entry in combined.get('failures', [])}
-                reuse = {**combined, "files": [entry for entry in combined.get("files", [])
-                         if entry['key'] not in failed_keys
-                         and (expected is None or entry.get("profile") == expected)]}
-                unchanged = unchanged_sources(candidates, reuse, token)
-            else:
-                unchanged = set()
-            pending_count = 0
-            for shard in range(a.shard_count):
-                if shard_index is not None and shard != shard_index:
-                    continue
-                index = baselines[shard] if a.kind == 'image' else indexes[shard]
-                completed = completed_entries(index, a.retry_failures, expected)
-                if a.kind != 'image':
-                    completed.update(completed_entries(combined, a.retry_failures, expected))
-                pending = [x for x in candidates if completed.get(x["key"]) != x["revision"] and
-                            x["key"] not in unchanged and
-                            shard_for(x["key"], a.shard_count) == shard]
-                pending_count += len(pending)
-                if pending:
-                    include.append({"extension": extension, "shard": shard})
-            summaries.append({"extension": extension, "sources": len(candidates), "pending": pending_count,
-                              "unchanged_sha": len(unchanged), "checkpoint_failures": len(combined.get("failures", []))})
+            summary = _plan_sharded(fs, a, extension, candidates, expected, token, shard_index, include)
         else:
-            index = read_json(fs, a.bucket, f"{root_for(a.kind, extension)}/index.json")
-            if a.kind == 'static-pdf':
-                try:
-                    from .pilot_static_pdf_stream import pending_sources as static_pending
-                except ImportError:
-                    from pilot_static_pdf_stream import pending_sources as static_pending
-                pending, unchanged = static_pending(candidates, index, extension, token,
-                                                     retry_failures=a.retry_failures)
-                pending_count = len(pending)
-            else:
-                completed = completed_entries(index, a.retry_failures, expected)
-                pending_count = sum(completed.get(x['key']) != x['revision'] for x in candidates)
-            if pending_count:
-                include.append({"extension": extension})
-            summaries.append({"extension": extension, "sources": len(candidates),
-                              "pending": pending_count, "checkpoint_failures": len(index.get("failures", [])),
-                              **({'unchanged_sha': len(unchanged)} if a.kind == 'static-pdf' else {})})
-    a.output.parent.mkdir(parents=True, exist_ok=True)
-    a.output.write_text(json.dumps({"include": include}, separators=(",", ":")) + "\n", encoding="utf-8")
-    print(json.dumps({"include": include}, ensure_ascii=False))
-    if a.report:
-        a.report.parent.mkdir(parents=True, exist_ok=True)
-        a.report.write_text(json.dumps({"kind": a.kind, "extensions": summaries}, ensure_ascii=False,
-                                      indent=2) + "\n", encoding="utf-8")
-        for summary in summaries:
-            print(json.dumps(summary, ensure_ascii=False))
+            summary = _plan_unsharded(fs, a, extension, candidates, expected, token, include)
+        summaries.append(summary)
+    _write_matrix(a, include, summaries)
     return 0
 
 

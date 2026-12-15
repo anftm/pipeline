@@ -101,16 +101,20 @@ def validate_manifest(store):
     if manifest.get('kind') != 'epub-chapters' or len(manifest.get('chapters', [])) != 2:
         raise ValueError('CHM chapter manifest differs')
     for item in [*manifest['chapters'], manifest.get('search_index')]:
-        if not isinstance(item, dict) or not isinstance(item.get('path'), str):
-            raise ValueError('invalid CHM bundle member')
-        path = item['path']
-        if (path.startswith('/') or '\\' in path or any(part in {'', '.', '..'} for part in path.split('/'))
-                or type(item.get('bytes')) is not int or not 0 <= item['bytes'] <= MAX_OBJECT_BYTES
-                or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))):
-            raise ValueError('invalid CHM bundle member identity')
-        raw_item = store.read_bytes(ASSETS, ROOT + '/' + path)
-        if len(raw_item) != item['bytes'] or digest(raw_item) != item['sha256']:
-            raise ValueError('CHM bundle member checksum differs')
+        _validate_manifest_member(store, item)
+
+
+def _validate_manifest_member(store, item):
+    if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+        raise ValueError('invalid CHM bundle member')
+    path = item['path']
+    if (path.startswith('/') or '\\' in path or any(part in {'', '.', '..'} for part in path.split('/'))
+            or type(item.get('bytes')) is not int or not 0 <= item['bytes'] <= MAX_OBJECT_BYTES
+            or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))):
+        raise ValueError('invalid CHM bundle member identity')
+    raw_item = store.read_bytes(ASSETS, ROOT + '/' + path)
+    if len(raw_item) != item['bytes'] or digest(raw_item) != item['sha256']:
+        raise ValueError('CHM bundle member checksum differs')
 
 
 def controls():
@@ -123,6 +127,12 @@ def validate_github(api):
     repo = api('')
     run = api(f'/actions/runs/{SOURCE_RUN}')
     jobs = api(f'/actions/runs/{SOURCE_RUN}/attempts/1/jobs?per_page=100')
+    _validate_source_run(repo, run)
+    rows = _validate_source_jobs(jobs)
+    _validate_source_stages(rows)
+
+
+def _validate_source_run(repo, run):
     if (repo.get('id') != 1443726000 or repo.get('full_name') != 'anftm/pipeline'
             or run.get('id') != SOURCE_RUN or run.get('repository', {}).get('id') != repo['id']
             or run.get('path') != '.github/workflows/reader-chm-repair.yml'
@@ -130,10 +140,17 @@ def validate_github(api):
             or run.get('event') != 'workflow_dispatch' or run.get('run_attempt') != 1
             or run.get('status') != 'completed' or run.get('conclusion') != 'failure'):
         raise ValueError('interrupted CHM source run identity differs')
+
+
+def _validate_source_jobs(jobs):
     rows = jobs.get('jobs')
     if (not isinstance(rows, list) or jobs.get('total_count') != len(rows) or len(rows) != 2
             or any(row.get('status') != 'completed' for row in rows)):
         raise ValueError('interrupted CHM source jobs are incomplete')
+    return rows
+
+
+def _validate_source_stages(rows):
     rebuild = next((row for row in rows if row.get('name') == 'rebuild'), None)
     steps = {step.get('name'): step.get('conclusion') for step in (rebuild or {}).get('steps', [])}
     if (not rebuild or rebuild.get('conclusion') != 'failure'
@@ -164,6 +181,94 @@ def validate_context():
         raise RuntimeError('preflight requires its central locked workflow')
 
 
+def _validate_maintenance_journal(store):
+    raw = store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
+    journal = json.loads(raw)
+    if (digest(raw) != MAINTENANCE_SHA256
+            or journal.get('maintenance_id') != MAINTENANCE_ID or journal.get('restored') is not True
+            or journal.get('restore_errors') or journal.get('callback_recovery_required')
+            or (journal.get('callback_mutation_started') and not journal.get('callback_committed'))):
+        raise ValueError('maintenance journal is not the restored historical window')
+    return raw
+
+
+def _validate_parent(store):
+    pointer, catalog = publication.current(store)
+    pointer_raw = store.read_bytes(ASSETS, publication.POINTER)
+    if (not pointer or pointer.get('generation') != PARENT_V3 or digest(pointer_raw) != POINTER_SHA256
+            or json.loads(pointer_raw) != pointer):
+        raise ValueError('Reader v3 parent changed')
+    return pointer, catalog, pointer_raw
+
+
+def _load_sidecar(store):
+    raw_sidecar = store.read_bytes(ASSETS, sidecar.SIDECAR_PATH)
+    if digest(raw_sidecar) != SIDECAR_SHA256:
+        raise ValueError('canonical Reader sidecar changed')
+    return raw_sidecar, json.loads(gzip.decompress(raw_sidecar))
+
+
+def _load_processing(store):
+    raw = store.read_bytes(ASSETS, PROCESSING)
+    validate_processing(raw)
+    return raw
+
+
+def _validate_index_and_handoff(store, processing_raw):
+    index_raw = store.read_bytes(ASSETS, INDEX)
+    if digest(index_raw) != INDEX_SHA256:
+        raise ValueError('canonical CHM index changed')
+    entry = validate_entry(json.loads(index_raw))
+    reader_lifecycle.validate_processing_handoff(json.loads(processing_raw), entry)
+    return index_raw
+
+
+def _build_reader_sidecar(token, before):
+    after = sidecar.build(HfFileSystem(token=token), ASSETS, sidecar.PDF_BUCKET,
+                          'reader-index/derived_pdf_manifest.json', 'reader-index/pdf_render_manifest.json',
+                          'reader-index/pdf_ocr_manifest.json')
+    validate_route_change(before, after)
+    return after
+
+
+def _load_control_indexes(token):
+    indexes = []
+    for bucket, path in controls():
+        try:
+            indexes.append(sidecar.read_bucket_json(path, token, bucket=bucket))
+        except FileNotFoundError:
+            continue
+    return indexes
+
+
+def _observe_live_state(store, indexes, after):
+    with httpx.Client(timeout=120, follow_redirects=True) as client:
+        _, evidence, missing = sidecar.historical_processing_guard(indexes, after, store, client)
+        projections = {site: publication.observe_consumer(store, site, client) for site in ('hf', 'pages')}
+    if any(value.get('generation') != PARENT_V3 or value.get('projection_verified') is not True
+           for value in projections.values()):
+        raise ValueError('live Reader projections changed')
+    return evidence, missing
+
+
+def _assert_state_unchanged(store, maintenance_raw, raw_sidecar, processing_raw,
+                            index_raw, pointer_raw, pointer):
+    if (store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != maintenance_raw
+            or store.read_bytes(ASSETS, sidecar.SIDECAR_PATH) != raw_sidecar
+            or store.read_bytes(ASSETS, PROCESSING) != processing_raw
+            or store.read_bytes(ASSETS, INDEX) != index_raw
+            or store.read_bytes(ASSETS, publication.POINTER) != pointer_raw
+            or publication.current(store)[0] != pointer):
+        raise RuntimeError('Reader or maintenance state changed during preflight')
+
+
+def _report_outcome(evidence, missing, catalog):
+    print(json.dumps({'outcome': 'read-only-preflight-passed', 'source_run': SOURCE_RUN,
+                      'changed_routes': 1, 'protected_processing': True,
+                      'historical_missing_proved': len(missing), 'historical_evidence': evidence,
+                      'v3_generation': catalog['generation'], 'remote_writes': 0}, ensure_ascii=False))
+
+
 def main():
     if sys.argv[1:]:
         raise RuntimeError('read-only preflight accepts no arguments')
@@ -173,58 +278,19 @@ def main():
     if not token:
         raise RuntimeError('HF_TOKEN is required')
     store = S3BucketStore()
-    maintenance_raw = store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL)
-    journal = json.loads(maintenance_raw)
-    if (digest(maintenance_raw) != MAINTENANCE_SHA256
-            or journal.get('maintenance_id') != MAINTENANCE_ID or journal.get('restored') is not True
-            or journal.get('restore_errors') or journal.get('callback_recovery_required')
-            or (journal.get('callback_mutation_started') and not journal.get('callback_committed'))):
-        raise ValueError('maintenance journal is not the restored historical window')
-    pointer, catalog = publication.current(store)
-    pointer_raw = store.read_bytes(ASSETS, publication.POINTER)
-    if (not pointer or pointer.get('generation') != PARENT_V3 or digest(pointer_raw) != POINTER_SHA256
-            or json.loads(pointer_raw) != pointer):
-        raise ValueError('Reader v3 parent changed')
-    raw_sidecar = store.read_bytes(ASSETS, sidecar.SIDECAR_PATH)
-    if digest(raw_sidecar) != SIDECAR_SHA256:
-        raise ValueError('canonical Reader sidecar changed')
-    before = json.loads(gzip.decompress(raw_sidecar))
-    processing_raw = store.read_bytes(ASSETS, PROCESSING)
-    validate_processing(processing_raw)
-    index_raw = store.read_bytes(ASSETS, INDEX)
-    if digest(index_raw) != INDEX_SHA256:
-        raise ValueError('canonical CHM index changed')
-    entry = validate_entry(json.loads(index_raw))
-    reader_lifecycle.validate_processing_handoff(json.loads(processing_raw), entry)
+    maintenance_raw = _validate_maintenance_journal(store)
+    pointer, catalog, pointer_raw = _validate_parent(store)
+    raw_sidecar, before = _load_sidecar(store)
+    processing_raw = _load_processing(store)
+    index_raw = _validate_index_and_handoff(store, processing_raw)
     validate_manifest(store)
-    after = sidecar.build(HfFileSystem(token=token), ASSETS, sidecar.PDF_BUCKET,
-                          'reader-index/derived_pdf_manifest.json', 'reader-index/pdf_render_manifest.json',
-                          'reader-index/pdf_ocr_manifest.json')
-    validate_route_change(before, after)
-    indexes = []
-    for bucket, path in controls():
-        try:
-            indexes.append(sidecar.read_bucket_json(path, token, bucket=bucket))
-        except FileNotFoundError:
-            continue
-    with httpx.Client(timeout=120, follow_redirects=True) as client:
-        _, evidence, missing = sidecar.historical_processing_guard(indexes, after, store, client)
-        projections = {site: publication.observe_consumer(store, site, client) for site in ('hf', 'pages')}
-    if any(value.get('generation') != PARENT_V3 or value.get('projection_verified') is not True
-           for value in projections.values()):
-        raise ValueError('live Reader projections changed')
+    after = _build_reader_sidecar(token, before)
+    indexes = _load_control_indexes(token)
+    evidence, missing = _observe_live_state(store, indexes, after)
     validate_github(github_api)
-    if (store.read_bytes(ASSETS, maintenance.DURABLE_JOURNAL) != maintenance_raw
-            or store.read_bytes(ASSETS, sidecar.SIDECAR_PATH) != raw_sidecar
-            or store.read_bytes(ASSETS, PROCESSING) != processing_raw
-            or store.read_bytes(ASSETS, INDEX) != index_raw
-            or store.read_bytes(ASSETS, publication.POINTER) != pointer_raw
-            or publication.current(store)[0] != pointer):
-        raise RuntimeError('Reader or maintenance state changed during preflight')
-    print(json.dumps({'outcome': 'read-only-preflight-passed', 'source_run': SOURCE_RUN,
-                      'changed_routes': 1, 'protected_processing': True,
-                      'historical_missing_proved': len(missing), 'historical_evidence': evidence,
-                      'v3_generation': catalog['generation'], 'remote_writes': 0}, ensure_ascii=False))
+    _assert_state_unchanged(store, maintenance_raw, raw_sidecar, processing_raw,
+                            index_raw, pointer_raw, pointer)
+    _report_outcome(evidence, missing, catalog)
 
 
 if __name__ == '__main__':

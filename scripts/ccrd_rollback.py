@@ -122,6 +122,40 @@ def apply_once(store, pointer_store, *, api, parent_store, get=space._get, child
             'external_writers_verified': False}
 
 
+def _rollback_status(plan, observed_revision, current, child_of) -> str:
+    if observed_revision == plan['parent_revision']:
+        return 'parent'
+    if current.record['state'] != 'rollback-claimed':
+        raise ValueError('CCRD rollback child exists without a durable write claim')
+    candidate_revision = current.record['space_revision']
+    if candidate_revision is None or child_of(candidate_revision, observed_revision) is not True:
+        raise ValueError('CCRD rollback revision is not the exact candidate direct child')
+    return 'restored-child'
+
+
+def _verify_restored_paths(plan, observed_revision, get) -> None:
+    for path, expected in recovery._parent_map(plan).items():
+        raw = get(space._url(observed_revision, path), expected['bytes'])
+        recovery._identity(raw, expected, path)
+
+
+def _verify_activation(activated, observed_revision, parent, parent_sha256) -> None:
+    if (not isinstance(activated, dict) or activated.get('kind') != 'ccrd-space-activation-observation'
+            or activated.get('revision') != observed_revision or activated.get('generation') != parent['generation']
+            or activated.get('manifest_sha256') != parent_sha256
+            or activated.get('runtime_observed_twice') is not True):
+        raise ValueError('CCRD rollback activation differs from exact parent')
+
+
+def _verify_consumer(consumed, parent, expected_text) -> None:
+    if (not isinstance(consumed, dict) or consumed.get('generation') != parent['generation']
+            or consumed.get('cw0') != {key: expected_text[key] for key in ('bytes', 'sha256')}
+            or consumed.get('cw0_bytes_verified') is not True or consumed.get('status_observed_twice') is not True
+            or not isinstance(consumed.get('loaded_sources'), list)
+            or sorted(consumed['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']):
+        raise ValueError('CCRD rollback consumer did not verify parent and four sources')
+
+
 def observe(store, pointer_store, *, api, parent_store, get=space._get, child_of=recovery.direct_child,
             observe_activation=activation.observe, observe_consumer=consumer.observe) -> dict:
     """Verify restored paths, activation, consumer, pointer and immutable parent."""
@@ -132,34 +166,15 @@ def observe(store, pointer_store, *, api, parent_store, get=space._get, child_of
     observed_revision = getattr(api.space_info(space.SPACE, timeout=20), 'sha', None)
     if not isinstance(observed_revision, str) or not space.SHA.fullmatch(observed_revision):
         raise ValueError('CCRD rollback Space revision is unavailable')
-    if observed_revision == plan['parent_revision']:
-        status = 'parent'
-    else:
-        if current.record['state'] != 'rollback-claimed':
-            raise ValueError('CCRD rollback child exists without a durable write claim')
-        candidate_revision = current.record['space_revision']
-        if candidate_revision is None or child_of(candidate_revision, observed_revision) is not True:
-            raise ValueError('CCRD rollback revision is not the exact candidate direct child')
-        status = 'restored-child'
-    for path, expected in recovery._parent_map(plan).items():
-        raw = get(space._url(observed_revision, path), expected['bytes'])
-        recovery._identity(raw, expected, path)
+    status = _rollback_status(plan, observed_revision, current, child_of)
+    _verify_restored_paths(plan, observed_revision, get)
     space._ocr_disabled(api, observed_revision, get=get)
     space._revision(api, observed_revision)
     activated = observe_activation(api, generation=parent['generation'], manifest_sha256=current.record['parent_sha256'])
-    if (not isinstance(activated, dict) or activated.get('kind') != 'ccrd-space-activation-observation'
-            or activated.get('revision') != observed_revision or activated.get('generation') != parent['generation']
-            or activated.get('manifest_sha256') != current.record['parent_sha256']
-            or activated.get('runtime_observed_twice') is not True):
-        raise ValueError('CCRD rollback activation differs from exact parent')
+    _verify_activation(activated, observed_revision, parent, current.record['parent_sha256'])
     expected_text = parent['source_overrides'][str(space.source.CORPUS_PATH)]
     consumed = observe_consumer(parent['generation'], {key: expected_text[key] for key in ('bytes', 'sha256')})
-    if (not isinstance(consumed, dict) or consumed.get('generation') != parent['generation']
-            or consumed.get('cw0') != {key: expected_text[key] for key in ('bytes', 'sha256')}
-            or consumed.get('cw0_bytes_verified') is not True or consumed.get('status_observed_twice') is not True
-            or not isinstance(consumed.get('loaded_sources'), list)
-            or sorted(consumed['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']):
-        raise ValueError('CCRD rollback consumer did not verify parent and four sources')
+    _verify_consumer(consumed, parent, expected_text)
     if _pointer(pointer_store, parent_raw) != etag:
         raise ValueError('CCRD parent pointer changed during rollback acceptance')
     activated_after = observe_activation(api, generation=parent['generation'], manifest_sha256=current.record['parent_sha256'])

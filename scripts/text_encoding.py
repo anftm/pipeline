@@ -451,55 +451,50 @@ def decode_windows_936(raw: bytes) -> str:
             cursor += 2 if 0x81 <= byte <= 0xfe else 1
     parts.append(raw[start:].decode("gbk", errors="strict"))
     text = "".join(parts)
-    if b"\x80".join(part.encode("gbk", errors="strict") for part in text.split("€")) != raw:
+    if _encode_windows_936(text) != raw:
         raise TextEncodingError("Windows-936 source does not round-trip")
     return text
 
 
-def decode_source_text(raw: bytes, *, hint: str = "", encoding: str | None = None,
-                       preserve_controls: dict | None = None) -> tuple[str, str, str]:
-    if looks_like_lfs_pointer(raw):
-        raise TextEncodingError("source is a Git LFS pointer, not document text")
-    if preserve_controls is not None and not encoding:
-        raise TextEncodingError("reviewed controls require an explicit encoding")
-    if encoding:
-        if encoding.lower().replace("_", "-") == "windows-936":
-            return validate_text(decode_windows_936(raw), preserve_controls=preserve_controls), "windows-936", "explicit"
-        try:
-            canonical = codecs.lookup(encoding).name
-        except LookupError as error:
-            raise TextEncodingError("unknown explicit text encoding") from error
-        allowed = {*STRICT_ENCODINGS, "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
-                   "utf-32", "utf-32-le", "utf-32-be", "cp1251", "cp1252", "iso8859-1"}
-        if canonical not in {codecs.lookup(name).name for name in allowed}:
-            raise TextEncodingError("unsupported explicit text encoding")
-        if canonical == "utf-8" and raw.startswith(UTF8_BOM):
-            canonical = "utf-8-sig"
-        text = validate_text(raw.decode(canonical, errors="strict"), preserve_controls=preserve_controls)
-        if preserve_controls and text.encode(canonical, errors="strict") != raw:
-            raise TextEncodingError("reviewed-control source does not round-trip")
-        return text, canonical, "explicit"
+def _encode_windows_936(text: str) -> bytes:
+    return b"\x80".join(part.encode("gbk", errors="strict") for part in text.split("€"))
+
+
+def _decode_explicit(raw, encoding, preserve_controls):
+    if encoding.lower().replace("_", "-") == "windows-936":
+        return validate_text(decode_windows_936(raw), preserve_controls=preserve_controls), "windows-936", "explicit"
+    try:
+        canonical = codecs.lookup(encoding).name
+    except LookupError as error:
+        raise TextEncodingError("unknown explicit text encoding") from error
+    allowed = {*STRICT_ENCODINGS, "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+               "utf-32", "utf-32-le", "utf-32-be", "cp1251", "cp1252", "iso8859-1"}
+    if canonical not in {codecs.lookup(name).name for name in allowed}:
+        raise TextEncodingError("unsupported explicit text encoding")
+    if canonical == "utf-8" and raw.startswith(UTF8_BOM):
+        canonical = "utf-8-sig"
+    text = validate_text(raw.decode(canonical, errors="strict"), preserve_controls=preserve_controls)
+    if preserve_controls and text.encode(canonical, errors="strict") != raw:
+        raise TextEncodingError("reviewed-control source does not round-trip")
+    return text, canonical, "explicit"
+
+
+def _unicode_signature(raw):
+    # Check UTF-32 before UTF-16: their little-endian BOMs share a prefix.
     for signature, codec in ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
                              (codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"),
                              (codecs.BOM_UTF16_BE, "utf-16")):
         if raw.startswith(signature):
-            return validate_text(raw.decode(codec, errors="strict")), codec, "bom"
+            return codec, "bom"
     even, odd = raw[::2].count(0), raw[1::2].count(0)
     if odd > len(raw) / 8 and odd > even * 4:
-        return validate_text(raw.decode("utf-16-le", errors="strict")), "utf-16-le", "nul-parity"
+        return "utf-16-le", "nul-parity"
     if even > len(raw) / 8 and even > odd * 4:
-        return validate_text(raw.decode("utf-16-be", errors="strict")), "utf-16-be", "nul-parity"
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        pass
-    else:
-        return validate_text(text), "utf-8", "strict-utf8"
-    if re.search(r"[\u0400-\u04ff]", hint):
-        text = raw.decode("cp1251", errors="strict")
-        if text.encode("cp1251") != raw:
-            raise TextEncodingError("legacy source does not round-trip")
-        return validate_text(text), "cp1251", "cyrillic-path"
+        return "utf-16-be", "nul-parity"
+    return None
+
+
+def _rank_legacy_candidates(raw):
     candidates = {}
     probe = raw[:65536]
     for codec in STRICT_ENCODINGS:
@@ -517,7 +512,11 @@ def decode_source_text(raw: bytes, *, hint: str = "", encoding: str | None = Non
         score = text_quality_score(text) + sum(c in COMMON_CJK for c in sample) * 5
         # GBK/GB18030 aliases producing identical text are one interpretation.
         candidates.setdefault(text, (score, codec))
-    ranked = sorted(((score, codec, text) for text, (score, codec) in candidates.items()), reverse=True)
+    return sorted(((score, codec, text) for text, (score, codec) in candidates.items()), reverse=True)
+
+
+def _decode_scored_legacy(raw):
+    ranked = _rank_legacy_candidates(raw)
     if not ranked or ranked[0][0] <= 0:
         raise TextEncodingError("no strict legacy decoding; provide an encoding override")
     score, codec, text = ranked[0]
@@ -529,244 +528,292 @@ def decode_source_text(raw: bytes, *, hint: str = "", encoding: str | None = Non
     return text, codec, "legacy-score"
 
 
-def normalize_utf8(raw: bytes, *, hint: str = "", encoding: str | None = None,
-                    preserve_controls: dict | None = None,
-                    remove_prefix_byte: dict | None = None,
-                    reviewed_source_repair: str | None = None) -> tuple[bytes, dict]:
-    original = raw
-    if reviewed_source_repair is not None:
-        if (not encoding or remove_prefix_byte is not None or preserve_controls is not None
-                or not isinstance(reviewed_source_repair, str) or reviewed_source_repair not in REVIEWED_SOURCE_REPAIRS):
-            raise TextEncodingError("source repair requires one known reviewed recipe, explicit UTF-8 and no other repair")
-        try:
-            codec = codecs.lookup(encoding).name
-        except (LookupError, TypeError) as error:
-            raise TextEncodingError("unknown explicit text encoding") from error
-        repair = REVIEWED_SOURCE_REPAIRS[reviewed_source_repair]
-        if hashlib.sha256(raw).hexdigest() != repair["source_sha256"]:
-            raise TextEncodingError("source differs from the complete approved repair SHA-256")
-        if repair.get("mode") == "control-strip":
-            # Only invisible control artifacts at exact reviewed character
-            # offsets are removed. All other text and the complete source
-            # encoding round-trip are verified.
-            source_encoding_name = repair.get("source_encoding")
-            if not isinstance(source_encoding_name, str):
-                raise TextEncodingError("reviewed control strip has no approved source encoding")
-            try:
-                expected_codec = codecs.lookup(source_encoding_name).name
-            except LookupError as error:
-                raise TextEncodingError("reviewed control strip source encoding is unknown") from error
-            if expected_codec not in {"utf-8", "gb18030"} or codec != expected_codec:
-                raise TextEncodingError("reviewed control strip encoding differs from the approved recipe")
-            try:
-                source_text = raw.decode(codec, errors="strict")
-            except UnicodeDecodeError as error:
-                raise TextEncodingError("reviewed control strip source is not strict text") from error
-            if source_text.encode(codec, errors="strict") != raw:
-                raise TextEncodingError("reviewed control strip source does not round-trip")
-            offsets = repair.get("control_offsets")
-            codepoints = repair.get("control_codepoints")
-            if (not isinstance(offsets, list) or not offsets
-                    or any(type(offset) is not int for offset in offsets)
-                    or offsets != sorted(offsets) or len(set(offsets)) != len(offsets)
-                    or not isinstance(codepoints, list) or len(codepoints) != len(offsets)):
-                raise TextEncodingError("reviewed control offsets are invalid")
-            for offset, codepoint in zip(offsets, codepoints):
-                if (not isinstance(codepoint, str) or len(codepoint) != 1
-                        or ord(codepoint) >= 32 or codepoint in "\t\n\r\f"
-                        or offset < 0 or offset >= len(source_text)
-                        or source_text[offset] != codepoint):
-                    raise TextEncodingError("reviewed control differs from the approved offset")
-            drop = set(offsets)
-            text = validate_text("".join(char for index, char in enumerate(source_text) if index not in drop))
-            pieces, previous = [], 0
-            for offset, codepoint in zip(offsets, codepoints):
-                pieces.extend((source_text[previous:offset], codepoint))
-                previous = offset + 1
-            pieces.append(source_text[previous:])
-            reconstructed = "".join(pieces)
-            if reconstructed != source_text or reconstructed.encode(codec, errors="strict") != raw:
-                raise TextEncodingError("reviewed control removal does not reconstruct the complete original")
-            normalized = UTF8_BOM + text.encode("utf-8", errors="strict")
-            if normalized.decode("utf-8-sig", errors="strict") != text:
-                raise TextEncodingError("UTF-8 verification failed")
-            metadata = {
-                "encoding": "utf-8", "bom": True, "profile": PROFILE,
-                "source_encoding": codec, "encoding_decision": "explicit",
-                "characters": len(text), "reviewed_source_repair": reviewed_source_repair,
-                "source_roundtrip_verified": True,
-                "normalization_recipe": "strict-reviewed-control-strip-v1",
-                "replaced_source_span": {
-                    "control_codepoints": codepoints,
-                    "control_offsets": offsets,
-                    "removed_controls": len(offsets),
-                    "original_characters": len(source_text),
-                    "original_bytes": len(raw),
-                    "replacement_bytes": len(text.encode("utf-8")),
-                    "reference_url": repair["reference_url"],
-                    "reference_sha256": repair["reference_sha256"],
-                    "reference_kind": repair.get("reference_kind", ""),
-                },
-            }
-            return normalized, metadata
-        if repair.get("mode") == "legacy-marker-strip":
-            # A fixed binary marker was inserted into an otherwise complete
-            # legacy text. Only the exact reviewed marker occurrences are
-            # removed; the cleaned bytes must strict-decode and round-trip.
-            source_encoding_name = repair.get("source_encoding")
-            if not isinstance(source_encoding_name, str):
-                raise TextEncodingError("reviewed marker strip has no approved source encoding")
-            try:
-                expected_codec = codecs.lookup(source_encoding_name).name
-            except LookupError as error:
-                raise TextEncodingError("reviewed marker strip source encoding is unknown") from error
-            if expected_codec != "gb18030" or codec != expected_codec:
-                raise TextEncodingError("reviewed marker strip encoding differs from the approved recipe")
-            marker_hex = repair.get("marker_hex")
-            if not isinstance(marker_hex, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", marker_hex):
-                raise TextEncodingError("reviewed binary marker is invalid")
-            marker = bytes.fromhex(marker_hex)
-            offsets = repair.get("marker_offsets")
-            if (not isinstance(offsets, list) or not offsets
-                    or any(type(offset) is not int for offset in offsets)
-                    or offsets != sorted(offsets) or len(set(offsets)) != len(offsets)
-                    or repair.get("marker_count") != len(offsets)):
-                raise TextEncodingError("reviewed binary marker offsets are invalid")
-            for offset in offsets:
-                if offset < 0 or offset + len(marker) > len(raw) or raw[offset:offset + len(marker)] != marker:
-                    raise TextEncodingError("reviewed binary marker differs from the approved offset")
-            if any(left + len(marker) > right for left, right in zip(offsets, offsets[1:])):
-                raise TextEncodingError("reviewed binary marker offsets overlap")
-            pieces, previous = [], 0
-            for offset in offsets:
-                pieces.append(raw[previous:offset])
-                previous = offset + len(marker)
-            pieces.append(raw[previous:])
-            clean = b"".join(pieces)
-            if raw.count(marker) != len(offsets) or len(clean) != len(raw) - len(marker) * len(offsets):
-                raise TextEncodingError("reviewed binary marker count differs from the approved recipe")
-            try:
-                text = validate_text(clean.decode("gb18030", errors="strict"))
-            except UnicodeDecodeError as error:
-                raise TextEncodingError("reviewed marker strip does not leave strict GB18030 text") from error
-            if text.encode("gb18030", errors="strict") != clean:
-                raise TextEncodingError("reviewed marker strip cleaned source does not round-trip")
-            normalized = UTF8_BOM + text.encode("utf-8", errors="strict")
-            if normalized.decode("utf-8-sig", errors="strict") != text:
-                raise TextEncodingError("UTF-8 verification failed")
-            metadata = {
-                "encoding": "utf-8", "bom": True, "profile": PROFILE,
-                "source_encoding": "gb18030", "encoding_decision": "explicit",
-                "characters": len(text), "reviewed_source_repair": reviewed_source_repair,
-                "source_roundtrip_verified": True,
-                "normalization_recipe": "strict-legacy-binary-marker-strip-v1",
-                "replaced_source_span": {
-                    "marker_hex": marker_hex,
-                    "marker_count": len(offsets),
-                    "marker_offsets": offsets,
-                    "original_bytes": len(raw),
-                    "cleaned_bytes": len(clean),
-                    "replacement_bytes": len(text.encode("utf-8")),
-                    "reference_url": repair["reference_url"],
-                    "reference_sha256": repair["reference_sha256"],
-                    "reference_kind": repair.get("reference_kind", ""),
-                },
-            }
-            return normalized, metadata
-        if codec not in {"utf-8", "utf-8-sig"}:
-            raise TextEncodingError("reviewed source repair is limited to strict UTF-8 originals")
-        if repair.get("mode") == "suffix-strip":
-            # The reviewed tail is non-text image data decoded as text. The
-            # replacement retains only the caption sections between images.
-            if codec != "utf-8" or raw.startswith(UTF8_BOM):
-                raise TextEncodingError("reviewed suffix strip requires strict UTF-8 without a BOM")
-            try:
-                source_text = raw.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as error:
-                raise TextEncodingError("reviewed suffix strip requires strict UTF-8") from error
-            offset_chars = repair.get("offset_chars")
-            if type(offset_chars) is not int or not 0 <= offset_chars <= len(source_text):
-                raise TextEncodingError("reviewed suffix offset is invalid")
-            suffix = source_text[offset_chars:]
-            if (len(suffix) != repair.get("original_suffix_characters")
-                    or hashlib.sha256(suffix.encode("utf-8")).hexdigest() != repair.get("original_suffix_sha256")):
-                raise TextEncodingError("reviewed source suffix differs from the approved span")
-            replacement_source = repair.get("replacement_text")
-            if not isinstance(replacement_source, str):
-                raise TextEncodingError("reviewed suffix replacement is invalid")
-            replacement_text = validate_text(replacement_source)
-            if hashlib.sha256(replacement_text.encode("utf-8")).hexdigest() != repair.get("replacement_sha256"):
-                raise TextEncodingError("reviewed suffix replacement differs from the approved SHA-256")
-            text = validate_text(source_text[:offset_chars] + replacement_text)
-            normalized = UTF8_BOM + text.encode("utf-8", errors="strict")
-            if normalized.decode("utf-8-sig", errors="strict") != text:
-                raise TextEncodingError("UTF-8 verification failed")
-            metadata = {
-                "encoding": "utf-8", "bom": True, "profile": PROFILE,
-                "source_encoding": "utf-8", "encoding_decision": "explicit",
-                "characters": len(text), "reviewed_source_repair": reviewed_source_repair,
-                "source_roundtrip_verified": True,
-                "normalization_recipe": "strict-utf8-reviewed-source-suffix-strip-v1",
-                "replaced_source_span": {
-                    "offset_chars": offset_chars,
-                    "original_characters": len(suffix),
-                    "original_bytes": len(suffix.encode("utf-8")),
-                    "original_suffix_sha256": repair["original_suffix_sha256"],
-                    "replacement_bytes": len(replacement_text.encode("utf-8")),
-                    "replacement_text": replacement_text,
-                    "image_spans": repair.get("image_spans", []),
-                    "reference_url": repair["reference_url"],
-                    "reference_sha256": repair["reference_sha256"],
-                    "reference_kind": repair.get("reference_kind", ""),
-                },
-            }
-            return normalized, metadata
-        raw.decode("utf-8", errors="strict")
-        offset = repair["offset"]
-        old_span = repair["original_text"].encode("utf-8", errors="strict")
-        new_span = validate_text(repair["replacement_text"]).encode("utf-8", errors="strict")
-        if raw[offset:offset + len(old_span)] != old_span:
-            raise TextEncodingError("reviewed source span differs from original bytes")
-        raw = raw[:offset] + new_span + raw[offset + len(old_span):]
-    if remove_prefix_byte is not None:
-        removal = remove_prefix_byte
-        if (not encoding or not isinstance(removal, dict) or set(removal) != {"offset", "hex"}
-                or type(removal["offset"]) is not int or not 0 <= removal["offset"] < min(4096, len(raw))
-                or not isinstance(removal["hex"], str) or not re.fullmatch(r"[0-9a-f]{2}", removal["hex"])):
-            raise TextEncodingError("prefix-byte repair needs explicit encoding and one exact reviewed byte within 4096 bytes")
-        offset = removal["offset"]
-        if raw[offset:offset + 1].hex() != removal["hex"]:
-            raise TextEncodingError("reviewed prefix byte does not match source")
-        raw = raw[:offset] + raw[offset + 1:]
-    text, source_encoding, decision = decode_source_text(raw, hint=hint, encoding=encoding,
-                                                       preserve_controls=preserve_controls)
+def decode_source_text(raw: bytes, *, hint: str = "", encoding: str | None = None,
+                       preserve_controls: dict | None = None) -> tuple[str, str, str]:
+    if looks_like_lfs_pointer(raw):
+        raise TextEncodingError("source is a Git LFS pointer, not document text")
+    if preserve_controls is not None and not encoding:
+        raise TextEncodingError("reviewed controls require an explicit encoding")
+    if encoding:
+        return _decode_explicit(raw, encoding, preserve_controls)
+    signature = _unicode_signature(raw)
+    if signature is not None:
+        codec, decision = signature
+        return validate_text(raw.decode(codec, errors="strict")), codec, decision
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        pass
+    else:
+        return validate_text(text), "utf-8", "strict-utf8"
+    if re.search(r"[\u0400-\u04ff]", hint):
+        text = raw.decode("cp1251", errors="strict")
+        if text.encode("cp1251") != raw:
+            raise TextEncodingError("legacy source does not round-trip")
+        return validate_text(text), "cp1251", "cyrillic-path"
+    return _decode_scored_legacy(raw)
+
+
+def _utf8_result(text, source_encoding, decision):
     normalized = UTF8_BOM + text.encode("utf-8", errors="strict")
     if normalized.decode("utf-8-sig", errors="strict") != text:
         raise TextEncodingError("UTF-8 verification failed")
     metadata = {"encoding": "utf-8", "bom": True, "profile": PROFILE,
                 "source_encoding": source_encoding, "encoding_decision": decision,
                 "characters": len(text)}
+    return normalized, metadata
+
+
+def _normalize_decoded_text(raw, *, hint, encoding, preserve_controls=None):
+    text, codec, decision = decode_source_text(raw, hint=hint, encoding=encoding, preserve_controls=preserve_controls)
+    normalized, metadata = _utf8_result(text, codec, decision)
     if preserve_controls:
         metadata["preserved_controls"] = dict(preserve_controls)
-    if remove_prefix_byte is not None:
-        retained = (b"\x80".join(part.encode("gbk", errors="strict") for part in text.split("€"))
-                    if source_encoding == "windows-936" else text.encode(source_encoding, errors="strict"))
-        if retained != raw or retained[:offset] + bytes.fromhex(removal["hex"]) + retained[offset:] != original:
-            raise TextEncodingError("reviewed prefix repair does not reconstruct the complete original")
-        metadata["removed_prefix_byte"] = dict(removal)
-        metadata["normalization_recipe"] = "strict-decode-with-reviewed-prefix-byte-removal-v1"
+    return text, normalized, metadata
+
+
+def _authorized_repair(raw, encoding, recipe, remove_prefix_byte, preserve_controls):
+    if (not encoding or remove_prefix_byte is not None or preserve_controls is not None
+            or not isinstance(recipe, str) or recipe not in REVIEWED_SOURCE_REPAIRS):
+        raise TextEncodingError("source repair requires one known reviewed recipe, explicit UTF-8 and no other repair")
+    try:
+        codec = codecs.lookup(encoding).name
+    except (LookupError, TypeError) as error:
+        raise TextEncodingError("unknown explicit text encoding") from error
+    repair = REVIEWED_SOURCE_REPAIRS[recipe]
+    if hashlib.sha256(raw).hexdigest() != repair["source_sha256"]:
+        raise TextEncodingError("source differs from the complete approved repair SHA-256")
+    return codec, repair
+
+
+def _reviewed_strip_codec(repair, kind):
+    source_encoding_name = repair.get("source_encoding")
+    if not isinstance(source_encoding_name, str):
+        raise TextEncodingError(f"reviewed {kind} strip has no approved source encoding")
+    try:
+        return codecs.lookup(source_encoding_name).name
+    except LookupError as error:
+        raise TextEncodingError(f"reviewed {kind} strip source encoding is unknown") from error
+
+
+def _valid_reviewed_offsets(offsets):
+    return not (not isinstance(offsets, list) or not offsets or any(type(offset) is not int for offset in offsets)
+                or offsets != sorted(offsets) or len(set(offsets)) != len(offsets))
+
+
+def _record_reviewed_strip(metadata, recipe, normalization_recipe, repair, span):
+    metadata.update(reviewed_source_repair=recipe, source_roundtrip_verified=True,
+                    normalization_recipe=normalization_recipe, replaced_source_span={
+                        **span, "reference_url": repair["reference_url"],
+                        "reference_sha256": repair["reference_sha256"],
+                        "reference_kind": repair.get("reference_kind", ""),
+                    })
+
+
+def _reviewed_controls(repair, source_text):
+    offsets = repair.get("control_offsets")
+    codepoints = repair.get("control_codepoints")
+    if not _valid_reviewed_offsets(offsets) or not isinstance(codepoints, list) or len(codepoints) != len(offsets):
+        raise TextEncodingError("reviewed control offsets are invalid")
+    for offset, codepoint in zip(offsets, codepoints):
+        if (not isinstance(codepoint, str) or len(codepoint) != 1
+                or ord(codepoint) >= 32 or codepoint in "\t\n\r\f"
+                or offset < 0 or offset >= len(source_text) or source_text[offset] != codepoint):
+            raise TextEncodingError("reviewed control differs from the approved offset")
+    return offsets, codepoints
+
+
+def _normalize_control_strip(raw, codec, recipe, repair):
+    # Only invisible control artifacts at exact reviewed character offsets are removed.
+    expected_codec = _reviewed_strip_codec(repair, "control")
+    if expected_codec not in {"utf-8", "gb18030"} or codec != expected_codec:
+        raise TextEncodingError("reviewed control strip encoding differs from the approved recipe")
+    try:
+        source_text = raw.decode(codec, errors="strict")
+    except UnicodeDecodeError as error:
+        raise TextEncodingError("reviewed control strip source is not strict text") from error
+    if source_text.encode(codec, errors="strict") != raw:
+        raise TextEncodingError("reviewed control strip source does not round-trip")
+    offsets, codepoints = _reviewed_controls(repair, source_text)
+    drop = set(offsets)
+    text = validate_text("".join(char for index, char in enumerate(source_text) if index not in drop))
+    pieces, previous = [], 0
+    for offset, codepoint in zip(offsets, codepoints):
+        pieces.extend((source_text[previous:offset], codepoint))
+        previous = offset + 1
+    pieces.append(source_text[previous:])
+    reconstructed = "".join(pieces)
+    if reconstructed != source_text or reconstructed.encode(codec, errors="strict") != raw:
+        raise TextEncodingError("reviewed control removal does not reconstruct the complete original")
+    normalized, metadata = _utf8_result(text, codec, "explicit")
+    _record_reviewed_strip(metadata, recipe, "strict-reviewed-control-strip-v1", repair, {
+        "control_codepoints": codepoints,
+        "control_offsets": offsets,
+        "removed_controls": len(offsets),
+        "original_characters": len(source_text),
+        "original_bytes": len(raw),
+        "replacement_bytes": len(text.encode("utf-8")),
+    })
+    return normalized, metadata
+
+
+def _strip_reviewed_markers(raw, marker, offsets):
+    for offset in offsets:
+        if offset < 0 or offset + len(marker) > len(raw) or raw[offset:offset + len(marker)] != marker:
+            raise TextEncodingError("reviewed binary marker differs from the approved offset")
+    if any(left + len(marker) > right for left, right in zip(offsets, offsets[1:])):
+        raise TextEncodingError("reviewed binary marker offsets overlap")
+    pieces, previous = [], 0
+    for offset in offsets:
+        pieces.append(raw[previous:offset])
+        previous = offset + len(marker)
+    pieces.append(raw[previous:])
+    clean = b"".join(pieces)
+    if raw.count(marker) != len(offsets) or len(clean) != len(raw) - len(marker) * len(offsets):
+        raise TextEncodingError("reviewed binary marker count differs from the approved recipe")
+    return clean
+
+
+def _normalize_marker_strip(raw, codec, recipe, repair):
+    # Remove only the exact reviewed binary markers, then verify the cleaned bytes.
+    expected_codec = _reviewed_strip_codec(repair, "marker")
+    if expected_codec != "gb18030" or codec != expected_codec:
+        raise TextEncodingError("reviewed marker strip encoding differs from the approved recipe")
+    marker_hex = repair.get("marker_hex")
+    if not isinstance(marker_hex, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", marker_hex):
+        raise TextEncodingError("reviewed binary marker is invalid")
+    marker = bytes.fromhex(marker_hex)
+    offsets = repair.get("marker_offsets")
+    if not _valid_reviewed_offsets(offsets) or repair.get("marker_count") != len(offsets):
+        raise TextEncodingError("reviewed binary marker offsets are invalid")
+    clean = _strip_reviewed_markers(raw, marker, offsets)
+    try:
+        text = validate_text(clean.decode("gb18030", errors="strict"))
+    except UnicodeDecodeError as error:
+        raise TextEncodingError("reviewed marker strip does not leave strict GB18030 text") from error
+    if text.encode("gb18030", errors="strict") != clean:
+        raise TextEncodingError("reviewed marker strip cleaned source does not round-trip")
+    normalized, metadata = _utf8_result(text, "gb18030", "explicit")
+    _record_reviewed_strip(metadata, recipe, "strict-legacy-binary-marker-strip-v1", repair, {
+        "marker_hex": marker_hex,
+        "marker_count": len(offsets),
+        "marker_offsets": offsets,
+        "original_bytes": len(raw),
+        "cleaned_bytes": len(clean),
+        "replacement_bytes": len(text.encode("utf-8")),
+    })
+    return normalized, metadata
+
+
+def _normalize_suffix_strip(raw, codec, recipe, repair):
+    # The reviewed tail is image data; retain only the reviewed text captions.
+    if codec != "utf-8" or raw.startswith(UTF8_BOM):
+        raise TextEncodingError("reviewed suffix strip requires strict UTF-8 without a BOM")
+    try:
+        source_text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise TextEncodingError("reviewed suffix strip requires strict UTF-8") from error
+    offset_chars = repair.get("offset_chars")
+    if type(offset_chars) is not int or not 0 <= offset_chars <= len(source_text):
+        raise TextEncodingError("reviewed suffix offset is invalid")
+    suffix = source_text[offset_chars:]
+    if (len(suffix) != repair.get("original_suffix_characters")
+            or hashlib.sha256(suffix.encode("utf-8")).hexdigest() != repair.get("original_suffix_sha256")):
+        raise TextEncodingError("reviewed source suffix differs from the approved span")
+    replacement_source = repair.get("replacement_text")
+    if not isinstance(replacement_source, str):
+        raise TextEncodingError("reviewed suffix replacement is invalid")
+    replacement_text = validate_text(replacement_source)
+    if hashlib.sha256(replacement_text.encode("utf-8")).hexdigest() != repair.get("replacement_sha256"):
+        raise TextEncodingError("reviewed suffix replacement differs from the approved SHA-256")
+    text = validate_text(source_text[:offset_chars] + replacement_text)
+    normalized, metadata = _utf8_result(text, "utf-8", "explicit")
+    _record_reviewed_strip(metadata, recipe, "strict-utf8-reviewed-source-suffix-strip-v1", repair, {
+        "offset_chars": offset_chars,
+        "original_characters": len(suffix),
+        "original_bytes": len(suffix.encode("utf-8")),
+        "original_suffix_sha256": repair["original_suffix_sha256"],
+        "replacement_bytes": len(replacement_text.encode("utf-8")),
+        "replacement_text": replacement_text,
+        "image_spans": repair.get("image_spans", []),
+    })
+    return normalized, metadata
+
+
+def _normalize_reviewed_span(original, *, hint, encoding, recipe, repair):
+    original.decode("utf-8", errors="strict")
+    offset = repair["offset"]
+    old_span = repair["original_text"].encode("utf-8", errors="strict")
+    new_span = validate_text(repair["replacement_text"]).encode("utf-8", errors="strict")
+    if original[offset:offset + len(old_span)] != old_span:
+        raise TextEncodingError("reviewed source span differs from original bytes")
+    raw = original[:offset] + new_span + original[offset + len(old_span):]
+    text, normalized, metadata = _normalize_decoded_text(raw, hint=hint, encoding=encoding)
+    retained = text.encode(metadata["source_encoding"], errors="strict")
+    reconstructed = retained[:offset] + old_span + retained[offset + len(new_span):]
+    if retained != raw or reconstructed != original:
+        raise TextEncodingError("reviewed source repair does not reconstruct the complete original")
+    metadata["reviewed_source_repair"] = recipe
+    metadata["replaced_source_span"] = {
+        "offset": offset, "original_bytes": len(old_span), "replacement_bytes": len(new_span),
+        "original_text": repair["original_text"], "replacement_text": repair["replacement_text"],
+        "reference_url": repair["reference_url"], "reference_sha256": repair["reference_sha256"],
+    }
+    metadata["normalization_recipe"] = "strict-utf8-reviewed-source-repair-v1"
+    metadata["source_roundtrip_verified"] = True
+    return normalized, metadata
+
+
+def _normalize_reviewed_repair(raw, *, hint, encoding, codec, recipe, repair):
+    if repair.get("mode") == "control-strip":
+        return _normalize_control_strip(raw, codec, recipe, repair)
+    if repair.get("mode") == "legacy-marker-strip":
+        return _normalize_marker_strip(raw, codec, recipe, repair)
+    if codec not in {"utf-8", "utf-8-sig"}:
+        raise TextEncodingError("reviewed source repair is limited to strict UTF-8 originals")
+    if repair.get("mode") == "suffix-strip":
+        return _normalize_suffix_strip(raw, codec, recipe, repair)
+    return _normalize_reviewed_span(raw, hint=hint, encoding=encoding, recipe=recipe, repair=repair)
+
+
+def _remove_reviewed_prefix(raw, encoding, removal):
+    if (not encoding or not isinstance(removal, dict) or set(removal) != {"offset", "hex"}
+            or type(removal["offset"]) is not int or not 0 <= removal["offset"] < min(4096, len(raw))
+            or not isinstance(removal["hex"], str) or not re.fullmatch(r"[0-9a-f]{2}", removal["hex"])):
+        raise TextEncodingError("prefix-byte repair needs explicit encoding and one exact reviewed byte within 4096 bytes")
+    offset = removal["offset"]
+    if raw[offset:offset + 1].hex() != removal["hex"]:
+        raise TextEncodingError("reviewed prefix byte does not match source")
+    return raw[:offset] + raw[offset + 1:], offset
+
+
+def _normalize_prefix_repair(original, removal, *, hint, encoding, preserve_controls):
+    raw, offset = _remove_reviewed_prefix(original, encoding, removal)
+    text, normalized, metadata = _normalize_decoded_text(raw, hint=hint, encoding=encoding,
+                                                         preserve_controls=preserve_controls)
+    codec = metadata["source_encoding"]
+    retained = _encode_windows_936(text) if codec == "windows-936" else text.encode(codec, errors="strict")
+    if retained != raw or retained[:offset] + bytes.fromhex(removal["hex"]) + retained[offset:] != original:
+        raise TextEncodingError("reviewed prefix repair does not reconstruct the complete original")
+    metadata["removed_prefix_byte"] = dict(removal)
+    metadata["normalization_recipe"] = "strict-decode-with-reviewed-prefix-byte-removal-v1"
+    metadata["source_roundtrip_verified"] = True
+    return normalized, metadata
+
+
+def normalize_utf8(raw: bytes, *, hint: str = "", encoding: str | None = None,
+                    preserve_controls: dict | None = None,
+                    remove_prefix_byte: dict | None = None,
+                    reviewed_source_repair: str | None = None) -> tuple[bytes, dict]:
     if reviewed_source_repair is not None:
-        retained = text.encode(source_encoding, errors="strict")
-        reconstructed = retained[:offset] + old_span + retained[offset + len(new_span):]
-        if retained != raw or reconstructed != original:
-            raise TextEncodingError("reviewed source repair does not reconstruct the complete original")
-        metadata["reviewed_source_repair"] = reviewed_source_repair
-        metadata["replaced_source_span"] = {
-            "offset": offset, "original_bytes": len(old_span), "replacement_bytes": len(new_span),
-            "original_text": repair["original_text"], "replacement_text": repair["replacement_text"],
-            "reference_url": repair["reference_url"], "reference_sha256": repair["reference_sha256"],
-        }
-        metadata["normalization_recipe"] = "strict-utf8-reviewed-source-repair-v1"
-    if source_encoding == "windows-936" or preserve_controls or remove_prefix_byte is not None or reviewed_source_repair is not None:
+        codec, repair = _authorized_repair(raw, encoding, reviewed_source_repair, remove_prefix_byte, preserve_controls)
+        return _normalize_reviewed_repair(raw, hint=hint, encoding=encoding, codec=codec,
+                                          recipe=reviewed_source_repair, repair=repair)
+    if remove_prefix_byte is not None:
+        return _normalize_prefix_repair(raw, remove_prefix_byte, hint=hint, encoding=encoding,
+                                        preserve_controls=preserve_controls)
+    _, normalized, metadata = _normalize_decoded_text(raw, hint=hint, encoding=encoding,
+                                                      preserve_controls=preserve_controls)
+    if metadata["source_encoding"] == "windows-936" or preserve_controls:
         metadata["source_roundtrip_verified"] = True
     return normalized, metadata

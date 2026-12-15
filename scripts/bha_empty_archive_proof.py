@@ -52,94 +52,171 @@ def read_json(url, token, limit, *, open_url=urlopen):
     return value
 
 
-def empty_tree(value, tree):
+def _validate_tree_header(value, tree):
     if (not isinstance(value, dict) or value.get('sha') != tree
             or value.get('truncated') is not False or not isinstance(value.get('tree'), list)
             or len(value['tree']) > 100000):
         raise ValueError('source tree identity or complete inventory differs')
+
+
+def _validate_tree_path(path, seen):
+    if not isinstance(path, str) or not path or path in seen:
+        raise ValueError('unsupported or duplicate source tree entry')
+    if path.startswith('/') or '\\' in path:
+        raise ValueError('unsupported or duplicate source tree entry')
+    if any(part in {'', '.', '..'} for part in path.split('/')):
+        raise ValueError('unsupported or duplicate source tree entry')
+    if any(ord(char) < 32 for char in path):
+        raise ValueError('unsupported or duplicate source tree entry')
+
+
+def _validate_tree_digest(digest):
+    if not isinstance(digest, str) or not SHA.fullmatch(digest):
+        raise ValueError('unsupported or duplicate source tree entry')
+
+
+def _validate_tree_mode(kind, mode):
+    if (kind, mode) not in {('tree', '040000'), ('blob', '100644'), ('blob', '100755')}:
+        raise ValueError('unsupported or duplicate source tree entry')
+
+
+def _validate_tree_entry(entry, seen, directories):
+    if not isinstance(entry, dict):
+        raise ValueError('invalid tree entry')
+    path, kind, mode, digest = (entry.get(k) for k in ('path', 'type', 'mode', 'sha'))
+    _validate_tree_path(path, seen)
+    _validate_tree_digest(digest)
+    _validate_tree_mode(kind, mode)
+    seen.add(path)
+    if kind == 'tree':
+        directories.add(path)
+    if kind == 'blob':
+        if type(entry.get('size')) is not int or entry['size'] < 0:
+            raise ValueError('source blob size missing')
+        # Conservative absence proof: any article JSON or tag sidecar blocks,
+        # including unexpected layouts the current backend may not index.
+        if path.endswith(('.json', '.tags')):
+            raise ValueError('source archive contains article or tag data')
+        return path.endswith('.metadata')
+    return False
+
+
+def _validate_tree_parents(seen, directories):
+    for path in seen:
+        parts = path.split('/')
+        for index in range(1, len(parts)):
+            parent = '/'.join(parts[:index])
+            if parent not in directories:
+                raise ValueError('source tree omits parent directory')
+
+
+def empty_tree(value, tree):
+    _validate_tree_header(value, tree)
     seen = set()
     directories = set()
     metadata = 0
     for entry in value['tree']:
-        if not isinstance(entry, dict):
-            raise ValueError('invalid tree entry')
-        path, kind, mode, digest = (entry.get(k) for k in ('path','type','mode','sha'))
-        if (not isinstance(path, str) or not path or path in seen or path.startswith('/')
-                or '\\' in path or any(p in {'','.','..'} for p in path.split('/'))
-                or any(ord(c) < 32 for c in path) or not isinstance(digest, str) or not SHA.fullmatch(digest)
-                or (kind, mode) not in {('tree','040000'),('blob','100644'),('blob','100755')}):
-            raise ValueError('unsupported or duplicate source tree entry')
-        seen.add(path)
-        if kind == 'tree':
-            directories.add(path)
-        if kind == 'blob':
-            if type(entry.get('size')) is not int or entry['size'] < 0:
-                raise ValueError('source blob size missing')
-            # Conservative absence proof: any article JSON or tag sidecar blocks,
-            # including unexpected layouts the current backend may not index.
-            if path.endswith(('.json', '.tags')):
-                raise ValueError('source archive contains article or tag data')
-            metadata += path.endswith('.metadata')
-    for path in seen:
-        parts = path.split('/')
-        for i in range(1, len(parts)):
-            parent = '/'.join(parts[:i])
-            if parent not in directories:
-                raise ValueError('source tree omits parent directory')
+        metadata += _validate_tree_entry(entry, seen, directories)
+    _validate_tree_parents(seen, directories)
     return {'tree': tree, 'entries': len(seen), 'metadata_files': metadata,
             'article_json_files': 0, 'tag_files': 0,
             'inventory_sha256': hashlib.sha256(search_snapshot.canonical(value)).hexdigest()}
 
 
-def status_identity(value):
+def _validate_status_header(value):
     if (not isinstance(value, dict) or value.get('index_status') != 'ready'
             or value.get('switch_pending') is not False):
         raise ValueError('serving index is not stably ready')
+
+
+def _validate_status_trees(value):
     trees = value.get('archive_revisions')
     if (not isinstance(trees, dict) or set(trees) != {str(i) for i in range(32)}
             or any(not isinstance(v, str) or not SHA.fullmatch(v) for v in trees.values())
             or not isinstance(value.get('build_fingerprint'), str)
             or not SHA256.fullmatch(value['build_fingerprint'])):
         raise ValueError('serving generation identity incomplete')
+    return trees
+
+
+def _validate_status_job(value):
     job = value.get('job')
-    if job is not None and (not isinstance(job, dict) or job.get('state') not in {'succeeded','failed'}):
+    if job is not None and (not isinstance(job, dict) or job.get('state') not in {'succeeded', 'failed'}):
         raise ValueError('index job still active or unknown')
+    return job
+
+
+def status_identity(value):
+    _validate_status_header(value)
+    trees = _validate_status_trees(value)
+    job = _validate_status_job(value)
     return {'archive_revisions': trees, 'build_fingerprint': value['build_fingerprint'], 'job': job}
+
+
+def _validate_inspect_inputs(github_token, admin_token, archives):
+    if not github_token or not admin_token:
+        raise ValueError('existing GitHub and BHA credentials required')
+    if (not archives or len(archives) > 32 or len(set(archives)) != len(archives)
+            or any(type(archive) is not int or not 0 <= archive <= 31 for archive in archives)):
+        raise ValueError('invalid archive selection')
+
+
+def _archive_identity(github_token, archive, before, lookup):
+    identity = lookup(github_token, archive)
+    key, commit, tree = identity
+    if (key != str(archive) or not isinstance(commit, str) or not SHA.fullmatch(commit)
+            or not isinstance(tree, str) or not SHA.fullmatch(tree)
+            or before['archive_revisions'][key] != tree):
+        raise ValueError('source and serving archive identities differ')
+    return identity, commit, tree
+
+
+def _validate_proof_identity(proof, archive, before):
+    if (proof.get('kind') != 'bha-archive-cardinality' or type(proof.get('archive')) is not int
+            or proof['archive'] != archive or proof.get('build_fingerprint') != before['build_fingerprint']
+            or proof.get('archive_revisions') != before['archive_revisions']
+            or proof.get('all_counts_equal') is not True or type(proof.get('remote_writes')) is not int
+            or proof['remote_writes'] != 0):
+        raise ValueError('authenticated serving proof does not confirm exact zero')
+
+
+def _validate_zero_counts(proof):
+    if (not isinstance(proof.get('counts'), dict)
+            or set(proof['counts']) != {'elasticsearch','docs','facets'}
+            or any(type(value) is not int or value != 0 for value in proof['counts'].values())):
+        raise ValueError('authenticated serving proof does not confirm exact zero')
+
+
+def _validate_serving_proof(proof, archive, before):
+    _validate_proof_identity(proof, archive, before)
+    _validate_zero_counts(proof)
+
+
+def _inspect_archive(github_token, admin_token, archive, before, lookup, fetch, identities, rows):
+    identity, commit, tree = _archive_identity(github_token, archive, before, lookup)
+    identities[archive] = identity
+    tree_url = f'https://api.github.com/repos/{revisions.OWNER}/banned-historical-archives{archive}/git/trees/{tree}?recursive=1'
+    source = empty_tree(fetch(tree_url, github_token, MAX_TREE), tree)
+    proof = fetch(BASE + '/api/reindex/archive/' + str(archive), admin_token, MAX_PROOF)
+    _validate_serving_proof(proof, archive, before)
+    rows.append({'archive': archive, 'commit': commit, **source, 'serving': proof})
+
+
+def _recheck_source_identities(github_token, identities, lookup):
+    for archive, identity in identities.items():
+        if lookup(github_token, archive) != identity:
+            raise ValueError('source changed during proof')
 
 
 def inspect(github_token, admin_token, *, archives=ARCHIVES,
             lookup=revisions.archive_identity, status=access.read_status, fetch=read_json):
-    if not github_token or not admin_token:
-        raise ValueError('existing GitHub and BHA credentials required')
-    if (not archives or len(archives) > 32 or len(set(archives)) != len(archives)
-            or any(type(a) is not int or not 0 <= a <= 31 for a in archives)):
-        raise ValueError('invalid archive selection')
+    _validate_inspect_inputs(github_token, admin_token, archives)
     before = status_identity(status(admin_token))
     rows = []
     identities = {}
     for archive in archives:
-        identity = lookup(github_token, archive)
-        key, commit, tree = identity
-        if (key != str(archive) or not isinstance(commit, str) or not SHA.fullmatch(commit)
-                or not isinstance(tree, str) or not SHA.fullmatch(tree)
-                or before['archive_revisions'][key] != tree):
-            raise ValueError('source and serving archive identities differ')
-        identities[archive] = identity
-        tree_url = f'https://api.github.com/repos/{revisions.OWNER}/banned-historical-archives{archive}/git/trees/{tree}?recursive=1'
-        source = empty_tree(fetch(tree_url, github_token, MAX_TREE), tree)
-        proof = fetch(BASE + '/api/reindex/archive/' + str(archive), admin_token, MAX_PROOF)
-        if (proof.get('kind') != 'bha-archive-cardinality' or type(proof.get('archive')) is not int
-                or proof['archive'] != archive or proof.get('build_fingerprint') != before['build_fingerprint']
-                or proof.get('archive_revisions') != before['archive_revisions']
-                or proof.get('all_counts_equal') is not True or type(proof.get('remote_writes')) is not int
-                or proof['remote_writes'] != 0 or not isinstance(proof.get('counts'), dict)
-                or set(proof['counts']) != {'elasticsearch','docs','facets'}
-                or any(type(v) is not int or v != 0 for v in proof['counts'].values())):
-            raise ValueError('authenticated serving proof does not confirm exact zero')
-        rows.append({'archive': archive, 'commit': commit, **source, 'serving': proof})
-    for archive, identity in identities.items():
-        if lookup(github_token, archive) != identity:
-            raise ValueError('source changed during proof')
+        _inspect_archive(github_token, admin_token, archive, before, lookup, fetch, identities, rows)
+    _recheck_source_identities(github_token, identities, lookup)
     if status_identity(status(admin_token)) != before:
         raise ValueError('serving generation changed during proof')
     return {'version': 1, 'kind': 'bha-empty-archive-proof', **before, 'archives': rows,

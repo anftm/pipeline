@@ -31,6 +31,34 @@ def timestamp(value):
     return parsed
 
 
+def _require_current_projections(consumers, accepted):
+    if (consumers.get('kind') != 'reader-gc-consumers' or consumers.get('version') != 1
+            or any(consumers.get('receipts', {}).get(surface, {}).get('projection_verified') is not True
+                   or consumers['receipts'][surface].get('base_sidecar_sha256') != accepted.get('sidecar_sha256')
+                   for surface in ('hf', 'pages'))):
+        raise ValueError('historical processing reconciliation requires both current consumer projections')
+
+
+def _require_release_identity(path, record, generation):
+    if (not re.fullmatch(r'reader-index/processing/[a-z0-9_-]+\.json', path)
+            or record.get('kind') != 'reader-processing-roots' or record.get('version') != 1
+            or record.get('release_policy') != 'explicit-publisher-handoff'
+            or not re.fullmatch(r'[0-9a-f]{32}|[0-9a-f]{64}', str(generation))
+            or not isinstance(record.get('resources'), list) or not record['resources']
+            or not record.get('operation') or not isinstance(record.get('run'), dict)):
+        raise ValueError('historical processing release identity is incomplete: ' + path)
+
+
+def _require_bounded_roots(path, resources):
+    for resource in resources:
+        root = resource.get('root') if isinstance(resource, dict) else None
+        if (not isinstance(resource, dict) or not lifecycle.valid_processing_root(resource.get('bucket'), root)
+                or retirement.bundle_root(root) is None
+                or '\\' in root or '\0' in root
+                or any(part in {'', '.', '..'} for part in root.split('/'))):
+            raise ValueError('historical processing release has an unbounded root: ' + path)
+
+
 def certificate(path, raw, catalog, consumers):
     record = json.loads(raw)
     if record.get('status') != 'released':
@@ -41,28 +69,12 @@ def certificate(path, raw, catalog, consumers):
         return None
     current = catalog['current']['generation']
     accepted = catalog['generations'][current]
-    if (consumers.get('kind') != 'reader-gc-consumers' or consumers.get('version') != 1
-            or any(consumers.get('receipts', {}).get(surface, {}).get('projection_verified') is not True
-                   or consumers['receipts'][surface].get('base_sidecar_sha256') != accepted.get('sidecar_sha256')
-                   for surface in ('hf', 'pages'))):
-        raise ValueError('historical processing reconciliation requires both current consumer projections')
-    if (not re.fullmatch(r'reader-index/processing/[a-z0-9_-]+\.json', path)
-            or record.get('kind') != 'reader-processing-roots' or record.get('version') != 1
-            or record.get('release_policy') != 'explicit-publisher-handoff'
-            or not re.fullmatch(r'[0-9a-f]{32}|[0-9a-f]{64}', str(generation))
-            or not isinstance(record.get('resources'), list) or not record['resources']
-            or not record.get('operation') or not isinstance(record.get('run'), dict)):
-        raise ValueError('historical processing release identity is incomplete: ' + path)
+    _require_current_projections(consumers, accepted)
+    _require_release_identity(path, record, generation)
     if not (timestamp(record.get('created_at')) <= timestamp(record.get('released_at'))
             <= timestamp(record.get('updated_at')) <= timestamp(accepted.get('published_at'))):
         raise ValueError('processing release is newer than the accepted catalog: ' + path)
-    for resource in record['resources']:
-        root = resource.get('root') if isinstance(resource, dict) else None
-        if (not isinstance(resource, dict) or not lifecycle.valid_processing_root(resource.get('bucket'), root)
-                or retirement.bundle_root(root) is None
-                or '\\' in root or '\0' in root
-                or any(part in {'', '.', '..'} for part in root.split('/'))):
-            raise ValueError('historical processing release has an unbounded root: ' + path)
+    _require_bounded_roots(path, record['resources'])
     return {'kind': 'reader-processing-supersession', 'version': 1,
             'record_sha256': hashlib.sha256(raw).hexdigest(), 'original_generation': generation,
             'original_record_base64': base64.b64encode(raw).decode('ascii'),

@@ -86,6 +86,27 @@ def _verify(plan: dict, description: dict, store: ManifestStore, capture, observ
     return parent_raw, count
 
 
+def _create_manifest_once(store: ManifestStore, raw: bytes, before_create) -> tuple[bool, bool]:
+    if before_create is None:
+        raise ValueError('CCRD manifest creation requires a fresh publication guard')
+    before_create()
+    outcome_unknown = False
+    try:
+        store.create_manifest(raw)
+    except Exception:
+        # A conflict or lost response is unknown. Read the exact key once;
+        # do not replay, even if the observed state is still absent.
+        after = store.read_manifest()
+        if after != raw:
+            raise
+        outcome_unknown = True
+    else:
+        after = store.read_manifest()
+    if after != raw:
+        raise ValueError('CCRD generation manifest readback differs')
+    return True, outcome_unknown
+
+
 def stage_manifest(plan: dict, *, approved_description: dict, store: ManifestStore,
                    capture, observe, apply: bool = False, before_create=None) -> dict:
     """Re-read every referenced object, then optionally create one immutable manifest."""
@@ -103,23 +124,7 @@ def stage_manifest(plan: dict, *, approved_description: dict, store: ManifestSto
     if prior is not None and prior != raw:
         raise ValueError('existing CCRD generation manifest has different bytes')
     if apply and prior is None:
-        if before_create is None:
-            raise ValueError('CCRD manifest creation requires a fresh publication guard')
-        before_create()
-        try:
-            store.create_manifest(raw)
-        except Exception:
-            # A conflict or lost response is unknown. Read the exact key once;
-            # do not replay, even if the observed state is still absent.
-            after = store.read_manifest()
-            if after != raw:
-                raise
-            outcome_unknown = True
-        else:
-            after = store.read_manifest()
-        if after != raw:
-            raise ValueError('CCRD generation manifest readback differs')
-        wrote = True
+        wrote, outcome_unknown = _create_manifest_once(store, raw, before_create)
     if store.parent_pointer() != parent:
         raise ValueError('CCRD parent pointer changed after staged manifest operation')
     return {'version': 1, 'kind': 'ccrd-cw0-staged-manifest', 'generation': plan['generation'],

@@ -31,6 +31,22 @@ def object_key(digest: str) -> str:
     return f"objects/sha256/{digest[:2]}/{digest}"
 
 
+def _manifest_members(entries) -> dict:
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("empty search snapshot surface")
+    members = {}
+    for name, metadata in entries.items():
+        search_snapshot.safe_relative(name)
+        if not isinstance(metadata, dict) or set(metadata) != {"sha256", "bytes"}:
+            raise ValueError("invalid search member metadata")
+        digest, size = metadata["sha256"], metadata["bytes"]
+        key = object_key(digest)
+        if type(size) is not int or not 1 <= size <= search_snapshot.MAX_DATA_GZIP:
+            raise ValueError("invalid search member size")
+        members[name] = {"sha256": digest, "bytes": size, "object": key}
+    return members
+
+
 def make_manifest(report: dict) -> dict:
     if not isinstance(report, dict) or report.get("remote_writes") != 0 or report.get("publication_ready") is not False:
         raise ValueError("expected an offline search snapshot report")
@@ -39,24 +55,10 @@ def make_manifest(report: dict) -> dict:
                 if key not in {"generation", "remote_writes", "publication_ready"}}
     if not isinstance(generation, str) or hashlib.sha256(search_snapshot.canonical(identity)).hexdigest() != generation:
         raise ValueError("search snapshot identity mismatch")
-    objects = {}
     files = report.get("files")
     if not isinstance(files, dict) or set(files) != {"pages", "space"}:
         raise ValueError("invalid search snapshot surfaces")
-    for surface in ("pages", "space"):
-        entries = files[surface]
-        if not isinstance(entries, dict) or not entries:
-            raise ValueError("empty search snapshot surface")
-        objects[surface] = {}
-        for name, metadata in entries.items():
-            search_snapshot.safe_relative(name)
-            if not isinstance(metadata, dict) or set(metadata) != {"sha256", "bytes"}:
-                raise ValueError("invalid search member metadata")
-            digest, size = metadata["sha256"], metadata["bytes"]
-            key = object_key(digest)
-            if type(size) is not int or not 1 <= size <= search_snapshot.MAX_DATA_GZIP:
-                raise ValueError("invalid search member size")
-            objects[surface][name] = {"sha256": digest, "bytes": size, "object": key}
+    objects = {surface: _manifest_members(files[surface]) for surface in ("pages", "space")}
     return {**report, "remote_writes": "candidate objects uploaded; this manifest is not a publication pointer",
             "publication_ready": False, "object_layout": "objects/sha256/<first-two>/<sha256>", "objects": objects}
 
@@ -88,29 +90,32 @@ def _create_or_verify(store: ObjectStore, key: str, expected: bytes) -> None:
         raise ValueError(f"immutable search object differs or is unavailable: {key}")
 
 
+def _manifest_bytes(manifest: dict, previous: bytes | None) -> bytes:
+    if previous is None:
+        return search_snapshot.canonical(manifest)
+    try:
+        previous_manifest = json.loads(previous)
+        checks = previous_manifest.get("additional_checks")
+        base = {k: v for k, v in previous_manifest.items() if k != "additional_checks"}
+        if (base != manifest or (checks is not None and
+                (not isinstance(checks, dict) or any(not isinstance(k, str) or not isinstance(v, str)
+                                                     for k, v in checks.items())))
+                or search_snapshot.canonical(previous_manifest) != previous):
+            raise ValueError("existing manifest does not match the local immutable identity")
+    except (AttributeError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("invalid existing immutable search manifest") from error
+    # Auxiliary observations are not proof of provenance or publishability.
+    # Keep the existing canonical bytes rather than overwriting them.
+    return previous
+
+
 def stage_generation(directory: Path, store: ObjectStore) -> dict:
     """Stage a fully rechecked local generation; no mutable root is touched."""
     report = _verify_local_report(directory)
     manifest = make_manifest(report)
     manifest_key = f"generations/{report['generation']}/manifest.json"
     previous = store.read_optional(manifest_key)
-    if previous is not None:
-        try:
-            previous_manifest = json.loads(previous)
-            checks = previous_manifest.get("additional_checks")
-            base = {k: v for k, v in previous_manifest.items() if k != "additional_checks"}
-            if (base != manifest or (checks is not None and
-                    (not isinstance(checks, dict) or any(not isinstance(k, str) or not isinstance(v, str)
-                                                         for k, v in checks.items())))
-                    or search_snapshot.canonical(previous_manifest) != previous):
-                raise ValueError("existing manifest does not match the local immutable identity")
-        except (AttributeError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError("invalid existing immutable search manifest") from error
-        # Auxiliary observations are not proof of provenance or publishability.
-        # Keep the existing canonical bytes rather than overwriting them.
-        manifest_bytes = previous
-    else:
-        manifest_bytes = search_snapshot.canonical(manifest)
+    manifest_bytes = _manifest_bytes(manifest, previous)
     objects = {}
     for surface, entries in manifest["objects"].items():
         for name, metadata in entries.items():

@@ -49,22 +49,25 @@ def _parse_pointer(raw):
     return value
 
 
-def inspect(store,stage_store,shard_store,canonical_store,operation,*,pointer_store,checkpoints,
-            protections,objects,revalidate,client):
-    """Observe one pointer and rebuild the exact v3 candidate; never write."""
-    old_raw,etag=pointer_store.read_for_update(BUCKET,POINTER)
-    cas.strong_etag(etag);old_pointer=_parse_pointer(old_raw)
-    if store.read_bytes(BUCKET,POINTER)!=old_raw:
-        raise ValueError('Reader pointer differs between S3 and Hub')
-    first,packed=preview.inspect(store,stage_store,shard_store,canonical_store,operation,checkpoints=checkpoints,
-        protections=protections,objects=objects,revalidate=revalidate,client=client)
-    if (not isinstance(first,dict) or first.get('version')!=1 or first.get('kind')!='reader-epub-v3-preview'
-            or first.get('operation')!=operation or first.get('parent_pointer')!=old_pointer
-            or first.get('remote_writes')!=0 or first.get('pointer_written') is not False
-            or first.get('site_published') is not False or first.get('publication_ready') is not False
-            or first.get('external_writers_verified') is not False or first.get('objects_deleted') is not False
-            or first.get('preview_sha256')!=_digest(search_snapshot.canonical({k:v for k,v in first.items() if k!='preview_sha256'}))):
+def _validate_preview_identity(first, operation, old_pointer):
+    if not isinstance(first,dict) or first.get('version')!=1 or first.get('kind')!='reader-epub-v3-preview':
         raise ValueError('EPUB v3 preview does not bind the exact unpromoted pointer')
+    if first.get('operation')!=operation or first.get('parent_pointer')!=old_pointer:
+        raise ValueError('EPUB v3 preview does not bind the exact unpromoted pointer')
+
+
+def _validate_preview_flags(first):
+    if (first.get('remote_writes')!=0 or first.get('pointer_written') is not False
+            or first.get('site_published') is not False or first.get('publication_ready') is not False):
+        raise ValueError('EPUB v3 preview does not bind the exact unpromoted pointer')
+    if first.get('external_writers_verified') is not False or first.get('objects_deleted') is not False:
+        raise ValueError('EPUB v3 preview does not bind the exact unpromoted pointer')
+    if first.get('preview_sha256')!=_digest(search_snapshot.canonical(
+            {k:v for k,v in first.items() if k!='preview_sha256'})):
+        raise ValueError('EPUB v3 preview does not bind the exact unpromoted pointer')
+
+
+def _validate_catalog(first, old_pointer):
     catalog=first['candidate_catalog'];new_pointer=first['candidate_pointer']
     preview.publication.validate_catalog(catalog)
     if catalog.get('parent_generation')!=old_pointer['generation']:
@@ -77,6 +80,10 @@ def inspect(store,stage_store,shard_store,canonical_store,operation,*,pointer_st
         f"reader-index/v3/generations/{catalog['generation']}/catalog.json",raw_catalog)
     if new_pointer.get('catalog')!=expected_catalog or new_pointer.get('resources')!=[expected_catalog]:
         raise ValueError('EPUB v3 pointer catalog identity differs')
+    return catalog,new_pointer,new_raw
+
+
+def _validate_base(first,catalog,packed):
     if not isinstance(packed,bytes) or not packed:
         raise ValueError('EPUB v3 base bytes missing')
     base_ref=catalog.get('base_sidecar')
@@ -86,22 +93,39 @@ def inspect(store,stage_store,shard_store,canonical_store,operation,*,pointer_st
             or first.get('candidate_base_bytes')!=len(packed)):
         raise ValueError('EPUB v3 base bytes or reference differ')
     preview.publication.base_sidecar_ref(base_ref)
-    base=preview._decode(packed)
-    projection=preview.publication.project_sidecar(base,catalog)
+    return base_ref
+
+
+def _validate_routes(first,catalog,packed):
+    base_ref=_validate_base(first,catalog,packed)
+    projection=preview.publication.project_sidecar(preview._decode(packed),catalog)
     selected=first.get('selected_keys');after=first.get('candidate_routes');before=first.get('previous_routes')
     if (not isinstance(selected,list) or not selected or selected!=sorted(set(selected))
-            or not isinstance(before,dict) or not isinstance(after,dict)
-            or set(before)!=set(selected) or set(after)!=set(selected)
-            or any(projection['f'].get(key)!=after[key] for key in selected)):
+            or not isinstance(before,dict) or not isinstance(after,dict)):
         raise ValueError('EPUB v3 route evidence differs')
+    if set(before)!=set(selected) or set(after)!=set(selected):
+        raise ValueError('EPUB v3 route evidence differs')
+    if any(projection['f'].get(key)!=after[key] for key in selected):
+        raise ValueError('EPUB v3 route evidence differs')
+    return base_ref,selected,before,after
+
+
+def _recheck_preview(store,stage_store,shard_store,canonical_store,operation,*,checkpoints,
+                     protections,objects,revalidate,client,first,packed):
     second,again=preview.inspect(store,stage_store,shard_store,canonical_store,operation,checkpoints=checkpoints,
         protections=protections,objects=objects,revalidate=revalidate,client=client)
     if second!=first or again!=packed:
         raise ValueError('EPUB v3 preview changed during pointer planning')
+
+
+def _latest_pointer(pointer_store,store,old_raw,etag):
     latest_raw,latest_etag=pointer_store.read_for_update(BUCKET,POINTER)
-    if (latest_raw!=old_raw or latest_etag!=etag or store.read_bytes(BUCKET,POINTER)!=old_raw):
+    if latest_raw!=old_raw or latest_etag!=etag or store.read_bytes(BUCKET,POINTER)!=old_raw:
         raise ValueError('Reader pointer exact bytes or validator changed during planning')
-    result={'version':1,'kind':'reader-epub-v3-pointer-cas-plan','operation':operation,
+
+
+def _make_plan(first,old_pointer,old_raw,etag,catalog,new_pointer,new_raw,base_ref,selected,before,after,packed):
+    result={'version':1,'kind':'reader-epub-v3-pointer-cas-plan','operation':first['operation'],
             'preview_sha256':first['preview_sha256'],'stage_record_sha256':first['stage_record_sha256'],
             'shard_record_sha256':first['shard_record_sha256'],'canonical_record_sha256':first['canonical_record_sha256'],
             'search_generation':first['search_generation'],'parent_pointer':copy.deepcopy(old_pointer),
@@ -115,3 +139,24 @@ def inspect(store,stage_store,shard_store,canonical_store,operation,*,pointer_st
             'external_writers_verified':False,'rollback_authorized':False,'objects_deleted':False}
     result['plan_sha256']=_digest(search_snapshot.canonical(result))
     return result,old_raw,etag,new_raw,packed
+
+
+def inspect(store,stage_store,shard_store,canonical_store,operation,*,pointer_store,checkpoints,
+            protections,objects,revalidate,client):
+    """Observe one pointer and rebuild the exact v3 candidate; never write."""
+    old_raw,etag=pointer_store.read_for_update(BUCKET,POINTER)
+    cas.strong_etag(etag);old_pointer=_parse_pointer(old_raw)
+    if store.read_bytes(BUCKET,POINTER)!=old_raw:
+        raise ValueError('Reader pointer differs between S3 and Hub')
+    first,packed=preview.inspect(store,stage_store,shard_store,canonical_store,operation,checkpoints=checkpoints,
+        protections=protections,objects=objects,revalidate=revalidate,client=client)
+    _validate_preview_identity(first,operation,old_pointer)
+    _validate_preview_flags(first)
+    catalog,new_pointer,new_raw=_validate_catalog(first,old_pointer)
+    base_ref,selected,before,after=_validate_routes(first,catalog,packed)
+    _recheck_preview(store,stage_store,shard_store,canonical_store,operation,checkpoints=checkpoints,
+                     protections=protections,objects=objects,revalidate=revalidate,client=client,
+                     first=first,packed=packed)
+    _latest_pointer(pointer_store,store,old_raw,etag)
+    return _make_plan(first,old_pointer,old_raw,etag,catalog,new_pointer,new_raw,
+                      base_ref,selected,before,after,packed)

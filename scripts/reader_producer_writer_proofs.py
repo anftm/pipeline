@@ -35,6 +35,25 @@ def requirements():
     return result
 
 
+def _validate_inventory_records(records):
+    if not isinstance(records, dict) or set(records) != set(ALL_REPOSITORIES):
+        raise ValueError('source-writer inventory repository set differs')
+
+
+def _validated_inventory_entry(entry, repo, expected_names):
+    if not isinstance(entry, dict) or set(entry) != {'repository_id', 'secret_names'}:
+        raise ValueError('source-writer secret inventory differs: ' + repo)
+    if (type(entry.get('repository_id')) is not int
+            or entry['repository_id'] != ALL_REPOSITORIES[repo]):
+        raise ValueError('source-writer secret inventory differs: ' + repo)
+    if (not isinstance(entry.get('secret_names'), list)
+            or any(not isinstance(name, str) for name in entry['secret_names'])
+            or sorted(entry['secret_names']) != expected_names
+            or len(set(entry['secret_names'])) != len(entry['secret_names'])):
+        raise ValueError('source-writer secret inventory differs: ' + repo)
+    return entry['repository_id']
+
+
 def build_inventory(records):
     """Bind all observed repository IDs and secret *names*, never their values.
 
@@ -42,19 +61,12 @@ def build_inventory(records):
     Every listed name is marked unknown even when another token can be queried.
     """
     expected = requirements()
-    if not isinstance(records, dict) or set(records) != set(ALL_REPOSITORIES):
-        raise ValueError('source-writer inventory repository set differs')
+    _validate_inventory_records(records)
     rows = []
     for repo in sorted(ALL_REPOSITORIES):
         entry = records[repo]
-        if (not isinstance(entry, dict) or set(entry) != {'repository_id', 'secret_names'}
-                or type(entry.get('repository_id')) is not int or entry['repository_id'] != ALL_REPOSITORIES[repo]
-                or not isinstance(entry.get('secret_names'), list)
-                or any(not isinstance(name, str) for name in entry['secret_names'])
-                or sorted(entry['secret_names']) != expected[repo]
-                or len(set(entry['secret_names'])) != len(entry['secret_names'])):
-            raise ValueError('source-writer secret inventory differs: ' + repo)
-        rows.append({'repository': repo, 'repository_id': entry['repository_id'],
+        repository_id = _validated_inventory_entry(entry, repo, expected[repo])
+        rows.append({'repository': repo, 'repository_id': repository_id,
                      'secrets': [{'name': name, 'source_status': 'unknown'} for name in expected[repo]]})
     return {'version': 1, 'kind': 'retired-worker-source-writer-inventory', 'repositories': rows,
             'external_writer_isolation_verified': False, 'gc_authorized': False}

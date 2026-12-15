@@ -1,5 +1,7 @@
 """CCRD OCR retirement tier: exact closures, retention frontier, blockers."""
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -198,6 +200,58 @@ class CcrdGcTests(unittest.TestCase):
         self.assertEqual(report['deleted']['objects'], 0)
         self.assertIn(gc.IDS, store.objects)
 
+    def test_pending_rollout_stops_before_any_inventory_or_ocr_pointer_read(self):
+        store, _ = build_store()
+        rollout = 'control/newspaper-rollout.json'
+        store.put(rollout, {'status': 'activated'})
+        before = dict(store.objects)
+        with patch.object(store, 'list_files') as list_files, \
+                patch.object(store, 'read_bytes', wraps=store.read_bytes) as read:
+            with self.assertRaisesRegex(gc.Blocker, 'pending newspaper rollout'):
+                gc.plan(store, verify_live=False)
+        read.assert_called_once_with(BUCKET, rollout)
+        list_files.assert_not_called()
+        self.assertEqual(store.objects, before)
+
+    def test_exact_pointer_rechecks_before_inventory_and_after_live_acceptance(self):
+        for change_early in (True, False):
+            with self.subTest(change_early=change_early):
+                store, releases = build_store()
+                generation = releases[-1]['generation']
+                original = store.objects[gc.CURRENT]
+                pointer = json.loads(original)
+                reads = []
+                read_bytes = store.read_bytes
+
+                def read(bucket, path):
+                    raw = read_bytes(bucket, path)
+                    if path == gc.CURRENT:
+                        reads.append(raw)
+                        if change_early and len(reads) == 1:
+                            store.put(path, {**pointer, 'same_generation_edit': True})
+                    return raw
+
+                def live_get(*args, **kwargs):
+                    self.assertEqual(reads, [original, original])
+                    store.put(gc.CURRENT, {**pointer, 'same_generation_edit': True})
+                    return Response(generation, ['CCRD', 'CW'])
+
+                live = Live(generation)
+                message = 'while it was being read' if change_early else 'during live-consumer acceptance'
+                with patch.object(store, 'list_files', wraps=store.list_files) as list_files, \
+                        patch.object(store, 'read_bytes', side_effect=read), \
+                        patch.object(live, 'get', side_effect=live_get) as get:
+                    with self.assertRaisesRegex(gc.Blocker, message):
+                        gc.plan(store, client=live)
+                if change_early:
+                    list_files.assert_not_called()
+                    get.assert_not_called()
+                else:
+                    get.assert_called_once_with(gc.LIVE_STATUS, headers={'Cache-Control': 'no-cache'}, timeout=60)
+                self.assertEqual(reads[-1], store.objects[gc.CURRENT])
+                self.assertEqual(len(reads), 2 if change_early else 3)
+                self.assertEqual(store.deleted, [])
+
     def test_partial_delete_is_not_counted_until_readback_and_retries_complete(self):
         store, releases = build_store()
         live = Live(releases[-1]['generation'])
@@ -277,6 +331,37 @@ class CcrdGcTests(unittest.TestCase):
         gc.apply(store, report, client=Live(releases[-1]["generation"]))
         self.assertIn(releases[1]["paths"][0], store.objects)
         self.assertNotIn(releases[0]["paths"][0], store.objects)
+
+    def test_registry_automation_consumer_and_pending_intent_pin_shared_expiring_members(self):
+        store, releases = build_store(generations=5, open_upload=True)
+        oldest = releases[0]
+        pending = f"control/intents/{'f' * 64}.json"
+        consumer = {'version': 1, 'kind': 'ccrd-ocr-consumer', 'resources': [oldest['database']]}
+        store.put(gc.CONSUMER, consumer)
+        for path, ref in ((gc.IDS, oldest['text']), (gc.AUTOMATION, oldest['export']),
+                          (pending, oldest['release'])):
+            payload = json.loads(store.objects[path])
+            payload['resources'].append(ref)
+            store.put(path, payload)
+        before = dict(store.objects)
+        report = gc.plan(store, limit=1, verify_live=False)
+        self.assertEqual(report['expiring'], [oldest['generation']])
+        self.assertEqual(report['kept'], [item['generation'] for item in releases[:2:-1]])
+        self.assertEqual(report['deferred'], [item['generation'] for item in releases[2:0:-1]])
+        self.assertEqual(report['candidate_sizes'], {'text/objects/orphan.txt': len(b'orphan')})
+        self.assertTrue(set(oldest['paths']) <= report['protected_sizes'].keys())
+        self.assertEqual(report['control_hashes'][gc.CONSUMER], gc.digest(store.objects[gc.CONSUMER]))
+        self.assertEqual(store.objects, before)
+
+    def test_verify_contents_rejects_same_size_corruption_in_deferred_closure(self):
+        store, releases = build_store()
+        path = releases[1]['text']['path']
+        store.put(path, b'x' * releases[1]['text']['bytes'])
+        report = gc.plan(store, limit=1, verify_live=False)
+        self.assertNotIn(path, report['candidates'])
+        with self.assertRaisesRegex(gc.Blocker, 'TXT checksum differs from its reference'):
+            gc.plan(store, limit=1, verify_live=False, verify_contents=True)
+        self.assertEqual(store.deleted, [])
 
     def test_open_upload_protects_its_members_without_blocking_old_history(self):
         store, releases = build_store(open_upload=True)
@@ -542,6 +627,47 @@ class CcrdGcTests(unittest.TestCase):
         self.assertIn(f'indexes/ocr/{pending}/OCR.sqlite3', store.objects)
         self.assertEqual(report['deleted']['objects'], 0)
 
+    def test_apply_retires_and_reads_back_both_roots_before_data_then_rechecks_cas(self):
+        store, releases = build_store()
+        report = gc.plan(store, limit=1, verify_live=False)
+        roots = [*report['retire_intents'], *report['retire_retention']]
+        events = []
+        read_bytes, put_json, delete = store.read_bytes, store.put_json, store.delete
+
+        def read(bucket, path):
+            events.append(('read', path))
+            return read_bytes(bucket, path)
+
+        def rewrite(bucket, path, value):
+            events.append(('rewrite', path))
+            put_json(bucket, path, value)
+
+        def remove(bucket, paths):
+            events.append(('delete', tuple(paths)))
+            delete(bucket, paths)
+            automation = json.loads(store.objects[gc.AUTOMATION])
+            store.put(gc.AUTOMATION, {**automation, 'new_snapshot': True})
+
+        with patch.object(store, 'read_bytes', side_effect=read), \
+                patch.object(store, 'put_json', side_effect=rewrite), \
+                patch.object(store, 'delete', side_effect=remove):
+            with self.assertRaisesRegex(gc.Blocker, 'OCR control content changed before deletion: ' + gc.AUTOMATION):
+                gc.apply(store, report, batch_size=1)
+
+        first = report['candidates'][0]
+        after_rewrites = events[events.index(('rewrite', roots[1])) + 1:events.index(('delete', (first,)))]
+        self.assertEqual([path for op, path in events if op == 'rewrite'], roots)
+        for path in roots:
+            self.assertIn(('read', path), after_rewrites)
+            self.assertEqual(json.loads(store.objects[path])['resources'], [])
+        self.assertEqual(store.deleted, [first])
+        self.assertEqual(report['batches'], [{'paths': [first], 'status': 'accepted'}])
+        self.assertEqual(report['accepted']['objects'], 1)
+        self.assertEqual(report['deleted']['objects'], 0)
+        self.assertFalse(report['complete'])
+        for release in releases[1:]:
+            self.assertTrue(set(release['paths']) <= store.objects.keys())
+
     def test_control_history_changed_between_plan_and_apply_blocks(self):
         store, releases = build_store()
         report = gc.plan(store, keep_generations=2, client=Live(releases[-1]["generation"]))
@@ -596,6 +722,44 @@ class CcrdGcTests(unittest.TestCase):
         store, releases = build_store()
         with self.assertRaises(ValueError):
             gc.plan(store, keep_generations=1, client=Live(releases[-1]["generation"]))
+
+
+class CcrdCliTests(unittest.TestCase):
+    def test_actions_refuse_skip_live_before_workflow_or_storage(self):
+        stderr = io.StringIO()
+        with patch.dict(gc.os.environ, {'GITHUB_ACTIONS': 'true'}, clear=True), \
+                patch.object(gc, 'assert_workflow_context') as workflow, \
+                patch.object(gc, 'HubBucketStore') as factory, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as error:
+                gc.main(['--apply', '--skip-live'])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn('--skip-live is not allowed in Actions', stderr.getvalue())
+        workflow.assert_not_called()
+        factory.assert_not_called()
+
+    def test_blocked_cli_reports_same_status_payload_with_distinct_exit_codes(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                store, releases = build_store(branch=True)
+                live = Live(releases[-1]['generation'])
+                stdout = io.StringIO()
+                argv = ['--apply'] if apply else []
+                with patch.object(gc, 'HubBucketStore', return_value=store), \
+                        patch.object(gc.httpx, 'Client', return_value=nullcontext(live)), \
+                        patch.object(gc, 'assert_workflow_context') as workflow, \
+                        patch.object(gc.reader_gc_chm_window, 'require_clear') as guard, \
+                        patch.object(gc, 'write_output') as output, redirect_stdout(stdout):
+                    self.assertEqual(gc.main(argv), 2 if apply else 0)
+                self.assertEqual(workflow.call_count, int(apply))
+                self.assertEqual(guard.call_count, int(apply))
+                output.assert_called_once()
+                report = output.call_args.args[1]
+                self.assertEqual(report['kind'], 'ccrd-ocr-gc-plan')
+                self.assertEqual(json.loads(stdout.getvalue()), {'scope': 'ocr', 'blockers': report['blockers']})
+                self.assertIn('committed generation is outside', report['blockers'][0])
+                self.assertFalse(report['deletion_enabled'])
+                self.assertFalse(report['applied'])
+                self.assertEqual(store.deleted, [])
 
 
 if __name__ == "__main__":
@@ -755,6 +919,47 @@ class LegacyGcTests(unittest.TestCase):
                   'resources': [store.ref(manifest)]})
         report = gc.legacy_plan(store, client=live)
         self.assertFalse(any(path.startswith('generations/gen-old/') for path in report['candidates']))
+
+    def test_pending_rollout_holds_pinned_manifest_and_its_shared_index_members(self):
+        store, pointer, live = self.four_source()
+        active_prefix = f"generations/{pointer['generation']}/"
+        old_gen = 'ccrd-four-' + 'e' * 64
+        old_prefix = f'generations/{old_gen}/'
+        older = json.loads(json.dumps(pointer).replace(active_prefix, old_prefix))
+        older['generation'] = old_gen
+        for path, raw in list(store.objects.items()):
+            if path.startswith(active_prefix):
+                store.put(path.replace(active_prefix, old_prefix, 1), raw)
+        shared = 'generations/ccrd-shared/CCRD.sqlite3'
+        database = older['databases']['CCRD']
+        store.put(shared, store.objects[database['path']])
+        database['path'] = shared
+        manifest = old_prefix + 'manifest.json'
+        store.put(manifest, older)
+        index_ref = store.ref(manifest)
+        ocr_gen = 'b' * 64
+        ocr_path = f'releases/ocr-{ocr_gen}/manifest.json'
+        store.put(ocr_path, b'previous OCR release')
+        ocr_ref = store.ref(ocr_path)
+        store.put('control/newspaper-rollout.json', {
+            'version': 1, 'kind': 'ccrd-newspaper-rollout', 'generation': old_gen, 'status': 'staging',
+            'base_metadata_sha256': older['base_metadata_sha256'], 'previous_space_revision': 'a' * 40,
+            'previous_ocr_pointer': {'kind': 'ccrd-ocr-current', 'version': 1, 'generation': ocr_gen,
+                                     'release': ocr_ref, 'resources': [ocr_ref]},
+            'index_activation': {**index_ref, 'kind': 'ccrd-index-activation', 'version': 1},
+            'ocr_activation': {**ocr_ref, 'kind': 'ccrd-ocr-activation', 'version': 1},
+            'resources': [index_ref, ocr_ref],
+        })
+        report = gc.legacy_plan(store, keep_generations=1, client=live)
+        members = {manifest, *(ref['path'] for ref in lifecycle.references(older, manifest))}
+        self.assertIn(old_gen, report['expiring'])
+        self.assertIn(shared, members)
+        self.assertTrue(members <= report['protected_sizes'].keys())
+        self.assertFalse(members & set(report['candidates']))
+        self.assertIn('generations/gen-old/manifest.json', report['candidates'])
+        gc.legacy_apply(store, report, client=live, batch_size=1)
+        self.assertTrue(members <= store.objects.keys())
+        self.assertTrue(report['complete'])
 
     def test_interrupted_manifest_batch_resumes_and_only_counts_verified_deletions(self):
         store, directories, counts = build_legacy(orphan=True)

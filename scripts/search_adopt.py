@@ -51,22 +51,57 @@ def bounded_get(url: str, limit: int) -> bytes:
     return data
 
 
-def validate_generation(hub, generation: str) -> dict:
+def _read_generation_manifest(hub, generation: str) -> dict:
     _generation(generation)
     raw = hub.read_bytes(BUCKET, f"generations/{generation}/manifest.json")
     if not isinstance(raw, bytes) or len(raw) > MAX_JSON:
         raise ValueError("missing or oversized search generation manifest")
-    manifest = json.loads(raw)
+    return json.loads(raw)
+
+
+def _validate_manifest_header(manifest: dict, generation: str) -> None:
     if (not isinstance(manifest, dict) or manifest.get("version") != 1
             or manifest.get("kind") != "search-snapshot-local" or manifest.get("generation") != generation
             or manifest.get("object_layout") != "objects/sha256/<first-two>/<sha256>"):
         raise ValueError("invalid search generation manifest")
+
+
+def _validate_manifest_identity(manifest: dict, generation: str) -> None:
     excluded = {"generation", "remote_writes", "publication_ready", "object_layout", "objects", "additional_checks"}
     identity = {key: value for key, value in manifest.items() if key not in excluded}
     if hashlib.sha256(search_snapshot.canonical(identity)).hexdigest() != generation:
         raise ValueError("search generation identity mismatch")
+
+
+def _validate_record_count(manifest: dict) -> None:
     if type(manifest.get("record_count")) is not int or manifest["record_count"] < 1:
         raise ValueError("invalid search record count")
+
+
+def _validate_search_digest(digest: str) -> None:
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("invalid search member identity")
+
+
+def _validate_search_member_identity(item: dict, expected: dict, name: str,
+                                     digest: str, size: int) -> None:
+    if (type(size) is not int or not 1 <= size <= MAX_CORPUS
+            or item["object"] != f"objects/sha256/{digest[:2]}/{digest}"
+            or expected[name] != {"sha256": digest, "bytes": size}):
+        raise ValueError("invalid search member identity")
+
+
+def _validated_search_object(item: dict, expected: dict, name: str) -> tuple[str, str, int]:
+    if not isinstance(item, dict) or set(item) != {"sha256", "bytes", "object"}:
+        raise ValueError("invalid search member")
+    digest, size = item["sha256"], item["bytes"]
+    _validate_search_digest(digest)
+    _validate_search_member_identity(item, expected, name, digest, size)
+    return item["object"], digest, size
+
+
+def _collect_search_objects(manifest: dict) -> dict:
     objects = manifest.get("objects")
     files = manifest.get("files")
     if not isinstance(objects, dict) or not isinstance(files, dict) or set(objects) != {"pages", "space"}:
@@ -78,40 +113,62 @@ def validate_generation(hub, generation: str) -> dict:
             raise ValueError("search generation member mismatch")
         for name, item in members.items():
             search_snapshot.safe_relative(name)
-            if not isinstance(item, dict) or set(item) != {"sha256", "bytes", "object"}:
-                raise ValueError("invalid search member")
-            digest, size = item["sha256"], item["bytes"]
-            if (not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
-                    or type(size) is not int or not 1 <= size <= MAX_CORPUS
-                    or item["object"] != f"objects/sha256/{digest[:2]}/{digest}"
-                    or expected[name] != {"sha256": digest, "bytes": size}):
-                raise ValueError("invalid search member identity")
-            unique[item["object"]] = (digest, size)
+            object_key, digest, size = _validated_search_object(item, expected, name)
+            unique[object_key] = (digest, size)
+    return unique
+
+
+def _verify_search_objects(hub, unique: dict) -> None:
     for key, (digest, size) in sorted(unique.items()):
         data = hub.read_bytes(BUCKET, key)
         if not isinstance(data, bytes) or len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"search object readback mismatch: {key}")
+
+
+def validate_generation(hub, generation: str) -> dict:
+    manifest = _read_generation_manifest(hub, generation)
+    _validate_manifest_header(manifest, generation)
+    _validate_manifest_identity(manifest, generation)
+    _validate_record_count(manifest)
+    unique = _collect_search_objects(manifest)
+    _verify_search_objects(hub, unique)
     return manifest
+
+
+def _validate_space_observation(space: dict, generation: str, manifest: dict) -> None:
+    if (not isinstance(space, dict) or space.get("generation") != generation or space.get("surface") != "space"
+            or space.get("verified") is not True or space.get("records") != manifest["record_count"]):
+        raise ValueError("Space has not loaded the expected generation")
+
+
+def _validate_pages_manifest_observation(pages_manifest: dict, generation: str, manifest: dict) -> None:
+    if (not isinstance(pages_manifest, dict) or pages_manifest.get("generation") != generation
+            or pages_manifest.get("files") != manifest.get("files")
+            or pages_manifest.get("objects") != manifest.get("objects")):
+        raise ValueError("Pages does not advertise the expected immutable generation")
+
+
+def _validate_pages_corpus(corpus: bytes, expected: dict) -> None:
+    if len(corpus) != expected["bytes"] or hashlib.sha256(corpus).hexdigest() != expected["sha256"]:
+        raise ValueError("Pages loaded corpus bytes do not match the generation")
+
+
+def _validate_pages_initial_count(initial: dict, manifest: dict) -> None:
+    if not isinstance(initial, dict) or initial.get("total") != manifest["record_count"]:
+        raise ValueError("Pages initial payload count differs")
 
 
 def observe_consumers(generation: str, manifest: dict, *, get=bounded_get) -> dict:
     space = json.loads(get(SPACE + "/api/search-data-generation", MAX_JSON))
     pages_manifest_raw = get(PAGES + "/data/generation-manifest.json", MAX_JSON)
     pages_manifest = json.loads(pages_manifest_raw)
-    if (not isinstance(space, dict) or space.get("generation") != generation or space.get("surface") != "space"
-            or space.get("verified") is not True or space.get("records") != manifest["record_count"]):
-        raise ValueError("Space has not loaded the expected generation")
-    if (not isinstance(pages_manifest, dict) or pages_manifest.get("generation") != generation
-            or pages_manifest.get("files") != manifest.get("files")
-            or pages_manifest.get("objects") != manifest.get("objects")):
-        raise ValueError("Pages does not advertise the expected immutable generation")
+    _validate_space_observation(space, generation, manifest)
+    _validate_pages_manifest_observation(pages_manifest, generation, manifest)
     corpus = get(PAGES + "/data/search_data.json.gz", MAX_CORPUS)
     expected = manifest["files"]["pages"]["search_data.json.gz"]
-    if len(corpus) != expected["bytes"] or hashlib.sha256(corpus).hexdigest() != expected["sha256"]:
-        raise ValueError("Pages loaded corpus bytes do not match the generation")
+    _validate_pages_corpus(corpus, expected)
     initial = json.loads(get(PAGES + "/data/initial/global.json", MAX_JSON))
-    if not isinstance(initial, dict) or initial.get("total") != manifest["record_count"]:
-        raise ValueError("Pages initial payload count differs")
+    _validate_pages_initial_count(initial, manifest)
     return {"space_generation": space["generation"], "space_api_generation": space.get("api_generation"),
             "pages_generation": pages_manifest["generation"], "pages_corpus_sha256": expected["sha256"],
             "pages_initial_total": initial["total"]}

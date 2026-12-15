@@ -23,42 +23,61 @@ ROOT = 'pages/image'
 CANONICAL = ROOT + '/index-v2.json'
 
 
-def merge(canonical, shards, shard_count=8):
-    """Only newer, shard-owned checkpoints may replace a canonical mapping."""
+def _canonical_entries(canonical):
     validate_index(canonical, CANONICAL)
     current = {entry['key']: entry for entry in canonical['files']}
     if not current:
         raise ValueError('canonical image index is empty')
     if len(current) != len(canonical['files']):
         raise ValueError('duplicate canonical image key')
+    return current
+
+
+def _validate_shard(number, shard, shard_count, seen_shards):
+    if type(number) is not int or not 0 <= number < shard_count or number in seen_shards:
+        raise ValueError('invalid or duplicate image shard')
+    seen_shards.add(number)
+    validate_index(shard, f'image shard {number}')
+
+
+def _entry_supersedes(prior, entry):
+    if prior is None or prior == entry:
+        return True
+    # Never replace a canaried object with another profile for identical
+    # bytes, even if an ordinary shard was re-encoded.
+    if keeps_existing_profile(prior, entry):
+        return False
+    before, after = prior.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
+    # A timestamped new checkpoint may supersede an untimestamped
+    # legacy row; a legacy or older shard can never roll it back.
+    if not after:
+        return False
+    if before and before == after:
+        raise ValueError('conflicting image checkpoint timestamps')
+    if before and after < before:
+        return False
+    return True
+
+
+def _merge_shard(current, number, shard, shard_count):
+    seen = set()
+    for entry in shard['files']:
+        key = entry['key']
+        if key in seen or shard_for(key, shard_count) != number:
+            raise ValueError('duplicate or foreign key in image shard')
+        seen.add(key)
+        prior = current.get(key)
+        if _entry_supersedes(prior, entry):
+            current[key] = entry
+
+
+def merge(canonical, shards, shard_count=8):
+    """Only newer, shard-owned checkpoints may replace a canonical mapping."""
+    current = _canonical_entries(canonical)
     seen_shards = set()
     for number, shard in sorted(shards):
-        if type(number) is not int or not 0 <= number < shard_count or number in seen_shards:
-            raise ValueError('invalid or duplicate image shard')
-        seen_shards.add(number)
-        validate_index(shard, f'image shard {number}')
-        seen = set()
-        for entry in shard['files']:
-            key = entry['key']
-            if key in seen or shard_for(key, shard_count) != number:
-                raise ValueError('duplicate or foreign key in image shard')
-            seen.add(key)
-            prior = current.get(key)
-            if prior is not None and prior != entry:
-                # Never replace a canaried object with another profile for
-                # identical bytes, even if an ordinary shard was re-encoded.
-                if keeps_existing_profile(prior, entry):
-                    continue
-                before, after = prior.get('checkpointed_at', ''), entry.get('checkpointed_at', '')
-                # A timestamped new checkpoint may supersede an untimestamped
-                # legacy row; a legacy or older shard can never roll it back.
-                if not after:
-                    continue
-                if before and before == after:
-                    raise ValueError('conflicting image checkpoint timestamps')
-                if before and after < before:
-                    continue
-            current[key] = entry
+        _validate_shard(number, shard, shard_count, seen_shards)
+        _merge_shard(current, number, shard, shard_count)
     return {'version': 1, 'kind': 'image-stream-index',
             'files': [current[key] for key in sorted(current)]}
 

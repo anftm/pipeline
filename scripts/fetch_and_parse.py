@@ -335,18 +335,24 @@ def http_get_json_page(url: str, token: str = "") -> tuple[object, str]:
 MZDBL_LAYOUT_DIRS = ("故事", "毛泽东著作/文献", "毛泽东著作/汇编")
 
 
+def _mzdbl_page_allowed(base_url: str, url: str, seen_pages: set[str]) -> bool:
+    page_root, _, query = url.partition("?")
+    query = urllib.parse.parse_qs(query)
+    page_url, base = urllib.parse.urlsplit(page_root), urllib.parse.urlsplit(base_url)
+    same_pinned_path = (page_url.scheme == base.scheme and page_url.netloc == base.netloc
+                        and urllib.parse.unquote(page_url.path) == urllib.parse.unquote(base.path))
+    if (not same_pinned_path or url in seen_pages
+            or query.get("recursive", ["false"]) != ["false"]):
+        return False
+    return True
+
+
 def _mzdbl_listing(base_url: str, token: str, seen_pages: set[str]) -> list[dict] | None:
     """Read one pinned non-recursive tree directory, following its pagination."""
     url = f"{base_url}?recursive=false&limit=1000"
     items = []
     while url:
-        page_root, _, query = url.partition("?")
-        query = urllib.parse.parse_qs(query)
-        page_url, base = urllib.parse.urlsplit(page_root), urllib.parse.urlsplit(base_url)
-        same_pinned_path = (page_url.scheme == base.scheme and page_url.netloc == base.netloc
-                            and urllib.parse.unquote(page_url.path) == urllib.parse.unquote(base.path))
-        if (not same_pinned_path or url in seen_pages
-                or query.get("recursive", ["false"]) != ["false"]):
+        if not _mzdbl_page_allowed(base_url, url, seen_pages):
             return None
         seen_pages.add(url)
         data, next_url = http_get_json_page(url, token)
@@ -361,6 +367,34 @@ def _mzdbl_listing(base_url: str, token: str, seen_pages: set[str]) -> list[dict
     return items
 
 
+def _mzdbl_item_relative(item: dict, directory: str, prefix: str):
+    path = item["path"]
+    if directory:
+        if not path.startswith(prefix):
+            return None, False
+        relative = path[len(prefix):]
+        if not relative or "/" in relative:
+            return None, False
+        if item.get("type") != "file":
+            # Existing PDF/CHM subdirectories remain beside the mapped Markdown.
+            return None, True
+        return relative, True
+    if item.get("type") != "file":
+        return None, True
+    if "/" in path:
+        return None, True
+    return path, True
+
+
+def _mzdbl_markdown_stem(relative: str, metadata: set[str]):
+    stem, dot, extension = relative.rpartition(".")
+    folded_stem = stem.casefold()
+    if (not dot or not stem or extension.lower() not in {"md", "markdown"}
+            or folded_stem in metadata or folded_stem.startswith("readme.")):
+        return None
+    return stem, extension
+
+
 def _mzdbl_records_from_items(items: list[dict], directory: str,
                              seen_paths: set[str]) -> list[dict] | None:
     records = []
@@ -368,28 +402,15 @@ def _mzdbl_records_from_items(items: list[dict], directory: str,
     prefix = f"{directory}/" if directory else ""
     for item in items:
         path = item["path"]
-        if directory:
-            if not path.startswith(prefix):
-                return None
-            relative = path[len(prefix):]
-            if not relative or "/" in relative:
-                return None
-            if item.get("type") != "file":
-                # Existing PDF/CHM subdirectories remain beside the mapped Markdown.
-                continue
-        else:
-            relative = path
-            if item.get("type") != "file":
-                continue
-            if "/" in relative:
-                continue
-        if not relative or relative.startswith("."):
+        relative, valid = _mzdbl_item_relative(item, directory, prefix)
+        if not valid:
+            return None
+        if relative is None or relative.startswith("."):
             continue
-        stem, dot, extension = relative.rpartition(".")
-        folded_stem = stem.casefold()
-        if (not dot or not stem or extension.lower() not in {"md", "markdown"}
-                or folded_stem in metadata or folded_stem.startswith("readme.")):
+        markdown = _mzdbl_markdown_stem(relative, metadata)
+        if markdown is None:
             continue
+        stem, extension = markdown
         size = item.get("size")
         if path in seen_paths or type(size) is not int or size < 0:
             return None
@@ -428,6 +449,23 @@ def mzdbl_records(revision: str, token: str) -> list[dict] | None:
     return records
 
 
+def _tree_record(repo,item):
+    if item.get("type")!="file":
+        return None
+    path=str(item.get("path") or "")
+    name=path.rsplit("/",1)[-1]
+    if not path or name in {"README.md","直接目录.txt","树形目录.txt","mul.py"}:
+        return None
+    folders,_,filename=path.rpartition("/")
+    stem,dot,extension=filename.rpartition(".")
+    if dot and extension.lower() in {"gitattributes"}:
+        return None
+    return {"Repo":repo,"File":stem if dot else filename,
+            "Extension":extension.lower() if dot else "",
+            "Folder":folders.split("/") if folders else [],
+            "Size":item.get("size") or "","HasTxt":False}
+
+
 def tree_records(repo: str, revision: str, token: str) -> list[dict]:
     """Rebuild catalogue records from the Hub file tree.
 
@@ -441,21 +479,33 @@ def tree_records(repo: str, revision: str, token: str) -> list[dict]:
         if not isinstance(data, list):
             return []
         for item in data:
-            if item.get("type") != "file":
-                continue
-            path = str(item.get("path") or "")
-            name = path.rsplit("/", 1)[-1]
-            if not path or name in {"README.md", "直接目录.txt", "树形目录.txt", "mul.py"}:
-                continue
-            folders, _, filename = path.rpartition("/")
-            stem, dot, extension = filename.rpartition(".")
-            if dot and extension.lower() in {"gitattributes"}:
-                continue
-            records.append({"Repo": repo, "File": stem if dot else filename,
-                            "Extension": extension.lower() if dot else "",
-                            "Folder": folders.split("/") if folders else [],
-                            "Size": item.get("size") or "", "HasTxt": False})
+            record=_tree_record(repo,item)
+            if record is not None:
+                records.append(record)
     return records
+
+
+def _directory_line_path(line):
+    line=line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith("version https://git-lfs") or line.startswith("oid sha256:") or line.startswith("size "):
+        return None
+    if line.startswith("./"):
+        return line[2:] or None
+    if line.startswith("/"):
+        return line[1:] or None
+    return line
+
+
+def _split_directory_filename(filename_part):
+    if "." in filename_part and not filename_part.startswith("."):
+        last_dot=filename_part.rfind(".")
+        return filename_part[:last_dot],filename_part[last_dot+1:]
+    if filename_part.startswith(".") and filename_part.count(".")>=2:
+        last_dot=filename_part.rfind(".")
+        return filename_part[:last_dot],filename_part[last_dot+1:]
+    return filename_part,""
 
 
 def parse_one_line(line: str, repo: str, size_map: dict) -> dict | None:
@@ -477,21 +527,7 @@ def parse_one_line(line: str, repo: str, size_map: dict) -> dict | None:
         "HasTxt": false
       }
     """
-    line = line.strip()
-    if not line or line.startswith("#"):
-        return None
-
-    # 过滤 Git LFS 指针行
-    if line.startswith("version https://git-lfs") or line.startswith("oid sha256:") or line.startswith("size "):
-        return None
-    # 去掉开头的 ./
-    if line.startswith("./"):
-        rel_path = line[2:]
-    elif line.startswith("/"):
-        rel_path = line[1:]
-    else:
-        rel_path = line
-
+    rel_path=_directory_line_path(line)
     if not rel_path:
         return None
 
@@ -501,20 +537,7 @@ def parse_one_line(line: str, repo: str, size_map: dict) -> dict | None:
     folder_parts = parts[:-1] if len(parts) > 1 else []
 
     # 提取文件名和扩展名
-    if "." in filename_part and not filename_part.startswith("."):
-        # 普通文件: name.ext
-        last_dot = filename_part.rfind(".")
-        file_name = filename_part[:last_dot]
-        extension = filename_part[last_dot + 1:]
-    elif filename_part.startswith(".") and filename_part.count(".") >= 2:
-        # 隐藏文件带扩展名: .gitignore
-        last_dot = filename_part.rfind(".")
-        file_name = filename_part[:last_dot]
-        extension = filename_part[last_dot + 1:]
-    else:
-        # 无后缀文件（纯文件名 或 只以点开头的隐藏文件如 .hidden）
-        file_name = filename_part
-        extension = ""
+    file_name,extension=_split_directory_filename(filename_part)
 
     # 文件大小（可能为空字符串）
     size = size_map.get(rel_path, "")
@@ -658,6 +681,156 @@ def write_action_output(name: str, value: str) -> None:
         with open(output_path, "a", encoding="utf-8") as output:
             output.write(f"{name}={value}\n")
 
+def _load_verified_revisions(path):
+    if not path:
+        return None
+    revisions=json.loads(Path(path).read_text(encoding="utf-8"))
+    if not valid_revisions(revisions, REPOS):
+        raise ValueError("invalid directory revision snapshot")
+    return revisions
+
+
+def _load_old_state(baseline):
+    old_state={}
+    if baseline:
+        try:
+            baseline_path=Path(baseline)
+            if baseline_path.resolve()==STATE_FILE.resolve():
+                raise ValueError("published baseline cannot be the writable output state")
+            old_state=json.loads(baseline_path.read_text(encoding="utf-8"))
+            if not accepts_baseline(old_state, REPOS):
+                raise ValueError("invalid published source revision map")
+        except (OSError,ValueError,UnicodeError) as error:
+            print(f"❌ 无法读取已发布来源版本: {error}")
+            write_action_output("data_changed","false")
+            return None,1
+        print(f"📖 已读取已发布状态: {len(old_state)} 个仓库")
+    elif STATE_FILE.exists():
+        try:
+            old_state=json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            print(f"📖 已读取上次状态: {len(old_state)} 个仓库")
+        except json.JSONDecodeError:
+            print("⚠ 状态文件损坏，将全量重新生成")
+    else:
+        print("📖 无历史状态文件，将全量生成")
+    return old_state,0
+
+
+def _check_repository_states(old_state,verified_revisions,token):
+    new_state={};changed_repos=[];failed_repos=[]
+    for repo in REPOS:
+        print(f"\n🔍 检查仓库: {repo}")
+        old_sha=old_state.get(repo,"")
+        sha=get_repo_sha(repo,token)
+        new_state[repo]=sha or old_sha
+        if not sha:
+            print("  ⚠ 无法获取 SHA")
+            failed_repos.append(repo)
+            continue
+        if verified_revisions is not None and sha!=verified_revisions[repo]:
+            print("  ⚠ 来源在目录生成后发生变化，停止同步以免发布旧目录")
+            failed_repos.append(repo)
+            continue
+        if sha!=old_sha or not old_sha:
+            print(f"  🔄 有变更: {old_sha[:8] if old_sha else '(新)'} → {sha[:8]}")
+            changed_repos.append(repo)
+        else:
+            print(f"  ✅ 无变更: {sha[:8]}")
+    return new_state,changed_repos,failed_repos
+
+
+def _parse_catalog_records(repo,txt_content):
+    repo_records=[];all_paths=[]
+    for line in txt_content.split("\n"):
+        rec=parse_one_line(line,repo,{})
+        if rec:
+            repo_records.append(rec)
+            all_paths.append(build_relative_path(rec))
+    return repo_records,all_paths
+
+
+def _fill_catalog_sizes(repo,revision,token,repo_records,all_paths,skip_sizes):
+    print(f"   ✅ 解析到 {len(repo_records)} 条记录")
+    if skip_sizes:
+        print(f"   ⏭ 跳过文件大小查询 ({len(all_paths)} 个文件)")
+        size_map={}
+    else:
+        print(f"   📏 批量获取文件大小 ({len(all_paths)} 个文件)...")
+        size_map=batch_get_sizes(repo,revision,all_paths,token)
+    filled=0
+    for i,rec in enumerate(repo_records):
+        sz=size_map.get(all_paths[i],"")
+        if sz:
+            rec["Size"]=sz
+            filled+=1
+    print(f"   ✅ 补全了 {filled} 个文件的大小")
+    return repo_records
+
+
+def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,articles):
+    print(f"\n📥 处理仓库: {repo}")
+    txt_url=f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote('直接目录.txt')}"
+    print(f"   📄 下载: {txt_url}")
+    txt_content=http_get_text(txt_url,token)
+    if not txt_content:
+        if repo == MZDBL or verified_revisions is not None:
+            print("   ❌ 固定版本的目录无法读取，停止同步")
+            return [],True
+        print("   ⚠ 目录文件缺失，改用仓库文件树重建")
+        rebuilt=tree_records(repo,revision,token)
+        if not rebuilt:
+            print("   ❌ 无法下载且文件树为空，停止生成")
+            return [],True
+        print(f"   ✅ 文件树重建 {len(rebuilt)} 条记录")
+        time.sleep(0.5)
+        return rebuilt,False
+    records,all_paths=_parse_catalog_records(repo,txt_content)
+    if repo == MZDBL and not records:
+        print("   ❌ MZDBL base catalogue has no readable records")
+        return [],True
+    records=_fill_catalog_sizes(repo,revision,token,records,all_paths,skip_sizes)
+    if repo == MZDBL:
+        # Keep the existing catalogue intact; the pinned tree only supplies missing articles.
+        listed=set(all_paths)
+        records.extend(article for article in articles if build_relative_path(article) not in listed)
+    time.sleep(0.5)
+    return records,False
+
+
+def _collect_repo_records(new_state,verified_revisions,skip_sizes,token,articles):
+    all_records=[];failed_catalogs=[]
+    for repo in REPOS:
+        records,failed=_process_repo_catalog(repo,new_state[repo],token,verified_revisions,skip_sizes,articles)
+        if failed:
+            failed_catalogs.append(repo)
+        else:
+            all_records.extend(records)
+    return all_records,failed_catalogs
+
+
+def _write_unchanged_state(new_state):
+    STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
+    STATE_FILE.write_text(json.dumps(new_state,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+
+
+def _write_search_outputs(new_state,all_records):
+    OUTPUT_DIR.mkdir(parents=True,exist_ok=True)
+    json_text=json.dumps(encode_search_payload(all_records),ensure_ascii=False,separators=(",",":"))
+    OUTPUT_FILE.write_text(json_text,encoding="utf-8")
+    OUTPUT_FILE.with_suffix(".json.gz").write_bytes(
+        gzip.compress(json_text.encode("utf-8"),compresslevel=9,mtime=0))
+    folder_meta=build_folder_tree(all_records)
+    write_json_gz(FOLDER_TREE_FILE,encode_folder_tree(folder_meta["tree"]))
+    write_json_gz(FOLDER_BROWSER_FILE,encode_folder_browser(folder_meta["browser"]))
+    file_size_mb=len(json_text.encode("utf-8"))/1024/1024
+    print(f"💾 已写入 {OUTPUT_FILE} ({file_size_mb:.1f} MB)")
+    print(f"💾 已写入 {FOLDER_TREE_FILE} / {FOLDER_TREE_FILE.name}.gz")
+    print(f"💾 已写入 {FOLDER_BROWSER_FILE} / {FOLDER_BROWSER_FILE.name}.gz")
+    STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
+    STATE_FILE.write_text(json.dumps(new_state,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+    print(f"💾 已更新 {STATE_FILE}")
+
+
 # ═══════════════════════════════════════════════════════════
 # 主流程
 # ═══════════════════════════════════════════════════════════
@@ -666,73 +839,26 @@ def main():
     token = os.environ.get("HF_TOKEN", "")
     force_sync = os.environ.get("FORCE_SYNC", "false").lower() == "true"
     skip_sizes = os.environ.get("SKIP_SIZES", "false").lower() == "true"
-    verified_file = os.environ.get("DIRECTORY_REVISIONS_FILE", "")
-    verified_revisions = None
-    if verified_file:
-        try:
-            verified_revisions = json.loads(Path(verified_file).read_text(encoding="utf-8"))
-            if not valid_revisions(verified_revisions, REPOS):
-                raise ValueError("invalid directory revision snapshot")
-        except (OSError, ValueError, UnicodeError) as error:
-            print(f"❌ 无法读取已验证的目录版本: {error}")
-            write_action_output("data_changed", "false")
-            return 1
+    verified_file=os.environ.get("DIRECTORY_REVISIONS_FILE","")
+    try:
+        verified_revisions=_load_verified_revisions(verified_file)
+    except (OSError,ValueError,UnicodeError) as error:
+        print(f"❌ 无法读取已验证的目录版本: {error}")
+        write_action_output("data_changed","false")
+        return 1
 
     print("=" * 60)
     print("📂 VoiceOfML Search Pipeline — fetch_and_parse")
     print("=" * 60)
 
     # ── 1. 读取已发布来源版本；输出状态仍写到独立的 STATE_FILE ──
-    baseline = os.environ.get("SEARCH_BASELINE_FILE", "")
-    old_state = {}
-    if baseline:
-        try:
-            baseline_path = Path(baseline)
-            if baseline_path.resolve() == STATE_FILE.resolve():
-                raise ValueError("published baseline cannot be the writable output state")
-            old_state = json.loads(baseline_path.read_text(encoding="utf-8"))
-            if not accepts_baseline(old_state, REPOS):
-                raise ValueError("invalid published source revision map")
-        except (OSError, ValueError, UnicodeError) as error:
-            print(f"❌ 无法读取已发布来源版本: {error}")
-            write_action_output("data_changed", "false")
-            return 1
-        print(f"📖 已读取已发布状态: {len(old_state)} 个仓库")
-    elif STATE_FILE.exists():
-        try:
-            old_state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            print(f"📖 已读取上次状态: {len(old_state)} 个仓库")
-        except json.JSONDecodeError:
-            print("⚠ 状态文件损坏，将全量重新生成")
-    else:
-        print("📖 无历史状态文件，将全量生成")
+    baseline=os.environ.get("SEARCH_BASELINE_FILE","")
+    old_state,state_error=_load_old_state(baseline)
+    if state_error:
+        return state_error
 
     # ── 2. 检查每个仓库的最新 commit SHA ───────────────
-    new_state = {}
-    changed_repos = []
-    failed_repos = []
-
-    for repo in REPOS:
-        print(f"\n🔍 检查仓库: {repo}")
-        old_sha = old_state.get(repo, "")
-        sha = get_repo_sha(repo, token)
-        new_state[repo] = sha or old_sha
-
-        if not sha:
-            print(f"  ⚠ 无法获取 SHA")
-            failed_repos.append(repo)
-            continue
-
-        if verified_revisions is not None and sha != verified_revisions[repo]:
-            print("  ⚠ 来源在目录生成后发生变化，停止同步以免发布旧目录")
-            failed_repos.append(repo)
-            continue
-
-        if sha != old_sha or not old_sha:
-            print(f"  🔄 有变更: {old_sha[:8] if old_sha else '(新)'} → {sha[:8]}")
-            changed_repos.append(repo)
-        else:
-            print(f"  ✅ 无变更: {sha[:8]}")
+    new_state,changed_repos,failed_repos=_check_repository_states(old_state,verified_revisions,token)
 
     # ── 3. 判断是否需要重新生成 ─────────────────────────
     if failed_repos:
@@ -743,11 +869,7 @@ def main():
     if not changed_repos and not force_sync:
         write_action_output("data_changed", "false")
         print("\n✅ 所有仓库无变更，跳过生成。")
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(
-            json.dumps(new_state, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        _write_unchanged_state(new_state)
         return 0
 
     articles = []
@@ -765,104 +887,13 @@ def main():
         print(f"\n🔄 {len(changed_repos)} 个仓库有变更，开始重新生成...")
 
     # ── 4. 读取固定版本的来源目录 ─────────────────────────
-    all_records = []
-    failed_catalogs = []
-
-    for repo in REPOS:
-        print(f"\n📥 处理仓库: {repo}")
-
-        # 1. 下载经目录生成步骤验证的源版本。
-        revision = new_state[repo]
-        txt_url = f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote('直接目录.txt')}"
-        print(f"   📄 下载: {txt_url}")
-        txt_content = http_get_text(txt_url, token)
-        if not txt_content:
-            if repo == MZDBL or verified_revisions is not None:
-                print("   ❌ 固定版本的目录无法读取，停止同步")
-                failed_catalogs.append(repo)
-                continue
-            print("   ⚠ 目录文件缺失，改用仓库文件树重建")
-            rebuilt = tree_records(repo, revision, token)
-            if not rebuilt:
-                print("   ❌ 无法下载且文件树为空，停止生成")
-                failed_catalogs.append(repo)
-                continue
-            print(f"   ✅ 文件树重建 {len(rebuilt)} 条记录")
-            all_records.extend(rebuilt)
-            time.sleep(0.5)
-            continue
-
-        # 2. 先解析（Size 暂时为空）
-        lines = txt_content.split("\n")
-        repo_records = []
-        all_paths = []
-        for line in lines:
-            rec = parse_one_line(line, repo, {})  # 空 size_map
-            if rec:
-                repo_records.append(rec)
-                # 提取相对路径用于 paths-info 请求
-                rel_path = build_relative_path(rec)
-                all_paths.append(rel_path)
-
-        if repo == MZDBL and not repo_records:
-            print("   ❌ MZDBL base catalogue has no readable records")
-            failed_catalogs.append(repo)
-            continue
-        print(f"   ✅ 解析到 {len(repo_records)} 条记录")
-
-        # 3. 批量获取大小
-        if skip_sizes:
-            # CHM planning only needs the catalog paths and extensions.  Avoid
-            # issuing thousands of paths-info requests when the consumer does
-            # not apply a source-byte limit; regular search generation keeps
-            # the historical size-enrichment path.
-            print(f"   ⏭ 跳过文件大小查询 ({len(all_paths)} 个文件)")
-            size_map = {}
-        else:
-            print(f"   📏 批量获取文件大小 ({len(all_paths)} 个文件)...")
-            size_map = batch_get_sizes(repo, revision, all_paths, token)
-        
-        # 4. 补全 Size
-        filled = 0
-        for i, rec in enumerate(repo_records):
-            path_key = all_paths[i]
-            sz = size_map.get(path_key, "")
-            if sz:
-                rec["Size"] = sz
-                filled += 1
-        print(f"   ✅ 补全了 {filled} 个文件的大小")
-
-        all_records.extend(repo_records)
-        if repo == MZDBL:
-            # Keep the existing catalogue intact; the pinned tree only supplies missing articles.
-            listed = set(all_paths)
-            all_records.extend(article for article in articles if build_relative_path(article) not in listed)
-        time.sleep(0.5)
+    all_records,failed_catalogs=_collect_repo_records(
+        new_state,verified_revisions,skip_sizes,token,articles)
     if failed_catalogs:
-        print("\n❌ 无法生成完整搜索数据: " + ", ".join(failed_catalogs))
+        print("\n❌ 无法生成完整搜索数据: "+", ".join(failed_catalogs))
         return 1
     # ── 5. 写入 output/*.json(+gz) ─────────────────────
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    json_text = json.dumps(encode_search_payload(all_records), ensure_ascii=False, separators=(",", ":"))
-    OUTPUT_FILE.write_text(json_text, encoding="utf-8")
-    OUTPUT_FILE.with_suffix(".json.gz").write_bytes(gzip.compress(json_text.encode("utf-8"), compresslevel=9, mtime=0))
-
-    folder_meta = build_folder_tree(all_records)
-    write_json_gz(FOLDER_TREE_FILE, encode_folder_tree(folder_meta["tree"]))
-    write_json_gz(FOLDER_BROWSER_FILE, encode_folder_browser(folder_meta["browser"]))
-
-    file_size_mb = len(json_text.encode("utf-8")) / 1024 / 1024
-    print(f"💾 已写入 {OUTPUT_FILE} ({file_size_mb:.1f} MB)")
-    print(f"💾 已写入 {FOLDER_TREE_FILE} / {FOLDER_TREE_FILE.name}.gz")
-    print(f"💾 已写入 {FOLDER_BROWSER_FILE} / {FOLDER_BROWSER_FILE.name}.gz")
-
-    # ── 6. 更新 state/commits.json ─────────────────────
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
-        json.dumps(new_state, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    print(f"💾 已更新 {STATE_FILE}")
+    _write_search_outputs(new_state,all_records)
 
     print("\n✅ fetch_and_parse 完成！")
     return 0

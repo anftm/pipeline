@@ -56,17 +56,32 @@ def decode_sidecar(raw):
     return value
 
 
+def _file_category(path):
+    name = path.rsplit('/', 1)[-1]
+    if name in {'document.pdf', 'document.djvu'}:
+        return name
+    for directory in ('pages', 'preview', 'text', 'ocr'):
+        if f'/{directory}/' in path:
+            return f'{directory}/*'
+    return name
+
+
 def summarize(files):
     counts, sizes = Counter(), Counter()
     for path, entry in files.items():
-        name = path.rsplit('/', 1)[-1]
-        category = ('document.pdf' if name == 'document.pdf' else 'document.djvu' if name == 'document.djvu'
-                    else 'pages/*' if '/pages/' in path else 'preview/*' if '/preview/' in path
-                    else 'text/*' if '/text/' in path else 'ocr/*' if '/ocr/' in path else name)
+        category = _file_category(path)
         counts[category] += 1
         sizes[category] += entry['size']
     return {'files': sum(counts.values()), 'bytes': sum(sizes.values()),
             'by_kind': {name: {'files': counts[name], 'bytes': sizes[name]} for name in sorted(counts)}}
+
+
+def _valid_sha256(value):
+    return isinstance(value, str) and SHA.fullmatch(value)
+
+
+def _manifest_path(pdf_path):
+    return pdf_path.rsplit('/', 1)[0] + '/derived-manifest.json'
 
 
 def validate_entry(entry):
@@ -74,11 +89,9 @@ def validate_entry(entry):
         raise ValueError('invalid legacy derived entry')
     key, sha, content = entry.get('key'), entry.get('source_sha256'), entry.get('derived_sha256')
     if (not isinstance(key, str) or key.count('\0') != 1 or not all(key.split('\0'))
-            or not isinstance(sha, str) or not SHA.fullmatch(sha)
-            or not isinstance(content, str) or not SHA.fullmatch(content)
+            or not _valid_sha256(sha) or not _valid_sha256(content)
             or type(entry.get('derived_bytes')) is not int or entry['derived_bytes'] < 1
-            or entry.get('bucket') != BUCKET
-            or entry.get('manifest_path') != entry['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'):
+            or entry.get('bucket') != BUCKET or entry.get('manifest_path') != _manifest_path(entry['new_path'])):
         raise ValueError('invalid legacy derived identity')
 
 
@@ -87,12 +100,10 @@ def object_manifest_matches(entry, candidate, manifest):
         return False
     if any(manifest.get(field) != entry.get(field) for field in FIELDS):
         return False
-    return (manifest.get('new_path') == candidate and
-            manifest.get('manifest_path') == candidate.rsplit('/', 1)[0] + '/derived-manifest.json')
+    return manifest.get('new_path') == candidate and manifest.get('manifest_path') == _manifest_path(candidate)
 
 
-def build_plan(index, derived, objects, read_manifest, *, sidecar=None, active_redirects=None):
-    """Map each indexed legacy entry only to an exact same-key/content copy."""
+def _canonical_entries(index):
     if (not isinstance(index, dict) or index.get('version') != 1 or index.get('kind') != 'pdf-derived-source-index'
             or not isinstance(index.get('files'), list)):
         raise ValueError('invalid canonical derived index')
@@ -101,11 +112,118 @@ def build_plan(index, derived, objects, read_manifest, *, sidecar=None, active_r
         raise ValueError('invalid canonical index entries')
     if len({item['key'] for item in entries}) != len(entries):
         raise ValueError('duplicate canonical source keys')
+    return entries
+
+
+def _object_content_key(path, item):
+    match = NEW.fullmatch(path)
+    if match and match.group(1) == match.group(2)[:2]:
+        return match.group(2), item['xet_hash'], item['size']
+    return None
+
+
+def _old_location(entry, current_path, old_by_new):
+    if not isinstance(current_path, str):
+        return None
+    if current_path not in old_by_new:
+        if not current_path.startswith('derived/'):
+            return None
+        validate_entry(entry)
+        return current_path, entry['manifest_path'], False
+    old_path = old_by_new[current_path]
+    old_manifest = _manifest_path(old_path)
+    validate_entry({**entry, 'new_path': old_path, 'manifest_path': old_manifest})
+    if entry.get('manifest_path') != _manifest_path(current_path):
+        raise ValueError('reconciled PDF manifest path differs')
+    if entry.get('path') == old_path:
+        raise ValueError('reconciled PDF index still uses an old path')
+    return old_path, old_manifest, True
+
+
+def _copy_candidates(entry, current_path, reconciled, old, objects, by_content):
+    if not reconciled:
+        return by_content.get((entry['source_sha256'], old['xet_hash'], old['size']), [])
+    if (current_path in objects and objects[current_path]['xet_hash'] == old['xet_hash']
+            and objects[current_path]['size'] == old['size']):
+        return [current_path]
+    return []
+
+
+def _matching_manifests(entry, candidates, objects, read_manifest):
+    matches, errors = [], []
+    for path in sorted(candidates):
+        manifest_path = _manifest_path(path)
+        meta = objects.get(manifest_path)
+        if not meta:
+            errors.append({'path': manifest_path, 'error': 'missing-in-inventory'})
+            continue
+        try:
+            raw = read_manifest(manifest_path)
+            if len(raw) != meta['size']:
+                raise ValueError('manifest size changed')
+            value = json.loads(raw)
+            if object_manifest_matches(entry, path, value):
+                matches.append((path, manifest_path, hashlib.sha256(raw).hexdigest()))
+        except Exception as error:
+            errors.append({'path': manifest_path, 'error': type(error).__name__})
+    return matches, errors
+
+
+def _plan_entry(entry, old_by_new, derived, objects, by_content, read_manifest, sidecar):
+    current_path = entry.get('new_path', '')
+    location = _old_location(entry, current_path, old_by_new)
+    if location is None:
+        return None, None
+    old_path, old_manifest, reconciled = location
+    old = derived.get(old_path)
+    if old is None or old['size'] != entry['derived_bytes'] or not old.get('xet_hash'):
+        return None, {'key': entry['key'], 'old_path': old_path, 'reason': 'legacy-object-missing-or-mismatched'}
+    candidates = _copy_candidates(entry, current_path, reconciled, old, objects, by_content)
+    matches, errors = _matching_manifests(entry, candidates, objects, read_manifest)
+    if errors or len(matches) != 1:
+        return None, {'key': entry['key'], 'old_path': old_path,
+                      'reason': 'manifest-unreadable' if errors else 'no-unique-matching-manifest',
+                      'candidate_count': len(candidates), 'matching_manifests': len(matches), 'errors': errors}
+    path, manifest_path, manifest_sha = matches[0]
+    route = sidecar.get('f', {}).get(entry['key']) if sidecar is not None else None
+    return {'key': entry['key'], 'source_sha256': entry['source_sha256'],
+            'derived_sha256': entry['derived_sha256'], 'bytes': old['size'],
+            'old_path': old_path, 'old_manifest': old_manifest, 'old_xet_hash': old['xet_hash'],
+            'new_path': path, 'new_manifest': manifest_path, 'new_manifest_sha256': manifest_sha,
+            'index_location': 'objects' if reconciled else 'derived',
+            'currently_direct_route': bool(isinstance(route, dict) and route.get('p') == old_path
+                                           and route.get('b', ASSETS) == BUCKET)}, None
+
+
+def _indexed_pdf_paths(entries, rows, active_redirects):
+    indexed = {item['new_path'] for item in entries if isinstance(item.get('new_path'), str)}
+    indexed.update(row['old_path'] for row in rows if row['index_location'] == 'objects')
+    indexed.update(active_redirects)
+    return indexed
+
+
+def _pdf_inventory(entries, rows, derived, objects, active_redirects):
+    indexed = _indexed_pdf_paths(entries, rows, active_redirects)
+    old_pdfs = {path for path in derived if path.endswith('/document.pdf')}
+    matched_targets = {row['new_path'] for row in rows}
+    canonical_objects = {path for path in indexed if path.startswith('objects/')}
+    unclassified_objects = sorted(path for path in objects if path.endswith('/document.pdf')
+                                  and path not in matched_targets and path not in canonical_objects)
+    return {'unindexed_legacy_pdfs': sorted(old_pdfs - indexed),
+            'legacy_pdfs_in_active_redirects': len(old_pdfs & set(active_redirects)),
+            'unclassified_object_pdfs': unclassified_objects,
+            'derived': summarize(derived), 'objects': summarize(objects),
+            'deletion_authorized': False}
+
+
+def build_plan(index, derived, objects, read_manifest, *, sidecar=None, active_redirects=None):
+    """Map each indexed legacy entry only to an exact same-key/content copy."""
+    entries = _canonical_entries(index)
     by_content = defaultdict(list)
     for path, item in objects.items():
-        match = NEW.fullmatch(path)
-        if match and match.group(1) == match.group(2)[:2]:
-            by_content[(match.group(2), item['xet_hash'], item['size'])].append(path)
+        identity = _object_content_key(path, item)
+        if identity is not None:
+            by_content[identity].append(path)
     active_redirects = active_redirects or {}
     if active_redirects:
         try:
@@ -115,107 +233,53 @@ def build_plan(index, derived, objects, read_manifest, *, sidecar=None, active_r
         validated({'derived_pdf_redirects': active_redirects})
     old_by_new = {new: old for old, new in active_redirects.items()}
     cache = {}
+
+    def cached_manifest(path):
+        if path not in cache:
+            cache[path] = read_manifest(path)
+        return cache[path]
+
     rows, unresolved = [], []
     for entry in entries:
-        current_path = entry.get('new_path', '')
-        reconciled = isinstance(current_path, str) and current_path in old_by_new
-        if reconciled:
-            old_path = old_by_new[current_path]
-            old_manifest = old_path.rsplit('/', 1)[0] + '/derived-manifest.json'
-            legacy_entry = {**entry, 'new_path': old_path, 'manifest_path': old_manifest}
-            validate_entry(legacy_entry)
-            if entry.get('manifest_path') != current_path.rsplit('/', 1)[0] + '/derived-manifest.json':
-                raise ValueError('reconciled PDF manifest path differs')
-            if entry.get('path') == old_path:
-                raise ValueError('reconciled PDF index still uses an old path')
-        else:
-            old_path = current_path
-            if not isinstance(old_path, str) or not old_path.startswith('derived/'):
-                continue
-            validate_entry(entry)
-            old_manifest = entry['manifest_path']
-        old = derived.get(old_path)
-        if old is None or old['size'] != entry['derived_bytes'] or not old.get('xet_hash'):
-            unresolved.append({'key': entry['key'], 'old_path': old_path, 'reason': 'legacy-object-missing-or-mismatched'})
-            continue
-        candidates = ([current_path] if reconciled and current_path in objects
-                      and objects[current_path]['xet_hash'] == old['xet_hash']
-                      and objects[current_path]['size'] == old['size'] else [] if reconciled
-                      else by_content.get((entry['source_sha256'], old['xet_hash'], old['size']), []))
-        matches, errors = [], []
-        for path in sorted(candidates):
-            manifest_path = path.rsplit('/', 1)[0] + '/derived-manifest.json'
-            meta = objects.get(manifest_path)
-            if not meta:
-                errors.append({'path': manifest_path, 'error': 'missing-in-inventory'})
-                continue
-            try:
-                if manifest_path not in cache:
-                    cache[manifest_path] = read_manifest(manifest_path)
-                raw = cache[manifest_path]
-                if len(raw) != meta['size']:
-                    raise ValueError('manifest size changed')
-                value = json.loads(raw)
-                if object_manifest_matches(entry, path, value):
-                    matches.append((path, manifest_path, hashlib.sha256(raw).hexdigest()))
-            except Exception as error:
-                errors.append({'path': manifest_path, 'error': type(error).__name__})
-        if errors or len(matches) != 1:
-            unresolved.append({'key': entry['key'], 'old_path': old_path,
-                               'reason': 'manifest-unreadable' if errors else 'no-unique-matching-manifest',
-                               'candidate_count': len(candidates), 'matching_manifests': len(matches), 'errors': errors})
-            continue
-        path, manifest_path, manifest_sha = matches[0]
-        route = sidecar.get('f', {}).get(entry['key']) if sidecar is not None else None
-        rows.append({'key': entry['key'], 'source_sha256': entry['source_sha256'],
-                     'derived_sha256': entry['derived_sha256'], 'bytes': old['size'],
-                     'old_path': old_path, 'old_manifest': old_manifest, 'old_xet_hash': old['xet_hash'],
-                     'new_path': path, 'new_manifest': manifest_path, 'new_manifest_sha256': manifest_sha,
-                     'index_location': 'objects' if reconciled else 'derived',
-                     'currently_direct_route': bool(isinstance(route, dict) and route.get('p') == old_path
-                                                    and route.get('b', ASSETS) == BUCKET)})
-    indexed = {item['new_path'] for item in entries if isinstance(item.get('new_path'), str)}
-    indexed.update(row['old_path'] for row in rows if row['index_location'] == 'objects')
-    indexed.update(active_redirects)
-    old_pdfs = {path for path in derived if path.endswith('/document.pdf')}
-    matched_targets = {row['new_path'] for row in rows}
-    canonical_objects = {path for path in indexed if path.startswith('objects/')}
-    unclassified_objects = sorted(path for path in objects if path.endswith('/document.pdf')
-                                  and path not in matched_targets and path not in canonical_objects)
+        row, issue = _plan_entry(entry, old_by_new, derived, objects, by_content, cached_manifest, sidecar)
+        if row is not None:
+            rows.append(row)
+        if issue is not None:
+            unresolved.append(issue)
     return {'planned': rows, 'unresolved': unresolved,
-            'unindexed_legacy_pdfs': sorted(old_pdfs - indexed),
-            'legacy_pdfs_in_active_redirects': len(old_pdfs & set(active_redirects)),
-            'unclassified_object_pdfs': unclassified_objects,
-            'derived': summarize(derived), 'objects': summarize(objects),
-            'deletion_authorized': False}
+            **_pdf_inventory(entries, rows, derived, objects, active_redirects)}
+
+
+def _inventory_lookup_targets(entries, derived, objects, new_to_old):
+    targets, paths = set(), set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get('new_path'), str):
+            raise ValueError('invalid canonical index entry')
+        path = entry['new_path']
+        if path in new_to_old:
+            manifest = _manifest_path(path)
+            if manifest in objects:
+                paths.add(manifest)
+            continue
+        if not path.startswith('derived/'):
+            continue
+        validate_entry(entry)
+        old = derived.get(path)
+        if old:
+            targets.add((entry['source_sha256'], old['xet_hash'], old['size']))
+    return targets, paths
 
 
 def candidate_manifest_paths(index, derived, objects, active_redirects=None):
     """Only inspect object manifests that could match an indexed legacy PDF."""
     if not isinstance(index, dict) or not isinstance(index.get('files'), list):
         raise ValueError('invalid canonical derived index')
-    targets = set()
-    paths = set()
     new_to_old = {new: old for old, new in (active_redirects or {}).items()}
-    for entry in index['files']:
-        if not isinstance(entry, dict) or not isinstance(entry.get('new_path'), str):
-            raise ValueError('invalid canonical index entry')
-        if entry['new_path'] in new_to_old:
-            manifest = entry['new_path'].rsplit('/', 1)[0] + '/derived-manifest.json'
-            if manifest in objects:
-                paths.add(manifest)
-            continue
-        if not entry['new_path'].startswith('derived/'):
-            continue
-        validate_entry(entry)
-        old = derived.get(entry['new_path'])
-        if old:
-            targets.add((entry['source_sha256'], old['xet_hash'], old['size']))
+    targets, paths = _inventory_lookup_targets(index['files'], derived, objects, new_to_old)
     for path, item in objects.items():
-        match = NEW.fullmatch(path)
-        if (match and match.group(1) == match.group(2)[:2]
-                and (match.group(2), item['xet_hash'], item['size']) in targets):
-            manifest = path.rsplit('/', 1)[0] + '/derived-manifest.json'
+        identity = _object_content_key(path, item)
+        if identity is not None and identity in targets:
+            manifest = _manifest_path(path)
             if manifest in objects:
                 paths.add(manifest)
     return sorted(paths)

@@ -52,28 +52,22 @@ def apply_once(store, current, report, directory: Path, *, protections, objects,
     return journal.record_staged(store,claimed,result)
 
 
-def recover(store, operation, *, protections, objects, revalidate):
-    """Read exact roots and all objects after an interrupted stage; no writes to them."""
-    current=journal.load(store,operation)
-    if current is None or current.record['state']!='write-intent':
-        raise ValueError('EPUB stage has no unresolved write intent')
-    plan=current.intent['plan'];preview=current.intent['preview']
-    revalidate(plan,preview)
+def _verify_protections(operation, plan, preview, protections, current, error_message):
     for action in preview['actions']:
         expected=search_snapshot.canonical(protection.make_record(
             operation,plan['plan_sha256'],action['root'],current.intent['created_at']))
         if protections.inspect(action['protection_path'])!=expected:
-            raise ValueError('EPUB protection is missing or changed; recovery remains unresolved')
+            raise ValueError(error_message)
+
+
+def _verify_objects(preview, objects, error_message):
     for action in preview['actions']:
         for item in action['files']:
             if objects.inspect(action['root'],item['path'])!={'sha256':item['sha256'],'bytes':item['bytes']}:
-                raise ValueError('EPUB object is missing or changed; recovery remains unresolved')
-    revalidate(plan,preview)
-    active=journal.load(store,operation)
-    if active is None or active.head_raw!=current.head_raw or active.etag!=current.etag:
-        raise ValueError('EPUB staging journal changed during recovery')
-    # Recheck every object after source/consumer verification, then record a
-    # durable observation. This advances only the journal, never a Reader root.
+                raise ValueError(error_message)
+
+
+def _recheck_protection_outcomes(operation, plan, preview, protections, current):
     outcomes=[]
     for action in preview['actions']:
         expected=search_snapshot.canonical(protection.make_record(
@@ -81,11 +75,38 @@ def recover(store, operation, *, protections, objects, revalidate):
         if protections.inspect(action['protection_path'])!=expected:
             raise ValueError('EPUB protection changed during recovery')
         outcomes.append({'kind':'protection','path':action['protection_path'],'status':'already-present'})
+    return outcomes
+
+
+def _recheck_object_outcomes(preview, objects):
+    outcomes=[]
     for action in preview['actions']:
         for item in action['files']:
             if objects.inspect(action['root'],item['path'])!={'sha256':item['sha256'],'bytes':item['bytes']}:
                 raise ValueError('EPUB object changed during recovery')
             outcomes.append({'kind':'object','path':item['remote'],'status':'already-present'})
+    return outcomes
+
+
+def recover(store, operation, *, protections, objects, revalidate):
+    """Read exact roots and all objects after an interrupted stage; no writes to them."""
+    current=journal.load(store,operation)
+    if current is None or current.record['state']!='write-intent':
+        raise ValueError('EPUB stage has no unresolved write intent')
+    plan=current.intent['plan'];preview=current.intent['preview']
+    revalidate(plan,preview)
+    _verify_protections(operation,plan,preview,protections,current,
+                        'EPUB protection is missing or changed; recovery remains unresolved')
+    _verify_objects(preview,objects,
+                    'EPUB object is missing or changed; recovery remains unresolved')
+    revalidate(plan,preview)
+    active=journal.load(store,operation)
+    if active is None or active.head_raw!=current.head_raw or active.etag!=current.etag:
+        raise ValueError('EPUB staging journal changed during recovery')
+    # Recheck every object after source/consumer verification, then record a
+    # durable observation. This advances only the journal, never a Reader root.
+    outcomes=_recheck_protection_outcomes(operation,plan,preview,protections,current)
+    outcomes.extend(_recheck_object_outcomes(preview,objects))
     receipt={'version':1,'kind':'reader-epub-protected-staging','operation':operation,
              'plan_sha256':plan['plan_sha256'],'staging_sha256':preview['staging_sha256'],
              'protected_sources':len(preview['actions']),

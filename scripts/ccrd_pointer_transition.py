@@ -75,6 +75,91 @@ class S3Pointer:
                           ContentType='application/json', IfMatch=etag)
 
 
+def _raise_evidence_error() -> None:
+    raise ValueError('CCRD pointer transition lacks exact consumer and activation evidence')
+
+
+def _validate_evidence_header(plan: dict, evidence: dict) -> None:
+    if not isinstance(evidence, dict):
+        _raise_evidence_error()
+    if evidence.get('generation') != plan['generation']:
+        _raise_evidence_error()
+    if evidence.get('manifest_sha256') != plan['manifest_sha256']:
+        _raise_evidence_error()
+
+
+def _validate_activation_target(plan: dict, activation: dict) -> None:
+    if not isinstance(activation.get('activation'), dict):
+        _raise_evidence_error()
+    if activation['activation'].get('kind') != 'ccrd-index-activation':
+        _raise_evidence_error()
+    if activation['activation'].get('bucket') != lifecycle.BUCKET:
+        _raise_evidence_error()
+    if activation['activation'].get('path') != f"generations/{plan['generation']}/manifest.json":
+        _raise_evidence_error()
+    if activation['activation'].get('sha256') != plan['manifest_sha256']:
+        _raise_evidence_error()
+
+
+def _validate_activation_revision(activation: dict) -> None:
+    if not isinstance(activation.get('revision'), str):
+        _raise_evidence_error()
+    if len(activation['revision']) != 40:
+        _raise_evidence_error()
+    if any(c not in '0123456789abcdef' for c in activation['revision']):
+        _raise_evidence_error()
+
+
+def _validate_activation_observation(plan: dict, activation: dict) -> None:
+    if not isinstance(activation, dict):
+        _raise_evidence_error()
+    if activation.get('kind') != 'ccrd-space-activation-observation':
+        _raise_evidence_error()
+    if activation.get('generation') != plan['generation']:
+        _raise_evidence_error()
+    if activation.get('manifest_sha256') != plan['manifest_sha256']:
+        _raise_evidence_error()
+    if activation.get('runtime_observed_twice') is not True:
+        _raise_evidence_error()
+    _validate_activation_target(plan, activation)
+    _validate_activation_revision(activation)
+
+
+def _validate_consumer_identity(plan: dict, source_identity: dict, consumer: dict) -> None:
+    if not isinstance(consumer, dict):
+        _raise_evidence_error()
+    if consumer.get('generation') != plan['generation']:
+        _raise_evidence_error()
+    if consumer.get('cw0') != source_identity:
+        _raise_evidence_error()
+    if consumer.get('cw0_bytes_verified') is not True:
+        _raise_evidence_error()
+    if consumer.get('status_observed_twice') is not True:
+        _raise_evidence_error()
+
+
+def _validate_consumer_sources(consumer: dict) -> None:
+    if not isinstance(consumer.get('loaded_sources'), list):
+        _raise_evidence_error()
+    if any(not isinstance(item, str) for item in consumer['loaded_sources']):
+        _raise_evidence_error()
+    if sorted(consumer['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']:
+        _raise_evidence_error()
+
+
+def _validate_source_observation(plan: dict, source_identity: dict, source_observation: dict) -> None:
+    if not isinstance(source_observation, dict):
+        _raise_evidence_error()
+    if source_observation.get('source_stable') is not True:
+        _raise_evidence_error()
+    if source_observation.get('revision') != plan['identity']['source_revision']:
+        _raise_evidence_error()
+    if source_observation.get('url') != plan['identity']['source_url']:
+        _raise_evidence_error()
+    if {key: source_observation.get(key) for key in ('bytes', 'sha256')} != source_identity:
+        _raise_evidence_error()
+
+
 def validate_evidence(plan: dict, *, immutable_manifest: bytes, evidence: dict) -> bytes:
     """Validate evidence shape only; the caller must perform fresh real reads."""
     objects._validate(plan)
@@ -85,29 +170,11 @@ def validate_evidence(plan: dict, *, immutable_manifest: bytes, evidence: dict) 
     activation = evidence.get('activation') if isinstance(evidence, dict) else None
     consumer = evidence.get('consumer') if isinstance(evidence, dict) else None
     source_observation = evidence.get('source') if isinstance(evidence, dict) else None
-    if (not isinstance(evidence, dict) or evidence.get('generation') != plan['generation']
-            or evidence.get('manifest_sha256') != plan['manifest_sha256']
-            or not isinstance(activation, dict) or activation.get('kind') != 'ccrd-space-activation-observation'
-            or activation.get('generation') != plan['generation'] or activation.get('manifest_sha256') != plan['manifest_sha256']
-            or activation.get('runtime_observed_twice') is not True
-            or not isinstance(activation.get('activation'), dict)
-            or activation['activation'].get('kind') != 'ccrd-index-activation'
-            or activation['activation'].get('bucket') != lifecycle.BUCKET
-            or activation['activation'].get('path') != f"generations/{plan['generation']}/manifest.json"
-            or activation['activation'].get('sha256') != plan['manifest_sha256']
-            or not isinstance(activation.get('revision'), str) or len(activation['revision']) != 40
-            or any(c not in '0123456789abcdef' for c in activation['revision'])
-            or not isinstance(consumer, dict) or consumer.get('generation') != plan['generation']
-            or consumer.get('cw0') != source_identity or consumer.get('cw0_bytes_verified') is not True
-            or consumer.get('status_observed_twice') is not True
-            or not isinstance(consumer.get('loaded_sources'), list)
-            or any(not isinstance(item, str) for item in consumer['loaded_sources'])
-            or sorted(consumer['loaded_sources']) != ['CCRD', 'CW', 'PLA', 'RMRB']
-            or not isinstance(source_observation, dict) or source_observation.get('source_stable') is not True
-            or source_observation.get('revision') != plan['identity']['source_revision']
-            or source_observation.get('url') != plan['identity']['source_url']
-            or {key: source_observation.get(key) for key in ('bytes', 'sha256')} != source_identity):
-        raise ValueError('CCRD pointer transition lacks exact consumer and activation evidence')
+    _validate_evidence_header(plan, evidence)
+    _validate_activation_observation(plan, activation)
+    _validate_consumer_identity(plan, source_identity, consumer)
+    _validate_consumer_sources(consumer)
+    _validate_source_observation(plan, source_identity, source_observation)
     return replacement
 
 

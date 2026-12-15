@@ -52,13 +52,16 @@ def metadata(bucket, path, raw, role="runtime"):
             "bytes": len(raw), "role": role}
 
 
+def _valid_index_path(path):
+    return (path.startswith("reader-index/v3/")
+            and not any(part in {"", ".", ".."} for part in path.split("/"))
+            and "\\" not in path and not any(ord(c) < 32 for c in path)
+            and "?" not in path and "#" not in path)
+
+
 def index_resource(ref):
     if (not isinstance(ref, dict) or ref.get("bucket") != ASSETS
-            or not isinstance(ref.get("path"), str)
-            or not ref["path"].startswith("reader-index/v3/")
-            or any(part in {"", ".", ".."} for part in ref["path"].split("/"))
-            or "\\" in ref["path"] or any(ord(c) < 32 for c in ref["path"])
-            or "?" in ref["path"] or "#" in ref["path"]
+            or not isinstance(ref.get("path"), str) or not _valid_index_path(ref["path"])
             or type(ref.get("bytes")) is not int or ref["bytes"] < 1):
         raise ValueError("invalid v3 catalog resource")
     text.sha(ref.get("sha256"))
@@ -81,13 +84,7 @@ def read_index(store, ref):
     return json.loads(raw)
 
 
-def validate_catalog(catalog):
-    if (catalog.get("version") != 3 or catalog.get("kind") != "reader-reading-catalog"
-            or not isinstance(catalog.get("files"), dict)):
-        raise ValueError("invalid reading catalog")
-    body = {k: v for k, v in catalog.items() if k != "generation"}
-    if text.digest(body) != catalog.get("generation"):
-        raise ValueError("reading catalog generation mismatch")
+def _validate_catalog_routes(catalog):
     if catalog.get("base_sidecar"):
         base_sidecar_ref(catalog["base_sidecar"])
     if 'derived_pdf_redirects' in catalog:
@@ -105,17 +102,31 @@ def validate_catalog(catalog):
         suppressed = validated_sources(catalog)
         if suppressed and not catalog.get('base_sidecar'):
             raise ValueError('Reader route suppressions require a pinned base')
+
+
+def _validate_catalog_entry(key, entry):
+    if not isinstance(key, str) or not key or not isinstance(entry, dict):
+        raise ValueError("invalid reading catalog entry")
+    validate_reading_ref(entry["resource"])
+    text.sha(entry["source_sha256"])
+    text.sha(entry["reading_generation"])
+    if (entry["resource"]["bucket"] != shared.PDF_PAGES_BUCKET
+            or not entry["resource"]["path"].startswith(
+                f"objects/{entry['source_sha256'][:2]}/{entry['source_sha256']}/")
+            or not entry["resource"]["path"].endswith("/reading-manifest.json")):
+        raise ValueError("catalog reading resource identity mismatch")
+
+
+def validate_catalog(catalog):
+    if (catalog.get("version") != 3 or catalog.get("kind") != "reader-reading-catalog"
+            or not isinstance(catalog.get("files"), dict)):
+        raise ValueError("invalid reading catalog")
+    body = {k: v for k, v in catalog.items() if k != "generation"}
+    if text.digest(body) != catalog.get("generation"):
+        raise ValueError("reading catalog generation mismatch")
+    _validate_catalog_routes(catalog)
     for key, entry in catalog["files"].items():
-        if not isinstance(key, str) or not key or not isinstance(entry, dict):
-            raise ValueError("invalid reading catalog entry")
-        validate_reading_ref(entry["resource"])
-        text.sha(entry["source_sha256"])
-        text.sha(entry["reading_generation"])
-        if (entry["resource"]["bucket"] != shared.PDF_PAGES_BUCKET
-                or not entry["resource"]["path"].startswith(
-                    f"objects/{entry['source_sha256'][:2]}/{entry['source_sha256']}/")
-                or not entry["resource"]["path"].endswith("/reading-manifest.json")):
-            raise ValueError("catalog reading resource identity mismatch")
+        _validate_catalog_entry(key, entry)
     return catalog
 
 
@@ -150,6 +161,10 @@ def pinned_base(store, catalog, fallback):
     return base
 
 
+def _catalog_route_fields(catalog):
+    return {name: catalog[name] for name in ("suppressed_sources", "derived_pdf_redirects") if name in catalog}
+
+
 def unify(store, *, apply=False, conditional_pointer=False, expected_canonical=None, expected_pointer=None):
     try:
         from .reader_route_control import prepare_base
@@ -172,9 +187,8 @@ def unify(store, *, apply=False, conditional_pointer=False, expected_canonical=N
             raise ValueError("Reader roots changed during unification")
         immutable_put(store, ASSETS, ref["path"], raw)
     result = {"version": 3, "kind": "reader-reading-catalog", "files": catalog["files"],
-              **({"suppressed_sources": catalog["suppressed_sources"]} if "suppressed_sources" in catalog else {}),
-              **({"derived_pdf_redirects": catalog["derived_pdf_redirects"]} if "derived_pdf_redirects" in catalog else {}),
-              "base_sidecar": ref, "parent_generation": pointer["generation"] if pointer else None}
+              **_catalog_route_fields(catalog), "base_sidecar": ref,
+              "parent_generation": pointer["generation"] if pointer else None}
     return commit_catalog(store, result, pointer, apply=apply, conditional_pointer=conditional_pointer)
 
 
@@ -233,6 +247,20 @@ def read_dataset_primary(ref):
     return raw
 
 
+def _public_candidate_path(ref):
+    bucket, path = ref["bucket"], ref["path"]
+    if bucket == shared.PDF_PAGES_BUCKET:
+        return PUBLIC_OBJECT.fullmatch(path) or re.fullmatch(
+            r"derived/[A-Za-z0-9._-]+/[a-z0-9]{32}/document\.pdf", path)
+    return bucket == shared.READER_ASSETS_BUCKET and re.fullmatch(
+        r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/document\.pdf", path)
+
+
+def _check_candidate_bytes(ref, raw):
+    if len(raw) != ref["bytes"] or hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+        raise ValueError("candidate resource checksum mismatch")
+
+
 class CandidateReader:
     def __init__(self, store, bundle=None, *, cache_bytes=128 * 1024 * 1024):
         self.store, self.bundle = store, bundle.resolve() if bundle else None
@@ -250,99 +278,106 @@ class CandidateReader:
         v3.resource(ref)
         key = (ref["bucket"], ref["path"])
         with self.lock:
-            if key in self.refs and any(self.refs[key][field] != ref[field] for field in ("sha256", "bytes")):
-                raise ValueError("conflicting candidate reference digests")
+            self._check_resource_pin(key, ref)
             self.refs.setdefault(key, dict(ref))
+
+    def _check_resource_pin(self, key, ref):
+        if key in self.refs and any(self.refs[key][field] != ref[field] for field in ("sha256", "bytes")):
+            raise ValueError("conflicting candidate reference digests")
 
     def close(self):
         self.cleanup_cache()
         self.cache.clear()
         self.cached_bytes = 0
 
+    def _read_cached(self, key):
+        # Caller holds the lock through the read so eviction cannot unlink it.
+        if key not in self.cache:
+            return None
+        self.read_stats["cache_hits"] += 1
+        cached, size = self.cache.pop(key)
+        self.cache[key] = (cached, size)
+        return cached.read_bytes()
+
+    def _remember_remote_read(self, key, raw):
+        # Both source types use one LRU. Caller holds the lock.
+        size = len(raw)
+        self.read_stats["remote_reads"] += 1
+        self.read_stats["remote_bytes"] += size
+        if not (size <= self.cache_bytes and key not in self.cache):
+            return
+        while self.cached_bytes + size > self.cache_bytes:
+            _, (old, old_size) = self.cache.popitem(last=False)
+            old.unlink()
+            self.cached_bytes -= old_size
+        target = self.cache_directory / text.digest(key)
+        target.write_bytes(raw)
+        self.cache[key] = (target, size)
+        self.cached_bytes += size
+
+    def _check_dataset_pin(self, key, ref):
+        prior = self.dataset_sources.get(key)
+        if prior is not None and prior != ref:
+            raise ValueError('conflicting pinned dataset source')
+
+    def _read_dataset(self, ref):
+        repo, source_path = ref.get('repo'), ref.get('path')
+        if not isinstance(repo, str) or not isinstance(source_path, str):
+            raise ValueError('invalid dataset primary identity')
+        v3.validate_dataset_primary(ref, repo + '\0' + source_path, ref.get('sha256'))
+        key = (ref['repo'], ref['path'], ref['revision'])
+        cache_key = ('dataset', *key, ref['sha256'])
+        with self.lock:
+            self._check_dataset_pin(key, ref)
+            self.dataset_sources[key] = dict(ref)
+            cached = self._read_cached(cache_key)
+            if cached is not None:
+                return cached
+        raw = read_dataset_primary(ref)
+        if len(raw) != ref['bytes'] or hashlib.sha256(raw).hexdigest() != ref['sha256']:
+            raise ValueError('pinned dataset primary checksum mismatch')
+        with self.lock:
+            self._check_dataset_pin(key, ref)
+            self._remember_remote_read(cache_key, raw)
+        return raw
+
+    def _read_bundle(self, ref, key):
+        if not self.bundle or ref["bucket"] != shared.PDF_PAGES_BUCKET:
+            return None
+        target = (self.bundle / ref["path"]).resolve()
+        if not target.is_relative_to(self.bundle):
+            raise ValueError("candidate path escapes bundle")
+        if not target.is_file():
+            return None
+        raw = target.read_bytes()
+        _check_candidate_bytes(ref, raw)
+        with self.lock:
+            self.local[key] = target
+            self.verified.add(key)
+        return raw
+
     def __call__(self, ref):
         if isinstance(ref, dict) and ref.get('kind') == 'dataset-source':
-            repo, source_path = ref.get('repo'), ref.get('path')
-            if not isinstance(repo, str) or not isinstance(source_path, str):
-                raise ValueError('invalid dataset primary identity')
-            v3.validate_dataset_primary(ref, repo + '\0' + source_path, ref.get('sha256'))
-            key = (ref['repo'], ref['path'], ref['revision'])
-            cache_key = ('dataset', *key, ref['sha256'])
-            with self.lock:
-                prior = self.dataset_sources.get(key)
-                if prior is not None and prior != ref:
-                    raise ValueError('conflicting pinned dataset source')
-                self.dataset_sources[key] = dict(ref)
-                if cache_key in self.cache:
-                    self.read_stats['cache_hits'] += 1
-                    cached, size = self.cache.pop(cache_key)
-                    self.cache[cache_key] = (cached, size)
-                    return cached.read_bytes()
-            raw = read_dataset_primary(ref)
-            if len(raw) != ref['bytes'] or hashlib.sha256(raw).hexdigest() != ref['sha256']:
-                raise ValueError('pinned dataset primary checksum mismatch')
-            with self.lock:
-                prior = self.dataset_sources.get(key)
-                if prior is not None and prior != ref:
-                    raise ValueError('conflicting pinned dataset source')
-                self.read_stats['remote_reads'] += 1
-                self.read_stats['remote_bytes'] += len(raw)
-                if len(raw) <= self.cache_bytes and cache_key not in self.cache:
-                    while self.cached_bytes + len(raw) > self.cache_bytes:
-                        _, (old, size) = self.cache.popitem(last=False)
-                        old.unlink()
-                        self.cached_bytes -= size
-                    target = self.cache_directory / text.digest(cache_key)
-                    target.write_bytes(raw)
-                    self.cache[cache_key] = (target, len(raw))
-                    self.cached_bytes += len(raw)
-            return raw
+            return self._read_dataset(ref)
         v3.resource(ref)
-        if ref["role"] == "runtime" and not (
-                ref["bucket"] == shared.PDF_PAGES_BUCKET and PUBLIC_OBJECT.fullmatch(ref["path"]) or
-                ref["bucket"] == shared.PDF_PAGES_BUCKET and re.fullmatch(
-                    r"derived/[A-Za-z0-9._-]+/[a-z0-9]{32}/document\.pdf", ref["path"]) or
-                ref["bucket"] == shared.READER_ASSETS_BUCKET and re.fullmatch(
-                    r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/document\.pdf", ref["path"])):
+        if ref["role"] == "runtime" and not _public_candidate_path(ref):
             raise ValueError("runtime candidate resource lacks a public Reader path")
         key = (ref["bucket"], ref["path"])
         with self.lock:
-            if key in self.refs and any(self.refs[key][field] != ref[field] for field in ("sha256", "bytes")):
-                raise ValueError("conflicting candidate reference digests")
+            self._check_resource_pin(key, ref)
             self.refs[key] = dict(ref)
-        if self.bundle and ref["bucket"] == shared.PDF_PAGES_BUCKET:
-            target = (self.bundle / ref["path"]).resolve()
-            if not target.is_relative_to(self.bundle):
-                raise ValueError("candidate path escapes bundle")
-            if target.is_file():
-                raw = target.read_bytes()
-                if len(raw) != ref["bytes"] or hashlib.sha256(raw).hexdigest() != ref["sha256"]:
-                    raise ValueError("candidate resource checksum mismatch")
-                with self.lock:
-                    self.local[key] = target
-                    self.verified.add(key)
-                return raw
+        raw = self._read_bundle(ref, key)
+        if raw is not None:
+            return raw
         with self.lock:
-            if key in self.cache:
-                self.read_stats["cache_hits"] += 1
-                cached, size = self.cache.pop(key)
-                self.cache[key] = (cached, size)
-                return cached.read_bytes()
+            cached = self._read_cached(key)
+            if cached is not None:
+                return cached
         raw = self.store.read_bytes(*key)
-        if len(raw) != ref["bytes"] or hashlib.sha256(raw).hexdigest() != ref["sha256"]:
-            raise ValueError("candidate resource checksum mismatch")
+        _check_candidate_bytes(ref, raw)
         with self.lock:
             self.verified.add(key)
-            self.read_stats["remote_reads"] += 1
-            self.read_stats["remote_bytes"] += len(raw)
-            if len(raw) <= self.cache_bytes and key not in self.cache:
-                while self.cached_bytes + len(raw) > self.cache_bytes:
-                    _, (old, size) = self.cache.popitem(last=False)
-                    old.unlink()
-                    self.cached_bytes -= size
-                target = self.cache_directory / text.digest(key)
-                target.write_bytes(raw)
-                self.cache[key] = (target, len(raw))
-                self.cached_bytes += len(raw)
+            self._remember_remote_read(key, raw)
         return raw
 
     def closure(self):
@@ -387,6 +422,62 @@ class CandidateReader:
             walk(payload)
 
 
+def _preserve_catalog_routes(store, prior_catalog, catalog, restored_source):
+    try:
+        from .reader_page_redirects import preserve as preserve_redirects
+    except ImportError:
+        from reader_page_redirects import preserve as preserve_redirects
+    preserve_redirects(prior_catalog, catalog)
+    before = set(prior_catalog.get('suppressed_sources', []))
+    after = set(catalog.get('suppressed_sources', []))
+    removed = before - after
+    if removed and removed != {restored_source}:
+        raise ValueError('new catalog must preserve Reader route suppressions')
+    if catalog.get('suppressed_sources'):
+        pinned_base(store, catalog, {})
+
+
+def _record_promotion(store, generation, parent, catalog_ref):
+    history = {"version": 1, "kind": "reader-reading-promotion", "generation": generation,
+               "parent_generation": parent, "resources": [catalog_ref],
+               "acks": {"hf": False, "pages": False}, "retention_days": 30,
+               "created_at": reader_lifecycle.now_iso()}
+    history_path = f"reader-index/v3/promotions/{generation}.json"
+    try:
+        prior_history = json.loads(store.read_bytes(ASSETS, history_path))
+        if prior_history.get("generation") != generation:
+            raise ValueError("promotion record identity mismatch")
+    except FileNotFoundError:
+        store.put_bytes(ASSETS, history_path, encode(history))
+
+
+def _record_replacement(store, catalog, generation):
+    try:
+        from . import reader_gc_retirement as retirement
+    except ImportError:
+        import reader_gc_retirement as retirement
+    _, prior = current(store)
+    hint = retirement.record([entry['resource'] for entry in prior['files'].values()],
+                             [entry['resource'] for entry in catalog['files'].values()],
+                             generation, 'v3-replacement')
+    if hint:
+        store.put_bytes(ASSETS, hint[0], retirement.encode(hint[1]))
+
+
+def _write_pointer(store, pointer, new_pointer, *, conditional_pointer):
+    if conditional_pointer:
+        # Only page migration opts in: its old pointer must exist and match the
+        # exact bytes read with this ETag, not just a previous Hub GET.
+        if pointer is None:
+            raise ValueError('conditional page promotion requires an existing pointer')
+        observed, etag = store.read_for_update(ASSETS, POINTER)
+        if json.loads(observed) != pointer:
+            raise ValueError('reading pointer changed before conditional promotion')
+        store.put_if_match(ASSETS, POINTER, encode(new_pointer), etag)
+    else:
+        store.put_bytes(ASSETS, POINTER, encode(new_pointer))
+
+
 def commit_catalog(store, catalog, pointer, *, apply=False, restored_source=None, conditional_pointer=False):
     parent = pointer["generation"] if pointer else None
     if catalog.get("parent_generation") != parent:
@@ -408,53 +499,14 @@ def commit_catalog(store, catalog, pointer, *, apply=False, restored_source=None
     latest, prior_catalog = current(store)
     if latest != pointer:
         raise ValueError("reading pointer changed during verification")
-    try:
-        from .reader_page_redirects import preserve as preserve_redirects
-    except ImportError:
-        from reader_page_redirects import preserve as preserve_redirects
-    preserve_redirects(prior_catalog, catalog)
-    before = set(prior_catalog.get('suppressed_sources', []))
-    after = set(catalog.get('suppressed_sources', []))
-    if before - after and before - after != {restored_source}:
-        raise ValueError('new catalog must preserve Reader route suppressions')
-    if catalog.get('suppressed_sources'):
-        pinned_base(store, catalog, {})
+    _preserve_catalog_routes(store, prior_catalog, catalog, restored_source)
     immutable_put(store, ASSETS, catalog_ref["path"], raw)
-    history = {"version": 1, "kind": "reader-reading-promotion", "generation": generation,
-               "parent_generation": parent, "resources": [catalog_ref],
-               "acks": {"hf": False, "pages": False}, "retention_days": 30,
-               "created_at": reader_lifecycle.now_iso()}
-    history_path = f"reader-index/v3/promotions/{generation}.json"
-    try:
-        prior_history = json.loads(store.read_bytes(ASSETS, history_path))
-        if prior_history.get("generation") != generation:
-            raise ValueError("promotion record identity mismatch")
-    except FileNotFoundError:
-        store.put_bytes(ASSETS, history_path, encode(history))
+    _record_promotion(store, generation, parent, catalog_ref)
     if current(store)[0] != pointer:
         raise ValueError("reading pointer changed before promotion")
     if pointer:
-        try:
-            from . import reader_gc_retirement as retirement
-        except ImportError:
-            import reader_gc_retirement as retirement
-        _, prior = current(store)
-        hint = retirement.record([entry['resource'] for entry in prior['files'].values()],
-                                 [entry['resource'] for entry in catalog['files'].values()],
-                                 generation, 'v3-replacement')
-        if hint:
-            store.put_bytes(ASSETS, hint[0], retirement.encode(hint[1]))
-    if conditional_pointer:
-        # Only page migration opts in: its old pointer must exist and match the
-        # exact bytes read with this ETag, not just a previous Hub GET.
-        if pointer is None:
-            raise ValueError('conditional page promotion requires an existing pointer')
-        observed, etag = store.read_for_update(ASSETS, POINTER)
-        if json.loads(observed) != pointer:
-            raise ValueError('reading pointer changed before conditional promotion')
-        store.put_if_match(ASSETS, POINTER, encode(new_pointer), etag)
-    else:
-        store.put_bytes(ASSETS, POINTER, encode(new_pointer))
+        _record_replacement(store, catalog, generation)
+    _write_pointer(store, pointer, new_pointer, conditional_pointer=conditional_pointer)
     if current(store)[0] != new_pointer:
         raise ValueError("reading pointer verification failed")
     return report
@@ -469,33 +521,34 @@ def withdraw(store, options, expected_parent, *, apply=False):
     pointer, catalog = current(store)
     active = catalog["files"].get(key)
     if active is None:
-        report = {"applied": apply, "unchanged": True}
-    else:
-        if not pointer or pointer["generation"] != expected_parent or active["reading_generation"] != generation:
-            raise ValueError("stale withdrawal generation")
-        actor = os.environ.get("GITHUB_ACTOR", "").strip()
-        if not actor:
-            raise ValueError("authenticated withdrawal actor required")
-        files = {k: entry for k, entry in catalog["files"].items() if k != key}
-        report = commit_catalog(store, {"version": 3, "kind": "reader-reading-catalog", "files": files,
-            **({"suppressed_sources": catalog["suppressed_sources"]} if "suppressed_sources" in catalog else {}),
-            **({"derived_pdf_redirects": catalog["derived_pdf_redirects"]} if "derived_pdf_redirects" in catalog else {}),
-            **({"base_sidecar": catalog["base_sidecar"]} if catalog.get("base_sidecar") else {}),
-            "parent_generation": expected_parent, "withdrawal": {"source_key": key,
-            "reading_generation": generation, "resource": active["resource"], "actor": actor,
-            "reason": "source-conversion-needs-review"}}, pointer, apply=apply)
-    return report
+        return {"applied": apply, "unchanged": True}
+    if not pointer or pointer["generation"] != expected_parent or active["reading_generation"] != generation:
+        raise ValueError("stale withdrawal generation")
+    actor = os.environ.get("GITHUB_ACTOR", "").strip()
+    if not actor:
+        raise ValueError("authenticated withdrawal actor required")
+    files = {k: entry for k, entry in catalog["files"].items() if k != key}
+    return commit_catalog(store, {"version": 3, "kind": "reader-reading-catalog", "files": files,
+        **_catalog_route_fields(catalog),
+        **({"base_sidecar": catalog["base_sidecar"]} if catalog.get("base_sidecar") else {}),
+        "parent_generation": expected_parent, "withdrawal": {"source_key": key,
+        "reading_generation": generation, "resource": active["resource"], "actor": actor,
+        "reason": "source-conversion-needs-review"}}, pointer, apply=apply)
+
+
+def _validate_consumer_receipt(surface, receipt, pointer, catalog):
+    if (not pointer or receipt.get("version") != 1 or receipt.get("surface") != surface
+            or receipt.get("active") is not True or receipt.get("generation") != pointer["generation"]
+            or receipt.get("catalog_sha256") != pointer["catalog"]["sha256"]
+            or receipt.get("files") != len(catalog["files"])):
+        raise ValueError("consumer did not observe current reading generation")
 
 
 def acknowledge(store, surface, receipt, *, apply=False):
     if surface not in {"hf", "pages"}:
         raise ValueError("invalid consumer surface")
     pointer, catalog = current(store)
-    if (not pointer or receipt.get("version") != 1 or receipt.get("surface") != surface
-            or receipt.get("active") is not True or receipt.get("generation") != pointer["generation"]
-            or receipt.get("catalog_sha256") != pointer["catalog"]["sha256"]
-            or receipt.get("files") != len(catalog["files"])):
-        raise ValueError("consumer did not observe current reading generation")
+    _validate_consumer_receipt(surface, receipt, pointer, catalog)
     if not apply:
         return {"generation": pointer["generation"], "surface": surface, "applied": False}
     path = f"reader-index/v3/promotions/{pointer['generation']}.json"
@@ -505,20 +558,64 @@ def acknowledge(store, surface, receipt, *, apply=False):
     updated = copy.deepcopy(history)
     updated["acks"][surface] = True
     updated.setdefault("receipts", {})[surface] = copy.deepcopy(receipt)
-    if apply:
-        assert_writer(store)
-        if receipt.get("projection_verified") is not True or not receipt.get("checked_url"):
-            raise ValueError("consumer acknowledgment requires read-only projection acceptance")
-        if current(store)[0] != pointer:
-            raise ValueError("consumer receipt became stale")
-        store.put_bytes(ASSETS, path, encode(updated))
+    assert_writer(store)
+    if receipt.get("projection_verified") is not True or not receipt.get("checked_url"):
+        raise ValueError("consumer acknowledgment requires read-only projection acceptance")
+    if current(store)[0] != pointer:
+        raise ValueError("consumer receipt became stale")
+    store.put_bytes(ASSETS, path, encode(updated))
     return {"generation": pointer["generation"], "surface": surface, "applied": apply,
             "acks": updated["acks"]}
 
 
+def _fetch_consumer_bytes(client, url, limit):
+    with client.stream("GET", url, headers={"Cache-Control": "no-cache"}) as response:
+        response.raise_for_status()
+        chunks, size = [], 0
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > limit:
+                raise ValueError("consumer acceptance response too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _decode_consumer_sidecar(surface, receipt, raw):
+    if surface == "pages":
+        if (receipt.get("reader_contract") != "pdf-reading-v3-v1"
+                or hashlib.sha256(raw).hexdigest() != receipt.get("sidecar_sha256")):
+            raise ValueError("Pages deployment receipt/projection mismatch")
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            expanded = stream.read(64 * 1024 * 1024 + 1)
+        if len(expanded) > 64 * 1024 * 1024:
+            raise ValueError("consumer sidecar expands beyond limit")
+        sidecar = json.loads(expanded)
+    else:
+        sidecar = json.loads(raw)
+    if sidecar.get("v") != 1 or not isinstance(sidecar.get("f"), dict):
+        raise ValueError("invalid deployed consumer sidecar")
+    return sidecar
+
+
+def _check_pinned_projection(store, catalog, sidecar):
+    projected = project_sidecar(pinned_base(store, catalog, {}), catalog)
+    routing = ("s", "m", "p", "b", "pd", "pdb", "c", "cb", "f", "o", "ob", "om")
+
+    def normalized(entry):
+        # HF's decoder reduces failed entries to {s: 4}; diagnostics are
+        # not routes and must not block an otherwise identical projection.
+        if entry.get('s') == 4:
+            return {'s': 4}
+        return {field: entry[field] for field in routing if field in entry}
+
+    expected = {key: normalized(entry) for key, entry in projected["f"].items()}
+    actual = {key: normalized(entry) for key, entry in sidecar["f"].items()}
+    if expected != actual:
+        raise ValueError("deployed full-format sidecar differs from pinned generation")
+
+
 def observe_consumer(store, surface, client, *, absent_source=None):
     """Read deployed status AND projection; a successful upload is not a receipt."""
-    import gzip
     pointer, catalog = current(store)
     if not pointer:
         raise ValueError("no v3 generation to accept")
@@ -533,46 +630,13 @@ def observe_consumer(store, surface, client, *, absent_source=None):
     if surface not in endpoints:
         raise ValueError("invalid consumer surface")
     status_url, sidecar_url = endpoints[surface]
-    def fetch(url, limit):
-        with client.stream("GET", url, headers={"Cache-Control": "no-cache"}) as response:
-            response.raise_for_status()
-            chunks, size = [], 0
-            for chunk in response.iter_bytes():
-                size += len(chunk)
-                if size > limit:
-                    raise ValueError("consumer acceptance response too large")
-                chunks.append(chunk)
-            return b"".join(chunks)
-    receipt = json.loads(fetch(status_url, 1024 * 1024))
-    raw = fetch(sidecar_url, 64 * 1024 * 1024)
-    if surface == "pages":
-        if (receipt.get("reader_contract") != "pdf-reading-v3-v1"
-                or hashlib.sha256(raw).hexdigest() != receipt.get("sidecar_sha256")):
-            raise ValueError("Pages deployment receipt/projection mismatch")
-        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-            expanded = stream.read(64 * 1024 * 1024 + 1)
-        if len(expanded) > 64 * 1024 * 1024:
-            raise ValueError("consumer sidecar expands beyond limit")
-        sidecar = json.loads(expanded)
-    else:
-        sidecar = json.loads(raw)
-    if sidecar.get("v") != 1 or not isinstance(sidecar.get("f"), dict):
-        raise ValueError("invalid deployed consumer sidecar")
+    receipt = json.loads(_fetch_consumer_bytes(client, status_url, 1024 * 1024))
+    raw = _fetch_consumer_bytes(client, sidecar_url, 64 * 1024 * 1024)
+    sidecar = _decode_consumer_sidecar(surface, receipt, raw)
     if absent_source is not None and absent_source in sidecar['f']:
         raise ValueError("deployed consumer still exposes withdrawn route")
     if catalog.get("base_sidecar"):
-        projected = project_sidecar(pinned_base(store, catalog, {}), catalog)
-        routing = ("s", "m", "p", "b", "pd", "pdb", "c", "cb", "f", "o", "ob", "om")
-        def normalized(entry):
-            # HF's decoder reduces failed entries to {s: 4}; diagnostics are
-            # not routes and must not block an otherwise identical projection.
-            if entry.get('s') == 4:
-                return {'s': 4}
-            return {field: entry[field] for field in routing if field in entry}
-        expected = {key: normalized(entry) for key, entry in projected["f"].items()}
-        actual = {key: normalized(entry) for key, entry in sidecar["f"].items()}
-        if expected != actual:
-            raise ValueError("deployed full-format sidecar differs from pinned generation")
+        _check_pinned_projection(store, catalog, sidecar)
     for key, entry in catalog["files"].items():
         expected = {"s": 2, "m": "p", "p": entry["resource"]["path"], "b": shared.PDF_PAGES_BUCKET}
         if sidecar["f"].get(key) != expected:
@@ -640,6 +704,29 @@ def record_legacy_acknowledgments(store, *, apply=False):
     return {**payload, "applied": apply}
 
 
+def _legacy_receipt_stale(receipt, entry, identity, digest):
+    return (receipt.get("version") != 1 or receipt.get("kind") != "reader-gc-acknowledgments"
+            or entry.get("generation") != identity["current"]
+            or entry.get("sidecar_sha256") != identity["bound_sidecar_sha256"]
+            or entry.get("catalog_sha256") != digest)
+
+
+def _write_compacted_catalog(store, path, encoded, receipt, digest, entry, wire):
+    assert_writer(store)
+    if json.loads(store.read_bytes(ASSETS, ACKNOWLEDGMENTS)) != receipt:
+        raise ValueError('acknowledgment changed during compaction')
+    if store.digest(ASSETS, path) != digest:
+        raise ValueError("catalog changed during compaction")
+    if hashlib.sha256(store.read_bytes(
+            ASSETS, "reader-index/reader_assets.json.gz")).hexdigest() != entry.get("projection_sha256"):
+        # A newer sidecar may already reference objects that only older
+        # generations list; never retire those references mid-publication.
+        raise ValueError("canonical sidecar changed during compaction")
+    store.put_bytes(ASSETS, path, encoded)
+    if store.digest(ASSETS, path) != wire:
+        raise ValueError("compacted catalog readback mismatch")
+
+
 def compact_legacy_catalog(store, *, apply=False, grace_days=0):
     """Shrink the base catalog once both deployments are proven on its current generation.
 
@@ -663,14 +750,11 @@ def compact_legacy_catalog(store, *, apply=False, grace_days=0):
         receipt = json.loads(store.read_bytes(ASSETS, ACKNOWLEDGMENTS))
     except FileNotFoundError:
         return {**report, "reason": "no-acknowledgment-receipt"}
-    current = receipt.get("current") or {}
-    if (receipt.get("version") != 1 or receipt.get("kind") != "reader-gc-acknowledgments"
-            or current.get("generation") != identity["current"]
-            or current.get("sidecar_sha256") != identity["bound_sidecar_sha256"]
-            or current.get("catalog_sha256") != digest):
+    entry = receipt.get("current") or {}
+    if _legacy_receipt_stale(receipt, entry, identity, digest):
         return {**report, "reason": "stale-acknowledgment-receipt"}
     if hashlib.sha256(store.read_bytes(
-            ASSETS, "reader-index/reader_assets.json.gz")).hexdigest() != current.get("projection_sha256"):
+            ASSETS, "reader-index/reader_assets.json.gz")).hexdigest() != entry.get("projection_sha256"):
         # A newer sidecar may reference objects that only older generations
         # list; the receipt no longer describes what is deployed.
         return {**report, "reason": "stale-acknowledgment-receipt"}
@@ -690,21 +774,20 @@ def compact_legacy_catalog(store, *, apply=False, grace_days=0):
     wire = hashlib.sha256(encoded).hexdigest()
     report.update(planned_digest=wire, planned_bytes=len(encoded))
     if apply:
-        assert_writer(store)
-        if json.loads(store.read_bytes(ASSETS, ACKNOWLEDGMENTS)) != receipt:
-            raise ValueError('acknowledgment changed during compaction')
-        if store.digest(ASSETS, path) != digest:
-            raise ValueError("catalog changed during compaction")
-        if hashlib.sha256(store.read_bytes(
-                ASSETS, "reader-index/reader_assets.json.gz")).hexdigest() != current.get("projection_sha256"):
-            # A newer sidecar may already reference objects that only older
-            # generations list; never retire those references mid-publication.
-            raise ValueError("canonical sidecar changed during compaction")
-        store.put_bytes(ASSETS, path, encoded)
-        if store.digest(ASSETS, path) != wire:
-            raise ValueError("compacted catalog readback mismatch")
+        _write_compacted_catalog(store, path, encoded, receipt, digest, entry, wire)
         report.update(applied=True, catalog_written=True, after_digest=wire, after_bytes=len(encoded))
     return report
+
+
+def _acknowledge_generation(store, surface, client, expected, check_pointer, *, apply):
+    receipt = observe_consumer(store, surface, client)
+    if receipt.get("generation") != expected:
+        raise ValueError("unexpected consumer generation")
+    check_pointer()
+    result = acknowledge(store, surface, receipt, apply=apply)
+    if result.get("generation") != expected:
+        raise ValueError("unexpected acknowledged generation")
+    return result
 
 
 def acknowledge_all(store, client, *, apply=False, timeout_seconds=1200,
@@ -736,14 +819,8 @@ def acknowledge_all(store, client, *, apply=False, timeout_seconds=1200,
         for surface in sorted(pending):
             check_pointer()
             try:
-                receipt = observe_consumer(store, surface, client)
-                if receipt.get("generation") != expected_generation:
-                    raise ValueError("unexpected consumer generation")
-                check_pointer()
-                result = acknowledge(store, surface, receipt, apply=apply)
-                if result.get("generation") != expected_generation:
-                    raise ValueError("unexpected acknowledged generation")
-                report["consumers"][surface] = result
+                report["consumers"][surface] = _acknowledge_generation(
+                    store, surface, client, expected_generation, check_pointer, apply=apply)
                 pending.remove(surface)
                 errors.pop(surface, None)
             except (ValueError, httpx.HTTPError) as error:
@@ -829,12 +906,460 @@ class CentralHubStore(HubBucketStore):
 
 
 
+def _publish_generation_command(store, args, parser):
+    if not args.apply or args.expected_parent == 'none':
+        parser.error('publish-generation requires --apply and --expected-parent')
+    assert_writer(store)
+    pointer, _ = current(store)
+    if not pointer or pointer['generation'] != text.sha(args.expected_parent):
+        raise ValueError('v3 generation changed before republication')
+    return {'applied': True, 'generation': pointer['generation'], 'objects_deleted': False}
+
+
+def _verify_generation_command(store, args, parser):
+    import httpx
+    if args.expected_parent == 'none':
+        parser.error('verify-generation requires --expected-parent')
+    expected = text.sha(args.expected_parent)
+    if not 0 <= args.wait_seconds <= 1200:
+        parser.error('--wait-seconds must be between 0 and 1200')
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        report = verify_generation(store, client, expected, timeout_seconds=args.wait_seconds)
+    return report
+
+
+def _check_page_window_command(store, args, _parser):
+    try:
+        from . import reader_page_migrate as migrate
+    except ImportError:
+        import reader_page_migrate as migrate
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or options.get('external_writers_stopped') is not True:
+        raise ValueError('page publication requires external-writer confirmation')
+    os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
+    migrate.require_writer_window(store)
+    return {'github_producers_drained': True, 'external_bucket_credentials_verified': False}
+
+
+def _resume_derived_command(store, args, _parser):
+    try:
+        from . import reader_page_migrate as migrate
+    except ImportError:
+        import reader_page_migrate as migrate
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    if (not args.apply or not isinstance(options, dict)
+            or set(options) != {'transaction_id', 'external_writers_stopped'}
+            or options['external_writers_stopped'] is not True):
+        raise ValueError('resume-derived requires an exact transaction and external-writer confirmation')
+    os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
+    migrate.require_writer_window(store)
+    try:
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        from reader_page_cas import ConditionalPageStore
+    store = ConditionalPageStore(store)
+    store.preflight()
+    return migrate.resume(store, HfApi(token=os.environ.get('HF_TOKEN')), options['transaction_id'])
+
+
+def _redirect_derived_command(store, args, _parser):
+    try:
+        from . import reader_page_atomic as redirect
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_page_atomic as redirect
+        from reader_page_cas import ConditionalPageStore
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    expected = {'index_sha256', 'sidecar_sha256', 'v3_generation'}
+    if not isinstance(options, dict) or set(options) != expected:
+        raise ValueError('redirect-derived requires exact index, sidecar and v3 identities')
+    if args.apply:
+        assert_writer(store)
+        store = ConditionalPageStore(store)
+        store.preflight()
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    plan = redirect.prepare(store, api, expected_index=options['index_sha256'],
+                            expected_sidecar=options['sidecar_sha256'], expected_v3=options['v3_generation'])
+    return redirect.apply(store, api, plan) if args.apply else redirect.report(plan, applied=False)
+
+
+def _finalize_derived_redirects_command(store, args, _parser):
+    try:
+        from . import reader_page_redirect_retirement as finalize
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_page_redirect_retirement as finalize
+        from reader_page_cas import ConditionalPageStore
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    identities = {'index_sha256', 'sidecar_sha256', 'catalog_sha256', 'v3_generation'}
+    if not isinstance(options, dict) or set(options) != identities:
+        raise ValueError('finalize-derived-redirects requires exact canonical and v3 identities')
+    if args.apply:
+        assert_writer(store)
+        store = ConditionalPageStore(store)
+        store.preflight()
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    plan = finalize.prepare(store, api, expected_index=options['index_sha256'],
+                            expected_sidecar=options['sidecar_sha256'],
+                            expected_catalog=options['catalog_sha256'],
+                            expected_generation=options['v3_generation'])
+    return finalize.apply(store, api, plan) if args.apply else finalize.report(plan, applied=False)
+
+
+def _replace_derived_history_command(store, args, _parser):
+    import httpx
+    try:
+        from . import reader_page_history_publish as history
+        from .reader_page_history_store import ConditionalPageHistoryStore
+    except ImportError:
+        import reader_page_history_publish as history
+        from reader_page_history_store import ConditionalPageHistoryStore
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or set(options) != {'mapping', 'v3_generation'}:
+        raise ValueError('replace-derived-history requires exact mapping and current v3 identity')
+    generation = options['v3_generation']
+
+    def observe_history_consumers(target_store, expected):
+        with httpx.Client(timeout=60, follow_redirects=True) as client:
+            receipts = {surface: observe_consumer(target_store, surface, client)
+                        for surface in ('hf', 'pages')}
+        if any(receipt.get('generation') != expected for receipt in receipts.values()):
+            raise ValueError('history replacement consumer generation changed')
+        return receipts
+
+    if args.apply:
+        assert_writer(store)
+        store = ConditionalPageHistoryStore(store)
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    plan = history.prepare(store, options['mapping'], api=api,
+                           current_ack_verified_generation=generation,
+                           observe_consumers=observe_history_consumers)
+    if args.apply:
+        return history.apply(store, plan, api=api, current_ack_verified_generation=generation,
+                             observe_consumers=observe_history_consumers)
+    return {'kind': 'reader-derived-pdf-history-preview', 'applied': False,
+            'generation': generation,
+            'replacement_count': len(plan['replacement_plan']['replacements']),
+            'before_sha256': hashlib.sha256(plan['before']).hexdigest() if plan['before'] else None,
+            'after_sha256': hashlib.sha256(plan['after']).hexdigest(),
+            'deletion_authorized': False}
+
+
+def _refresh_reader_consumers_command(store, args, _parser):
+    import httpx
+    try:
+        from . import reader_page_consumer_refresh as refresh
+        from .reader_page_consumer_store import ConditionalConsumerStore
+    except ImportError:
+        import reader_page_consumer_refresh as refresh
+        from reader_page_consumer_store import ConditionalConsumerStore
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or set(options) != {'v3_generation', 'old_root_sha256'}:
+        raise ValueError('refresh-reader-consumers requires exact current generation and old root digest')
+    if args.apply:
+        assert_writer(store)
+        store = ConditionalConsumerStore(store)
+    with httpx.Client(timeout=120, follow_redirects=True) as client:
+        plan = refresh.prepare(store, client, current_generation=options['v3_generation'],
+                               old_root_sha256=options['old_root_sha256'])
+        if args.apply:
+            report = refresh.apply(store, plan, client, current_generation=options['v3_generation'],
+                                   old_root_sha256=options['old_root_sha256'])
+        else:
+            report = {'kind': 'reader-page-consumer-refresh-preview', 'applied': False,
+                      'current_generation': options['v3_generation'],
+                      'before_sha256': hashlib.sha256(plan['before']).hexdigest(),
+                      'after_sha256': hashlib.sha256(plan['after']).hexdigest(),
+                      'deletion_authorized': False}
+    return report
+
+
+def _reconcile_derived_index_command(store, args, _parser):
+    try:
+        from . import reader_page_reconcile as reconcile
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_page_reconcile as reconcile
+        from reader_page_cas import ConditionalPageStore
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    if not isinstance(options, dict) or set(options) != {'index_sha256', 'v3_generation'}:
+        raise ValueError('reconcile-derived-index requires exact PDF index and v3 identities')
+    if args.apply:
+        assert_writer(store)
+        store = ConditionalPageStore(store)
+        store.preflight()
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    plan = reconcile.prepare(store, api, expected_index=options['index_sha256'],
+                             expected_generation=options['v3_generation'])
+    return reconcile.apply(store, api, plan) if args.apply else reconcile.result(plan, applied=False)
+
+
+def _declared_transaction_options(args, identities, *, identities_error, resume_error):
+    options = json.loads(args.resource_json or '{}')
+    declared = 'owner_declared_single_writer'
+    keys = set(options) if isinstance(options, dict) else set()
+    resuming = keys == {'transaction_id', declared}
+    if not (keys == identities or keys == identities | {declared} or resuming):
+        raise ValueError(identities_error)
+    if (args.apply or resuming) and options.get(declared) is not True:
+        raise ValueError('writing requires the owner declaration owner_declared_single_writer=true')
+    if resuming and not args.apply:
+        raise ValueError(resume_error)
+    return options, resuming
+
+
+def _declared_writer_store(store, conditional_store):
+    os.environ['READER_OWNER_DECLARED_SINGLE_WRITER'] = 'true'
+    assert_writer(store)
+    store = conditional_store(store)
+    store.preflight()
+    return store
+
+
+def _reconcile_sidecar_command(store, args, _parser):
+    try:
+        from . import reader_sidecar_reconcile as sidecar
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_sidecar_reconcile as sidecar
+        from reader_page_cas import ConditionalPageStore
+    from huggingface_hub import HfApi
+    options, resuming = _declared_transaction_options(
+        args, {'index_sha256', 'sidecar_sha256', 'catalog_sha256', 'v3_generation'},
+        identities_error='reconcile-sidecar requires exact root identities, or a transaction_id to resume',
+        resume_error='resuming a sidecar transaction requires --apply')
+    if args.apply:
+        store = _declared_writer_store(store, ConditionalPageStore)
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    if resuming:
+        report = sidecar.resume(store, api, options['transaction_id'])
+    else:
+        value = sidecar.prepare(store, api, expected_index=options['index_sha256'],
+                                expected_sidecar=options['sidecar_sha256'],
+                                expected_catalog=options['catalog_sha256'],
+                                expected_generation=options['v3_generation'])
+        report = sidecar.apply(store, api, value) if args.apply else sidecar.preview(value)
+    if args.apply:
+        report = {**report, 'owner_declared_single_writer': True, 'external_credentials_verified': False}
+    return report
+
+
+def _compact_legacy_history_command(store, args, _parser):
+    try:
+        from . import reader_legacy_compact as legacy_compact
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_legacy_compact as legacy_compact
+        from reader_page_cas import ConditionalPageStore
+    options, resuming = _declared_transaction_options(
+        args, {'v3_generation', 'catalog_sha256'},
+        identities_error='compact-legacy-history requires exact v3 and catalog identities, or a transaction_id to resume',
+        resume_error='resuming a legacy compaction requires --apply')
+    if args.apply:
+        store = _declared_writer_store(store, ConditionalPageStore)
+    if resuming:
+        report = legacy_compact.resume(store, options['transaction_id'])
+    else:
+        value = legacy_compact.prepare(store, expected_generation=options['v3_generation'],
+                                       expected_catalog=options['catalog_sha256'])
+        report = legacy_compact.apply(store, value) if args.apply else legacy_compact.preview(value)
+    if args.apply:
+        report = {**report, 'owner_declared_single_writer': True, 'external_credentials_verified': False}
+    return report
+
+
+def _validate_migration_options(options, apply):
+    identities = {'index_sha256', 'sidecar_sha256', 'v3_generation'}
+    keys = set(options) if isinstance(options, dict) else set()
+    if apply:
+        valid = keys == identities | {'external_writers_stopped'} and options['external_writers_stopped'] is True
+    else:
+        valid = keys == identities or (keys == identities | {'check_s3'} and options['check_s3'] is True)
+    if not valid:
+        raise ValueError('migrate-derived requires exact root identities, optional check_s3=true for preview, and external-writer confirmation for apply')
+
+
+def _migrate_derived_command(store, args, _parser):
+    try:
+        from . import reader_page_migrate as migrate
+    except ImportError:
+        import reader_page_migrate as migrate
+    from huggingface_hub import HfApi
+    options = json.loads(args.resource_json or '{}')
+    _validate_migration_options(options, args.apply)
+    if args.apply:
+        os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
+        migrate.require_writer_window(store)
+    if args.apply or options.get('check_s3') is True:
+        try:
+            from .reader_page_cas import ConditionalPageStore
+        except ImportError:
+            from reader_page_cas import ConditionalPageStore
+        store = ConditionalPageStore(store)
+        store.preflight()
+    api = HfApi(token=os.environ.get('HF_TOKEN'))
+    plan = migrate.prepare(store, api, expected_index=options['index_sha256'],
+                           expected_sidecar=options['sidecar_sha256'], expected_v3=options['v3_generation'])
+    if args.apply:
+        return migrate.apply(store, api, plan)
+    return {'applied': False, 'migrated_entries': len(plan['audit']['planned']),
+            'changed_routes': plan['changed_routes'], 'base_generation': plan['generation'],
+            'previous_v3_generation': plan['pointer']['generation'], 'objects_deleted': False,
+            'unindexed_legacy_pdfs': len(plan['audit']['unindexed_legacy_pdfs']),
+            'unclassified_object_pdfs': len(plan['audit']['unclassified_object_pdfs']),
+            **({'s3_roots_verified': True} if options.get('check_s3') is True else {})}
+
+
+def _refresh_redirected_base(store, *, apply, **route_options):
+    try:
+        from . import reader_page_refresh as refresh
+        from .reader_page_cas import ConditionalPageStore
+    except ImportError:
+        import reader_page_refresh as refresh
+        from reader_page_cas import ConditionalPageStore
+    from huggingface_hub import HfApi
+    if apply:
+        assert_writer(store)
+        store = ConditionalPageStore(store)
+        store.preflight()
+    return refresh.run(store, HfApi(token=os.environ.get('HF_TOKEN')), **route_options, apply=apply)
+
+
+def _route_command(store, args, parser):
+    try:
+        from .reader_route_control import change, verify_consumers
+    except ImportError:
+        from reader_route_control import change, verify_consumers
+    options = json.loads(args.resource_json or '{}')
+    if args.expected_parent == 'none':
+        parser.error('route operation requires --expected-parent')
+    expected = text.sha(args.expected_parent)
+    if args.command == 'verify-route':
+        if not 0 <= args.wait_seconds <= 1200:
+            parser.error('--wait-seconds must be between 0 and 1200')
+        import httpx
+        with httpx.Client(timeout=30, follow_redirects=True) as client:
+            report = verify_consumers(store, client, options, expected, timeout_seconds=args.wait_seconds,
+                                     action='remove' if args.route_action == 'remove-route' else 'restore')
+        return report
+    _, catalog = current(store)
+    action = 'remove' if args.command == 'remove-route' else 'restore'
+    if catalog.get('derived_pdf_redirects'):
+        return _refresh_redirected_base(store, expected_parent=expected, action=action,
+                                        options=options, apply=args.apply)
+    return change(store, options, expected, action=action, apply=args.apply)
+
+
+def _reset_documents_command(store, args, _parser):
+    try:
+        from .reader_document_reset import withdraw as reset_documents, DocumentProducerFence
+    except ImportError:
+        from reader_document_reset import withdraw as reset_documents, DocumentProducerFence
+    if args.apply:
+        store.assert_serialized_writer(PROTOCOL)
+        DocumentProducerFence().check()
+    return reset_documents(store, json.loads(args.resource_json or '{}'), apply=args.apply)
+
+
+def _unify_command(store, args, _parser):
+    _, catalog = current(store)
+    if catalog.get('derived_pdf_redirects'):
+        return _refresh_redirected_base(store, apply=args.apply)
+    return unify(store, apply=args.apply)
+
+
+def _withdraw_command(store, args, _parser):
+    return withdraw(store, json.loads(args.resource_json or "{}"),
+                    None if args.expected_parent == "none" else text.sha(args.expected_parent), apply=args.apply)
+
+
+def _retire_command(store, args, _parser):
+    try:
+        from .reader_v3_retirement import run
+    except ImportError:
+        from reader_v3_retirement import run
+    return run(store, apply=args.apply)
+
+
+def _ack_all_command(store, args, _parser):
+    import httpx
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        report = acknowledge_all(
+            store, client, apply=args.apply,
+            expected_generation=None if args.expected_parent == "none" else text.sha(args.expected_parent))
+    return report
+
+
+def _acknowledge_legacy_command(store, args, _parser):
+    return record_legacy_acknowledgments(store, apply=args.apply)
+
+
+def _compact_legacy_command(store, args, _parser):
+    return compact_legacy_catalog(store, apply=args.apply)
+
+
+def _ack_command(store, args, parser):
+    if not args.surface:
+        parser.error("ack requires --surface")
+    import httpx
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        receipt = observe_consumer(store, args.surface, client)
+    return acknowledge(store, args.surface, receipt, apply=args.apply)
+
+
+def _inspect_command(store, _args, _parser):
+    pointer, catalog = current(store)
+    return {"pointer": pointer, "files": len(catalog["files"])}
+
+
+def _project_command(store, _args, _parser):
+    try:
+        from .reader_bucket import read_bytes
+    except ImportError:
+        from reader_bucket import read_bytes
+    import gzip
+    pointer, catalog = current(store)
+    base = json.loads(gzip.decompress(read_bytes("reader-index/reader_assets.json.gz", os.environ.get("HF_TOKEN"))))
+    return project_sidecar(base, catalog) if pointer else base
+
+
+_COMMANDS = {
+    'withdraw': _withdraw_command,
+    'ack': _ack_command,
+    'ack-all': _ack_all_command,
+    'acknowledge-legacy': _acknowledge_legacy_command,
+    'compact-legacy': _compact_legacy_command,
+    'inspect': _inspect_command,
+    'project': _project_command,
+    'retire': _retire_command,
+    'unify': _unify_command,
+    'reset-documents': _reset_documents_command,
+    'remove-route': _route_command,
+    'restore-route': _route_command,
+    'verify-route': _route_command,
+    'migrate-derived': _migrate_derived_command,
+    'resume-derived': _resume_derived_command,
+    'redirect-derived': _redirect_derived_command,
+    'finalize-derived-redirects': _finalize_derived_redirects_command,
+    'replace-derived-history': _replace_derived_history_command,
+    'refresh-reader-consumers': _refresh_reader_consumers_command,
+    'reconcile-derived-index': _reconcile_derived_index_command,
+    'reconcile-sidecar': _reconcile_sidecar_command,
+    'compact-legacy-history': _compact_legacy_history_command,
+    'publish-generation': _publish_generation_command,
+    'verify-generation': _verify_generation_command,
+    'check-page-window': _check_page_window_command,
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("withdraw", "ack", "ack-all", "acknowledge-legacy",
-                                            "compact-legacy", "inspect", "project", "retire",
-                                            "unify", "reset-documents", "remove-route", "restore-route", "verify-route",
-                                            "migrate-derived", "resume-derived", "redirect-derived", "finalize-derived-redirects", "replace-derived-history", "refresh-reader-consumers", "reconcile-derived-index", "reconcile-sidecar", "compact-legacy-history", "publish-generation", "verify-generation", "check-page-window"))
+    parser.add_argument("command", choices=_COMMANDS)
     parser.add_argument("--resource-json")
     parser.add_argument("--expected-parent", default="none")
     parser.add_argument("--apply", action="store_true")
@@ -844,381 +1369,7 @@ def main():
     parser.add_argument("--wait-seconds", type=int, default=0, help="maximum time to wait for route propagation")
     args = parser.parse_args()
     store = CentralHubStore()
-    if args.command == 'publish-generation':
-        if not args.apply or args.expected_parent == 'none':
-            parser.error('publish-generation requires --apply and --expected-parent')
-        assert_writer(store)
-        pointer, _ = current(store)
-        if not pointer or pointer['generation'] != text.sha(args.expected_parent):
-            raise ValueError('v3 generation changed before republication')
-        report = {'applied': True, 'generation': pointer['generation'], 'objects_deleted': False}
-    elif args.command == 'verify-generation':
-        import httpx
-        if args.expected_parent == 'none':
-            parser.error('verify-generation requires --expected-parent')
-        expected = text.sha(args.expected_parent)
-        if not 0 <= args.wait_seconds <= 1200:
-            parser.error('--wait-seconds must be between 0 and 1200')
-        with httpx.Client(timeout=30, follow_redirects=True) as client:
-            report = verify_generation(store, client, expected, timeout_seconds=args.wait_seconds)
-    elif args.command == 'check-page-window':
-        try:
-            from . import reader_page_migrate as migrate
-        except ImportError:
-            import reader_page_migrate as migrate
-        options = json.loads(args.resource_json or '{}')
-        if not isinstance(options, dict) or options.get('external_writers_stopped') is not True:
-            raise ValueError('page publication requires external-writer confirmation')
-        os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
-        migrate.require_writer_window(store)
-        report = {'github_producers_drained': True, 'external_bucket_credentials_verified': False}
-    elif args.command == 'resume-derived':
-        try:
-            from . import reader_page_migrate as migrate
-        except ImportError:
-            import reader_page_migrate as migrate
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        if (not args.apply or not isinstance(options, dict)
-                or set(options) != {'transaction_id', 'external_writers_stopped'}
-                or options['external_writers_stopped'] is not True):
-            raise ValueError('resume-derived requires an exact transaction and external-writer confirmation')
-        os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
-        migrate.require_writer_window(store)
-        try:
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            from reader_page_cas import ConditionalPageStore
-        store = ConditionalPageStore(store)
-        store.preflight()
-        report = migrate.resume(store, HfApi(token=os.environ.get('HF_TOKEN')), options['transaction_id'])
-    elif args.command == 'redirect-derived':
-        try:
-            from . import reader_page_atomic as redirect
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            import reader_page_atomic as redirect
-            from reader_page_cas import ConditionalPageStore
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        expected = {'index_sha256', 'sidecar_sha256', 'v3_generation'}
-        if not isinstance(options, dict) or set(options) != expected:
-            raise ValueError('redirect-derived requires exact index, sidecar and v3 identities')
-        if args.apply:
-            assert_writer(store)
-            store = ConditionalPageStore(store)
-            store.preflight()
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        plan = redirect.prepare(store, api, expected_index=options['index_sha256'],
-                                expected_sidecar=options['sidecar_sha256'], expected_v3=options['v3_generation'])
-        report = redirect.apply(store, api, plan) if args.apply else redirect.report(plan, applied=False)
-    elif args.command == 'finalize-derived-redirects':
-        try:
-            from . import reader_page_redirect_retirement as finalize
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            import reader_page_redirect_retirement as finalize
-            from reader_page_cas import ConditionalPageStore
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        identities = {'index_sha256', 'sidecar_sha256', 'catalog_sha256', 'v3_generation'}
-        if not isinstance(options, dict) or set(options) != identities:
-            raise ValueError('finalize-derived-redirects requires exact canonical and v3 identities')
-        if args.apply:
-            assert_writer(store)
-            store = ConditionalPageStore(store)
-            store.preflight()
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        plan = finalize.prepare(store, api, expected_index=options['index_sha256'],
-                                expected_sidecar=options['sidecar_sha256'],
-                                expected_catalog=options['catalog_sha256'],
-                                expected_generation=options['v3_generation'])
-        report = finalize.apply(store, api, plan) if args.apply else finalize.report(plan, applied=False)
-    elif args.command == 'replace-derived-history':
-        import httpx
-        try:
-            from . import reader_page_history_publish as history
-            from .reader_page_history_store import ConditionalPageHistoryStore
-        except ImportError:
-            import reader_page_history_publish as history
-            from reader_page_history_store import ConditionalPageHistoryStore
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        if not isinstance(options, dict) or set(options) != {'mapping', 'v3_generation'}:
-            raise ValueError('replace-derived-history requires exact mapping and current v3 identity')
-        generation = options['v3_generation']
-        def observe_history_consumers(target_store, expected):
-            with httpx.Client(timeout=60, follow_redirects=True) as client:
-                receipts = {surface: observe_consumer(target_store, surface, client)
-                            for surface in ('hf', 'pages')}
-            if any(receipt.get('generation') != expected for receipt in receipts.values()):
-                raise ValueError('history replacement consumer generation changed')
-            return receipts
-        if args.apply:
-            assert_writer(store)
-            store = ConditionalPageHistoryStore(store)
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        plan = history.prepare(store, options['mapping'], api=api,
-                               current_ack_verified_generation=generation,
-                               observe_consumers=observe_history_consumers)
-        if args.apply:
-            report = history.apply(store, plan, api=api,
-                                   current_ack_verified_generation=generation,
-                                   observe_consumers=observe_history_consumers)
-        else:
-            report = {'kind': 'reader-derived-pdf-history-preview', 'applied': False,
-                      'generation': generation,
-                      'replacement_count': len(plan['replacement_plan']['replacements']),
-                      'before_sha256': hashlib.sha256(plan['before']).hexdigest() if plan['before'] else None,
-                      'after_sha256': hashlib.sha256(plan['after']).hexdigest(),
-                      'deletion_authorized': False}
-    elif args.command == 'refresh-reader-consumers':
-        import httpx
-        try:
-            from . import reader_page_consumer_refresh as refresh
-            from .reader_page_consumer_store import ConditionalConsumerStore
-        except ImportError:
-            import reader_page_consumer_refresh as refresh
-            from reader_page_consumer_store import ConditionalConsumerStore
-        options = json.loads(args.resource_json or '{}')
-        if not isinstance(options, dict) or set(options) != {'v3_generation', 'old_root_sha256'}:
-            raise ValueError('refresh-reader-consumers requires exact current generation and old root digest')
-        if args.apply:
-            assert_writer(store)
-            store = ConditionalConsumerStore(store)
-        with httpx.Client(timeout=120, follow_redirects=True) as client:
-            plan = refresh.prepare(store, client, current_generation=options['v3_generation'],
-                                   old_root_sha256=options['old_root_sha256'])
-            if args.apply:
-                report = refresh.apply(store, plan, client, current_generation=options['v3_generation'],
-                                       old_root_sha256=options['old_root_sha256'])
-            else:
-                report = {'kind': 'reader-page-consumer-refresh-preview', 'applied': False,
-                          'current_generation': options['v3_generation'],
-                          'before_sha256': hashlib.sha256(plan['before']).hexdigest(),
-                          'after_sha256': hashlib.sha256(plan['after']).hexdigest(),
-                          'deletion_authorized': False}
-    elif args.command == 'reconcile-derived-index':
-        try:
-            from . import reader_page_reconcile as reconcile
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            import reader_page_reconcile as reconcile
-            from reader_page_cas import ConditionalPageStore
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        if not isinstance(options, dict) or set(options) != {'index_sha256', 'v3_generation'}:
-            raise ValueError('reconcile-derived-index requires exact PDF index and v3 identities')
-        if args.apply:
-            assert_writer(store)
-            store = ConditionalPageStore(store)
-            store.preflight()
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        plan = reconcile.prepare(store, api, expected_index=options['index_sha256'],
-                                 expected_generation=options['v3_generation'])
-        report = reconcile.apply(store, api, plan) if args.apply else reconcile.result(plan, applied=False)
-    elif args.command == 'reconcile-sidecar':
-        try:
-            from . import reader_sidecar_reconcile as sidecar
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            import reader_sidecar_reconcile as sidecar
-            from reader_page_cas import ConditionalPageStore
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        identities = {'index_sha256', 'sidecar_sha256', 'catalog_sha256', 'v3_generation'}
-        declared = 'owner_declared_single_writer'
-        keys = set(options) if isinstance(options, dict) else set()
-        resuming = keys == {'transaction_id', declared}
-        if not (keys == identities or keys == identities | {declared} or resuming):
-            raise ValueError('reconcile-sidecar requires exact root identities, or a transaction_id to resume')
-        if (args.apply or resuming) and options.get(declared) is not True:
-            raise ValueError('writing requires the owner declaration owner_declared_single_writer=true')
-        if resuming and not args.apply:
-            raise ValueError('resuming a sidecar transaction requires --apply')
-        if args.apply:
-            os.environ['READER_OWNER_DECLARED_SINGLE_WRITER'] = 'true'
-            assert_writer(store)
-            store = ConditionalPageStore(store)
-            store.preflight()
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        if resuming:
-            report = sidecar.resume(store, api, options['transaction_id'])
-        else:
-            value = sidecar.prepare(store, api, expected_index=options['index_sha256'],
-                                    expected_sidecar=options['sidecar_sha256'],
-                                    expected_catalog=options['catalog_sha256'],
-                                    expected_generation=options['v3_generation'])
-            report = sidecar.apply(store, api, value) if args.apply else sidecar.preview(value)
-        if args.apply:
-            report = {**report, 'owner_declared_single_writer': True, 'external_credentials_verified': False}
-    elif args.command == 'compact-legacy-history':
-        try:
-            from . import reader_legacy_compact as legacy_compact
-            from .reader_page_cas import ConditionalPageStore
-        except ImportError:
-            import reader_legacy_compact as legacy_compact
-            from reader_page_cas import ConditionalPageStore
-        options = json.loads(args.resource_json or '{}')
-        identities = {'v3_generation', 'catalog_sha256'}
-        declared = 'owner_declared_single_writer'
-        keys = set(options) if isinstance(options, dict) else set()
-        resuming = keys == {'transaction_id', declared}
-        if not (keys == identities or keys == identities | {declared} or resuming):
-            raise ValueError('compact-legacy-history requires exact v3 and catalog identities, or a transaction_id to resume')
-        if (args.apply or resuming) and options.get(declared) is not True:
-            raise ValueError('writing requires the owner declaration owner_declared_single_writer=true')
-        if resuming and not args.apply:
-            raise ValueError('resuming a legacy compaction requires --apply')
-        if args.apply:
-            os.environ['READER_OWNER_DECLARED_SINGLE_WRITER'] = 'true'
-            assert_writer(store)
-            store = ConditionalPageStore(store)
-            store.preflight()
-        if resuming:
-            report = legacy_compact.resume(store, options['transaction_id'])
-        else:
-            value = legacy_compact.prepare(store, expected_generation=options['v3_generation'],
-                                           expected_catalog=options['catalog_sha256'])
-            report = legacy_compact.apply(store, value) if args.apply else legacy_compact.preview(value)
-        if args.apply:
-            report = {**report, 'owner_declared_single_writer': True, 'external_credentials_verified': False}
-    elif args.command == 'migrate-derived':
-        try:
-            from . import reader_page_migrate as migrate
-        except ImportError:
-            import reader_page_migrate as migrate
-        from huggingface_hub import HfApi
-        options = json.loads(args.resource_json or '{}')
-        expected = {'index_sha256', 'sidecar_sha256', 'v3_generation'}
-        if args.apply:
-            expected.add('external_writers_stopped')
-        if (not isinstance(options, dict)
-                or (set(options) != expected and (args.apply or set(options) != expected | {'check_s3'}))
-                or args.apply and options['external_writers_stopped'] is not True
-                or not args.apply and 'check_s3' in options and options['check_s3'] is not True):
-            raise ValueError('migrate-derived requires exact root identities, optional check_s3=true for preview, and external-writer confirmation for apply')
-        if args.apply:
-            os.environ['READER_PAGE_EXTERNAL_WRITERS_STOPPED'] = 'true'
-            migrate.require_writer_window(store)
-        if args.apply or options.get('check_s3') is True:
-            try:
-                from .reader_page_cas import ConditionalPageStore
-            except ImportError:
-                from reader_page_cas import ConditionalPageStore
-            store = ConditionalPageStore(store)
-            store.preflight()
-        api = HfApi(token=os.environ.get('HF_TOKEN'))
-        plan = migrate.prepare(store, api, expected_index=options['index_sha256'],
-                               expected_sidecar=options['sidecar_sha256'], expected_v3=options['v3_generation'])
-        if args.apply:
-            report = migrate.apply(store, api, plan)
-        else:
-            report = {'applied': False, 'migrated_entries': len(plan['audit']['planned']),
-                      'changed_routes': plan['changed_routes'], 'base_generation': plan['generation'],
-                      'previous_v3_generation': plan['pointer']['generation'], 'objects_deleted': False,
-                      'unindexed_legacy_pdfs': len(plan['audit']['unindexed_legacy_pdfs']),
-                      'unclassified_object_pdfs': len(plan['audit']['unclassified_object_pdfs']),
-                      **({'s3_roots_verified': True} if options.get('check_s3') is True else {})}
-    elif args.command in {"remove-route", "restore-route", "verify-route"}:
-        try:
-            from .reader_route_control import change, verify_consumers
-        except ImportError:
-            from reader_route_control import change, verify_consumers
-        options = json.loads(args.resource_json or '{}')
-        if args.expected_parent == 'none':
-            parser.error('route operation requires --expected-parent')
-        expected = text.sha(args.expected_parent)
-        if args.command == 'verify-route':
-            if not 0 <= args.wait_seconds <= 1200:
-                parser.error('--wait-seconds must be between 0 and 1200')
-            import httpx
-            with httpx.Client(timeout=30, follow_redirects=True) as client:
-                report = verify_consumers(store, client, options, expected, timeout_seconds=args.wait_seconds,
-                                          action='remove' if args.route_action == 'remove-route' else 'restore')
-        else:
-            _, catalog = current(store)
-            action = 'remove' if args.command == 'remove-route' else 'restore'
-            if catalog.get('derived_pdf_redirects'):
-                try:
-                    from . import reader_page_refresh as refresh
-                    from .reader_page_cas import ConditionalPageStore
-                except ImportError:
-                    import reader_page_refresh as refresh
-                    from reader_page_cas import ConditionalPageStore
-                from huggingface_hub import HfApi
-                if args.apply:
-                    assert_writer(store)
-                    store = ConditionalPageStore(store)
-                    store.preflight()
-                report = refresh.run(store, HfApi(token=os.environ.get('HF_TOKEN')),
-                                     expected_parent=expected, action=action, options=options, apply=args.apply)
-            else:
-                report = change(store, options, expected, action=action, apply=args.apply)
-    elif args.command == "reset-documents":
-        try:
-            from .reader_document_reset import withdraw as reset_documents, DocumentProducerFence
-        except ImportError:
-            from reader_document_reset import withdraw as reset_documents, DocumentProducerFence
-        if args.apply:
-            store.assert_serialized_writer(PROTOCOL)
-            DocumentProducerFence().check()
-        report = reset_documents(store, json.loads(args.resource_json or '{}'), apply=args.apply)
-    elif args.command == "unify":
-        _, current_catalog = current(store)
-        if current_catalog.get('derived_pdf_redirects'):
-            try:
-                from . import reader_page_refresh as refresh
-                from .reader_page_cas import ConditionalPageStore
-            except ImportError:
-                import reader_page_refresh as refresh
-                from reader_page_cas import ConditionalPageStore
-            from huggingface_hub import HfApi
-            if args.apply:
-                assert_writer(store)
-                store = ConditionalPageStore(store)
-                store.preflight()
-            report = refresh.run(store, HfApi(token=os.environ.get('HF_TOKEN')), apply=args.apply)
-        else:
-            report = unify(store, apply=args.apply)
-    elif args.command == "withdraw":
-        report = withdraw(store, json.loads(args.resource_json or "{}"),
-                          None if args.expected_parent == "none" else text.sha(args.expected_parent), apply=args.apply)
-    elif args.command == "retire":
-        try:
-            from .reader_v3_retirement import run
-        except ImportError:
-            from reader_v3_retirement import run
-        report = run(store, apply=args.apply)
-    elif args.command == "ack-all":
-        import httpx
-        with httpx.Client(timeout=30, follow_redirects=True) as client:
-            report = acknowledge_all(
-                store, client, apply=args.apply,
-                expected_generation=None if args.expected_parent == "none" else text.sha(args.expected_parent))
-    elif args.command == "acknowledge-legacy":
-        report = record_legacy_acknowledgments(store, apply=args.apply)
-    elif args.command == "compact-legacy":
-        report = compact_legacy_catalog(store, apply=args.apply)
-    elif args.command == "ack":
-        if not args.surface:
-            parser.error("ack requires --surface")
-        import httpx
-        with httpx.Client(timeout=30, follow_redirects=True) as client:
-            receipt = observe_consumer(store, args.surface, client)
-        report = acknowledge(store, args.surface, receipt, apply=args.apply)
-    elif args.command == "inspect":
-        pointer, catalog = current(store)
-        report = {"pointer": pointer, "files": len(catalog["files"])}
-    else:
-        try:
-            from .reader_bucket import read_bytes
-        except ImportError:
-            from reader_bucket import read_bytes
-        import gzip
-        pointer, catalog = current(store)
-        base = json.loads(gzip.decompress(read_bytes("reader-index/reader_assets.json.gz", os.environ.get("HF_TOKEN"))))
-        report = project_sidecar(base, catalog) if pointer else base
+    report = _COMMANDS[args.command](store, args, parser)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(encode(report))

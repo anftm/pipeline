@@ -54,6 +54,19 @@ def _decode(raw):
     return value
 
 
+def _intent_indexes(value):
+    parent = value['parent_shard']
+    candidate = value['candidate']
+    if not isinstance(parent, dict) or digest(parent) != value['parent_shard_sha256']:
+        raise ValueError('EPUB index parent identity differs')
+    if parent:
+        cas._index((json.dumps(parent, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf8'))
+    if (not isinstance(candidate, dict) or candidate.get('checkpoint_operation') != value['operation']
+            or digest(candidate) != value['candidate_sha256']):
+        raise ValueError('EPUB index candidate identity differs')
+    cas._index((json.dumps(candidate, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf8'))
+
+
 def _intent(raw):
     value=_decode(raw)
     keys={'version','kind','operation','stage_record_sha256','stage_intent_sha256','shard','shard_path',
@@ -66,17 +79,27 @@ def _intent(raw):
     _id(value['operation'])
     for name in ('stage_record_sha256','stage_intent_sha256','parent_canonical_sha256','parent_shard_sha256',
                  'parent_etag_sha256','parent_raw_sha256','candidate_sha256'):_sha(value[name])
-    parent=value['parent_shard']
-    candidate=value['candidate']
-    if (not isinstance(parent,dict) or digest(parent)!=value['parent_shard_sha256']):
-        raise ValueError('EPUB index parent identity differs')
-    if parent:
-        cas._index((json.dumps(parent,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode('utf8'))
-    if (not isinstance(candidate,dict) or candidate.get('checkpoint_operation')!=value['operation']
-            or digest(candidate)!=value['candidate_sha256']):
-        raise ValueError('EPUB index candidate identity differs')
-    cas._index((json.dumps(candidate,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode('utf8'))
+    _intent_indexes(value)
     return value
+
+
+def _record_successor(value):
+    _sha(value['prior'])
+    _id(value['claim_id'])
+    if value['sequence'] == 1 and (value['observed_raw_sha256'] is not None or value['observed_etag_sha256'] is not None):
+        raise ValueError('EPUB index observation precedes the write')
+    if value['sequence'] == 2:
+        _sha(value['observed_raw_sha256'])
+        _sha(value['observed_etag_sha256'])
+
+
+def _record_state_data(value):
+    if value['sequence'] == 0:
+        if (value['prior'] is not None or value['claim_id'] is not None or value['observed_raw_sha256'] is not None
+                or value['observed_etag_sha256'] is not None):
+            raise ValueError('prepared index record has successor data')
+    else:
+        _record_successor(value)
 
 
 def _record(value):
@@ -88,16 +111,7 @@ def _record(value):
     _id(value['operation']);_sha(value['intent_sha256'])
     if value['state']!={0:'prepared',1:'write-intent',2:'observed'}[value['sequence']]:
         raise ValueError('EPUB index state sequence differs')
-    if value['sequence']==0:
-        if (value['prior'] is not None or value['claim_id'] is not None or value['observed_raw_sha256'] is not None
-                or value['observed_etag_sha256'] is not None):
-            raise ValueError('prepared index record has successor data')
-    else:
-        _sha(value['prior']);_id(value['claim_id'])
-        if value['sequence']==1 and (value['observed_raw_sha256'] is not None or value['observed_etag_sha256'] is not None):
-            raise ValueError('EPUB index observation precedes the write')
-        if value['sequence']==2:
-            _sha(value['observed_raw_sha256']);_sha(value['observed_etag_sha256'])
+    _record_state_data(value)
     return value
 
 
@@ -173,37 +187,33 @@ def _commit(store,operation,record,previous):
     return after
 
 
-def begin(store,stage_current,preview,canonical,shard,shard_etag,shard_raw_sha256):
-    if stage_current is None or stage_current.record['state']!='staged':raise ValueError('EPUB objects are not staged')
-    if shard_etag is not None:
-        stage_journal.strong_etag(shard_etag)
-    operation=stage_current.record['operation'];plan=stage_current.intent['plan']
-    if load(store,operation) is not None:raise ValueError('EPUB index transaction already exists')
+def _preview_identity(preview, operation, plan, stage_current):
     if (not isinstance(preview,dict) or preview.get('kind')!='reader-epub-index-preview'
             or preview.get('operation')!=operation or preview.get('plan_sha256')!=plan['plan_sha256']
             or preview.get('staging_sha256')!=stage_current.intent['preview']['staging_sha256']
             or preview.get('canonical_index_sha256')!=plan['canonical_index_sha256']
-            or preview.get('shard_index_sha256')!=plan['shard_index_sha256']
-            or preview.get('remote_writes')!=0 or preview.get('index_written') is not False
+            or preview.get('shard_index_sha256')!=plan['shard_index_sha256']):
+        raise ValueError('EPUB index preview does not bind the staged operation')
+
+
+def _preview_status(preview, plan):
+    if (preview.get('remote_writes')!=0 or preview.get('index_written') is not False
             or preview.get('pointer_written') is not False or preview.get('publication_ready') is not False
             or preview.get('external_writers_verified') is not False
             or preview.get('changed_keys')!=sorted(row['key'] for row in plan['sources'])
             or preview.get('previous_manifests')!={row['key']:row['previous_manifest'] for row in plan['sources']}):
         raise ValueError('EPUB index preview does not bind the staged operation')
-    if digest(canonical)!=plan['canonical_index_sha256'] or digest(shard)!=plan['shard_index_sha256']:
-        raise ValueError('EPUB index parent differs from the staged plan')
-    if (shard_etag is None) != (shard == {}):
-        raise ValueError('EPUB shard presence and validator are inconsistent')
-    if shard_etag is None:
-        if shard_raw_sha256 is not None:raise ValueError('absent EPUB shard cannot have a raw digest')
-        parent_raw_digest=hashlib.sha256(b'absent').hexdigest()
-    else:
-        parent_raw_digest=_sha(shard_raw_sha256)
-    candidate=preview.get('candidate')
+
+
+def _candidate_sources(candidate):
     if not isinstance(candidate,dict) or not isinstance(candidate.get('files'),list):
         raise ValueError('EPUB index preview candidate is invalid')
     indexed={row['key']:row for row in candidate['files'] if isinstance(row,dict) and isinstance(row.get('key'),str)}
     if len(indexed)!=len(candidate['files']):raise ValueError('EPUB index preview has duplicate or invalid sources')
+    return indexed
+
+
+def _candidate_changes(candidate, indexed, shard, plan):
     old_rows={row['key']:row for row in shard.get('files',[]) if isinstance(row,dict) and isinstance(row.get('key'),str)}
     if len(old_rows)!=len(shard.get('files',[])):
         raise ValueError('EPUB shard parent has duplicate or invalid sources')
@@ -213,6 +223,9 @@ def begin(store,stage_current,preview,canonical,shard,shard_etag,shard_raw_sha25
         raise ValueError('EPUB index candidate changes unrelated rows or failures')
     if any(row['key'] in selected for row in shard.get('failures',[])):
         raise ValueError('EPUB selected sources have unresolved failures')
+
+
+def _staged_sources(stage_current, plan, indexed):
     actions={row['key']:row for row in stage_current.intent['preview']['actions']}
     for source in plan['sources']:
         action=actions.get(source['key']);row=indexed.get(source['key'])
@@ -221,6 +234,29 @@ def begin(store,stage_current,preview,canonical,shard,shard_etag,shard_raw_sha25
                 or row.get('manifest')!=action['root']+'/chapter-manifest.json'
                 or row.get('processing_roots')!=[action['protection_path']]):
             raise ValueError('EPUB index candidate does not name its staged objects')
+
+
+def begin(store,stage_current,preview,canonical,shard,shard_etag,shard_raw_sha256):
+    if stage_current is None or stage_current.record['state']!='staged':raise ValueError('EPUB objects are not staged')
+    if shard_etag is not None:
+        stage_journal.strong_etag(shard_etag)
+    operation=stage_current.record['operation'];plan=stage_current.intent['plan']
+    if load(store,operation) is not None:raise ValueError('EPUB index transaction already exists')
+    _preview_identity(preview, operation, plan, stage_current)
+    _preview_status(preview, plan)
+    if digest(canonical)!=plan['canonical_index_sha256'] or digest(shard)!=plan['shard_index_sha256']:
+        raise ValueError('EPUB index parent differs from the staged plan')
+    if (shard_etag is None) != (shard == {}):
+        raise ValueError('EPUB shard presence and validator are inconsistent')
+    if shard_etag is None:
+        if shard_raw_sha256 is not None:raise ValueError('absent EPUB shard cannot have a raw digest')
+        parent_raw_digest=hashlib.sha256(b'absent').hexdigest()
+    else:
+        parent_raw_digest=_sha(shard_raw_sha256)
+    candidate = preview.get('candidate')
+    indexed = _candidate_sources(candidate)
+    _candidate_changes(candidate, indexed, shard, plan)
+    _staged_sources(stage_current, plan, indexed)
     intent={'version':1,'kind':'reader-epub-index-intent','operation':operation,
             'stage_record_sha256':stage_current.head['record'],'stage_intent_sha256':stage_current.record['intent_sha256'],
             'shard':plan['shard'],'shard_path':f"chapters/ebook/epub/index-{plan['shard']:02d}.json",

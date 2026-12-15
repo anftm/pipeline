@@ -135,12 +135,78 @@ def plan(records: list[dict], report: dict) -> dict:
                         "records": shard} for i, shard in enumerate(shards)]}
 
 
+def _check_pdf_boundaries(header: bytes, tail: bytes, diagnostics: list[str],
+                          corrupt_reasons: list[str], warning_reasons: list[str]) -> tuple[int, bool, int]:
+    header_offset = header.find(b"%PDF-")
+    if header_offset < 0:
+        corrupt_reasons.append("missing-pdf-header")
+    eof = tail.rfind(b"%%EOF")
+    if eof < 0:
+        corrupt_reasons.append("missing-eof")
+        return header_offset, False, 0
+    trailing = tail[eof + 5:]
+    trailing_zero_bytes = trailing.count(b"\x00")
+    if trailing.strip(b"\x00\r\n\t"):
+        warning_reasons.append("non-zero-trailing-data")
+        _diagnostic(diagnostics, trailing[:1000].decode(errors="replace"))
+    return header_offset, True, trailing_zero_bytes
+
+
+def _parse_pdfinfo(text: str, corrupt_reasons: list[str]) -> tuple[int | None, str | None, bool]:
+    info = {}
+    for line in text.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            info[key.strip().lower().replace(" ", "_")] = value.strip()
+    encrypted = info.get("encrypted", "").lower().startswith("yes")
+    try:
+        pages = int(info["pages"])
+    except (KeyError, ValueError):
+        pages = None
+        corrupt_reasons.append("missing-page-count")
+    return pages, info.get("pdf_version"), encrypted
+
+
+def _sample_pdf_text(path: Path, pages: int | None, timeout: int, diagnostics: list[str],
+                     warning_reasons: list[str]) -> tuple[list[int], tuple[int, str] | None]:
+    if pages is None or pages <= 0:
+        return [], None
+    sample = sorted(set((1, (pages + 1) // 2, pages)))
+    for page in sample:
+        code, output = _run(["pdftotext", "-f", str(page), "-l", str(page), str(path), "-"], timeout)
+        if code in {124, 127}:
+            return sample, (code, output)
+        if code:
+            _diagnostic(diagnostics, output)
+            warning_reasons.append("structural-extraction-failed")
+    return sample, None
+
+
+def _tool_error(tool: str, code: int, output: str, file_fields: dict, diagnostics: list[str],
+                **probe_fields: int | None) -> dict:
+    _diagnostic(diagnostics, output)
+    suffix = "timeout" if code == 124 else "unavailable"
+    return {"status": "tool-error", "reason": f"{tool}-{suffix}", **file_fields,
+            **probe_fields, "diagnostics": diagnostics}
+
+
+def _pdf_verdict(encrypted: bool, corrupt_reasons: list[str], warning_reasons: list[str],
+                 qpdf_warning: bool) -> tuple[str, str]:
+    if encrypted:
+        return "encrypted", "encrypted-pdf"
+    if corrupt_reasons:
+        return "corrupt", corrupt_reasons[0]
+    if warning_reasons:
+        return "warning", warning_reasons[0]
+    if qpdf_warning:
+        return "warning", "qpdf-warning"
+    return "healthy", "ok"
+
+
 def inspect_pdf(path: Path, declared_bytes: int, timeout: int = COMMAND_TIMEOUT) -> dict:
     diagnostics: list[str] = []
     corrupt_reasons: list[str] = []
     warning_reasons: list[str] = []
-    actual_bytes = 0
-    sha256 = ""
     try:
         sha256, actual_bytes = shared.hash_file(path)
         with path.open("rb") as stream:
@@ -150,84 +216,42 @@ def inspect_pdf(path: Path, declared_bytes: int, timeout: int = COMMAND_TIMEOUT)
     except OSError as exc:
         return {"status": "download-failed", "reason": "read-failed", "diagnostics": [str(exc)[:MAX_DIAGNOSTIC_CHARS]]}
 
-    header_offset = header.find(b"%PDF-")
-    if header_offset < 0:
-        corrupt_reasons.append("missing-pdf-header")
-    eof = tail.rfind(b"%%EOF")
-    trailing_zero_bytes = 0
-    if eof < 0:
-        corrupt_reasons.append("missing-eof")
-    else:
-        trailing = tail[eof + 5:]
-        trailing_zero_bytes = trailing.count(b"\x00")
-        if trailing.strip(b"\x00\r\n\t"):
-            warning_reasons.append("non-zero-trailing-data")
-            _diagnostic(diagnostics, trailing[:1000].decode(errors="replace"))
+    header_offset, eof_present, trailing_zero_bytes = _check_pdf_boundaries(
+        header, tail, diagnostics, corrupt_reasons, warning_reasons,
+    )
     if actual_bytes != declared_bytes:
         warning_reasons.append("declared-size-mismatch")
+    file_fields = {"sha256": sha256, "actual_bytes": actual_bytes, "declared_bytes": declared_bytes}
 
     info_code, info_text = _run(["pdfinfo", str(path)], timeout)
     if info_code in {124, 127}:
-        _diagnostic(diagnostics, info_text)
-        reason = "pdfinfo-timeout" if info_code == 124 else "pdfinfo-unavailable"
-        return {"status": "tool-error", "reason": reason, "sha256": sha256,
-                "actual_bytes": actual_bytes, "declared_bytes": declared_bytes,
-                "trailing_zero_bytes": trailing_zero_bytes, "diagnostics": diagnostics}
+        return _tool_error("pdfinfo", info_code, info_text, file_fields, diagnostics,
+                           trailing_zero_bytes=trailing_zero_bytes)
     if info_code:
         _diagnostic(diagnostics, info_text)
         warning_reasons.append("pdfinfo-check-failed")
-    info = {}
-    for line in info_text.splitlines():
-        if ":" in line:
-            key, value = line.split(":", 1)
-            info[key.strip().lower().replace(" ", "_")] = value.strip()
-    encrypted = info.get("encrypted", "").lower().startswith("yes")
-    pages = None
-    try:
-        pages = int(info["pages"])
-    except (KeyError, ValueError):
-        corrupt_reasons.append("missing-page-count")
+    pages, pdf_version, encrypted = _parse_pdfinfo(info_text, corrupt_reasons)
+
     qpdf_code, qpdf_text = _run(["qpdf", "--check", str(path)], timeout)
-    if qpdf_code == 127:
-        _diagnostic(diagnostics, qpdf_text)
-        return {"status": "tool-error", "reason": "qpdf-unavailable", "sha256": sha256,
-                "actual_bytes": actual_bytes, "declared_bytes": declared_bytes, "diagnostics": diagnostics}
-    if qpdf_code == 124:
-        _diagnostic(diagnostics, qpdf_text)
-        return {"status": "tool-error", "reason": "qpdf-timeout", "sha256": sha256,
-                "actual_bytes": actual_bytes, "declared_bytes": declared_bytes, "diagnostics": diagnostics}
+    if qpdf_code in {124, 127}:
+        return _tool_error("qpdf", qpdf_code, qpdf_text, file_fields, diagnostics)
     qpdf_warning = qpdf_code == 3 or "warning" in qpdf_text.lower()
     qpdf_error = qpdf_code not in {0, 3}
     if qpdf_warning or qpdf_error:
         _diagnostic(diagnostics, qpdf_text)
     if qpdf_error:
         corrupt_reasons.append("qpdf-check-failed")
-    sample = []
-    if pages and pages > 0:
-        sample = sorted(set((1, (pages + 1) // 2, pages)))
-        for page in sample:
-            text_code, text_output = _run(["pdftotext", "-f", str(page), "-l", str(page), str(path), "-"], timeout)
-            if text_code in {124, 127}:
-                _diagnostic(diagnostics, text_output)
-                reason = "pdftotext-timeout" if text_code == 124 else "pdftotext-unavailable"
-                return {"status": "tool-error", "reason": reason, "sha256": sha256,
-                        "actual_bytes": actual_bytes, "declared_bytes": declared_bytes, "page_count": pages,
-                        "trailing_zero_bytes": trailing_zero_bytes, "diagnostics": diagnostics}
-            if text_code:
-                _diagnostic(diagnostics, text_output)
-                warning_reasons.append("structural-extraction-failed")
-    if encrypted:
-        status, reason = "encrypted", "encrypted-pdf"
-    elif corrupt_reasons:
-        status, reason = "corrupt", corrupt_reasons[0]
-    elif qpdf_warning or warning_reasons:
-        status, reason = "warning", (warning_reasons[0] if warning_reasons else "qpdf-warning")
-    else:
-        status, reason = "healthy", "ok"
-    return {"status": status, "reason": reason, "sha256": sha256, "actual_bytes": actual_bytes,
-            "declared_bytes": declared_bytes, "page_count": pages, "pdf_version": info.get("pdf_version"),
+
+    sample, text_error = _sample_pdf_text(path, pages, timeout, diagnostics, warning_reasons)
+    if text_error is not None:
+        code, output = text_error
+        return _tool_error("pdftotext", code, output, file_fields, diagnostics,
+                           page_count=pages, trailing_zero_bytes=trailing_zero_bytes)
+
+    status, reason = _pdf_verdict(encrypted, corrupt_reasons, warning_reasons, qpdf_warning)
+    return {"status": status, "reason": reason, **file_fields, "page_count": pages, "pdf_version": pdf_version,
             "encrypted": encrypted, "sample_pages": sample, "pdf_header_offset": header_offset,
-            "eof_present": eof >= 0, "trailing_zero_bytes": trailing_zero_bytes,
+            "eof_present": eof_present, "trailing_zero_bytes": trailing_zero_bytes,
             "diagnostics": diagnostics, "reasons": corrupt_reasons + warning_reasons}
 
 

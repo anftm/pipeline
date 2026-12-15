@@ -38,17 +38,14 @@ def _check(bucket, path):
         raise ValueError('Reader stream CAS root is outside the exact allowlist')
 
 
-def _index(raw, *, object_pairs_hook=None):
-    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_INDEX:
-        raise ValueError('invalid Reader stream index bytes')
-    try:
-        value = json.loads(raw, object_pairs_hook=object_pairs_hook)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError('invalid Reader stream index JSON') from error
-    if (not isinstance(value, dict) or value.get('version') != 1
-            or not isinstance(value.get('kind'), str) or not value['kind'] or not isinstance(value.get('files'), list)
-            or not isinstance(value.get('failures', []), list)):
-        raise ValueError('invalid Reader stream index schema')
+def _valid_index_schema(value):
+    return (isinstance(value, dict) and value.get('version') == 1
+            and isinstance(value.get('kind'), str) and value['kind']
+            and isinstance(value.get('files'), list)
+            and isinstance(value.get('failures', []), list))
+
+
+def _validate_index_rows(value):
     for field in ('files', 'failures'):
         rows = value.get(field, [])
         if any(not isinstance(row, dict) or not isinstance(row.get('key'), str) or not row['key'] for row in rows):
@@ -56,7 +53,52 @@ def _index(raw, *, object_pairs_hook=None):
         keys = [row['key'] for row in rows]
         if len(keys) != len(set(keys)):
             raise ValueError('duplicate Reader stream index key')
+
+
+def _index(raw, *, object_pairs_hook=None):
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_INDEX:
+        raise ValueError('invalid Reader stream index bytes')
+    try:
+        value = json.loads(raw, object_pairs_hook=object_pairs_hook)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError('invalid Reader stream index JSON') from error
+    if not _valid_index_schema(value):
+        raise ValueError('invalid Reader stream index schema')
+    _validate_index_rows(value)
     return value
+
+
+def _merge_field_maps(canonical, baseline, preserve_canonical_rows):
+    live_fields, supplied_fields = {}, {}
+    for field in ('files', 'failures'):
+        live = {row['key']: row for row in canonical.get(field, [])}
+        supplied = {row['key']: row for row in baseline.get(field, [])}
+        if len(live) != len(canonical.get(field, [])) or len(supplied) != len(baseline.get(field, [])):
+            raise ValueError('duplicate stream merge baseline')
+        if set(live) - set(supplied):
+            raise ValueError('stream merge baseline lost an observed row')
+        if preserve_canonical_rows and any(supplied[key] != row for key, row in live.items()):
+            raise ValueError('observed stream index changed before merge')
+        live_fields[field], supplied_fields[field] = live, supplied
+    return live_fields, supplied_fields
+
+
+def _checkpoint_update_keys(entries, failures):
+    updates = [row.get('key') for row in [*entries, *failures]]
+    if any(not isinstance(key, str) or not key for key in updates) or len(updates) != len(set(updates)):
+        raise ValueError('invalid or duplicate stream checkpoint update')
+    return updates
+
+
+def _check_update_baseline(updates, live_fields, supplied_fields):
+    for key in updates:
+        if any(live_fields[field].get(key) != supplied_fields[field].get(key) for field in ('files', 'failures')):
+            raise ValueError('stream source changed since the baseline')
+
+
+def _check_operation_id(operation_id):
+    if not isinstance(operation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', operation_id):
+        raise ValueError('invalid stream checkpoint operation ID')
 
 
 def merge_observed(canonical: dict, baseline: dict, entries: list[dict], failures: list[dict], *, kind: str,
@@ -74,25 +116,10 @@ def merge_observed(canonical: dict, baseline: dict, entries: list[dict], failure
         from reader_stream_index import merge_indexes, validate_index
     validate_index(canonical, 'observed stream index')
     validate_index(baseline, 'stream merge baseline')
-    live_fields, supplied_fields = {}, {}
-    for field in ('files', 'failures'):
-        live = {row['key']: row for row in canonical.get(field, [])}
-        supplied = {row['key']: row for row in baseline.get(field, [])}
-        if len(live) != len(canonical.get(field, [])) or len(supplied) != len(baseline.get(field, [])):
-            raise ValueError('duplicate stream merge baseline')
-        if set(live) - set(supplied):
-            raise ValueError('stream merge baseline lost an observed row')
-        if preserve_canonical_rows and any(supplied[key] != row for key, row in live.items()):
-            raise ValueError('observed stream index changed before merge')
-        live_fields[field], supplied_fields[field] = live, supplied
-    updates = [row.get('key') for row in [*entries, *failures]]
-    if any(not isinstance(key, str) or not key for key in updates) or len(updates) != len(set(updates)):
-        raise ValueError('invalid or duplicate stream checkpoint update')
-    for key in updates:
-        if any(live_fields[field].get(key) != supplied_fields[field].get(key) for field in ('files', 'failures')):
-            raise ValueError('stream source changed since the baseline')
-    if not isinstance(operation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', operation_id):
-        raise ValueError('invalid stream checkpoint operation ID')
+    live_fields, supplied_fields = _merge_field_maps(canonical, baseline, preserve_canonical_rows)
+    updates = _checkpoint_update_keys(entries, failures)
+    _check_update_baseline(updates, live_fields, supplied_fields)
+    _check_operation_id(operation_id)
     payload = merge_indexes(baseline, entries, failures, kind)
     payload['checkpoint_operation'] = operation_id
     _index((json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf8'))

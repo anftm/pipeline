@@ -273,33 +273,35 @@ def migrate_cw_tree(root: Path) -> list[str]:
     return actions
 
 
-def rewrite_metadata(root: Path) -> dict[str, int]:
-    """Rewrite search data and browse metadata for the migrated CW layout."""
-    search_path = root / SEARCH_DATA
-    if not search_path.is_file():
-        raise RuntimeError(f"corpus lacks {SEARCH_DATA}")
-    payload = _load_gz(search_path)
-    require_legacy_metadata(payload)
-    records = payload.get("records", [])
+def _migrated_cw_record(root: Path, record: dict) -> dict | None:
+    rel_path = record.get("storage_rel_path", "")
+    if _is_dropped(rel_path):
+        return None
+    remapped = _remap_rel_path(rel_path)
+    dirs = _remap_dirs(list(record.get("display_dirs") or []))
+    migrated = dict(record)
+    migrated["storage_rel_path"] = remapped
+    migrated["display_dirs"] = dirs
+    migrated["display_rel_path"] = remapped
+    migrated["display_name"] = Path(remapped).stem
+    file_path = root / migrated["storage_root"] / remapped
+    if file_path.is_file():
+        migrated["size"] = file_path.stat().st_size
+    return migrated
+
+
+def _cw_metadata_records(root: Path, records: list[dict]) -> list[dict]:
     cw_records: list[dict] = []
     for record in records:
         if record.get("source") != "CW":
             continue
-        rel_path = record.get("storage_rel_path", "")
-        if _is_dropped(rel_path):
-            continue
-        remapped = _remap_rel_path(rel_path)
-        dirs = _remap_dirs(list(record.get("display_dirs") or []))
-        record = dict(record)
-        record["storage_rel_path"] = remapped
-        record["display_dirs"] = dirs
-        record["display_rel_path"] = remapped
-        record["display_name"] = Path(remapped).stem
-        file_path = root / record["storage_root"] / remapped
-        if file_path.is_file():
-            record["size"] = file_path.stat().st_size
-        cw_records.append(record)
+        migrated = _migrated_cw_record(root, record)
+        if migrated is not None:
+            cw_records.append(migrated)
+    return cw_records
 
+
+def _insert_cw_source(root: Path, cw_records: list[dict]) -> list[dict]:
     # The changing Mao source keeps the stable CW:0 ID.
     source_file = root / CORPUS_PATH
     if not source_file.is_file():
@@ -319,7 +321,10 @@ def rewrite_metadata(root: Path) -> dict[str, int]:
         "has_preview": True,
         "has_fulltext": True,
     })
+    return cw_records
 
+
+def _finalize_metadata_payload(payload: dict, records: list[dict], cw_records: list[dict]) -> dict[str, int]:
     payload["records"] = [record for record in records if record.get("source") != "CW"] + cw_records
     counts = {"CCRD": 0, "CW": len(cw_records)}
     for record in payload["records"]:
@@ -329,6 +334,20 @@ def rewrite_metadata(root: Path) -> dict[str, int]:
         {"slug": "CCRD", "name": "CCRD", "count": counts["CCRD"]},
         {"slug": "CW", "name": "CW", "count": counts["CW"]},
     ]
+    return counts
+
+
+def rewrite_metadata(root: Path) -> dict[str, int]:
+    """Rewrite search data and browse metadata for the migrated CW layout."""
+    search_path = root / SEARCH_DATA
+    if not search_path.is_file():
+        raise RuntimeError(f"corpus lacks {SEARCH_DATA}")
+    payload = _load_gz(search_path)
+    require_legacy_metadata(payload)
+    records = payload.get("records", [])
+    cw_records = _cw_metadata_records(root, records)
+    cw_records = _insert_cw_source(root, cw_records)
+    counts = _finalize_metadata_payload(payload, records, cw_records)
     _write_gz(search_path, payload)
 
     tree_path = root / FOLDER_TREE

@@ -73,6 +73,18 @@ def local_chapter_path(path: str) -> str:
     return path[len(EBOOK_CHAPTERS_PREFIX):] if path.startswith(EBOOK_CHAPTERS_PREFIX) else path
 
 
+def _matches_published_artifact(current, result, data):
+    for field in ("source_revision", "source_sha256", "source_extension", "profile",
+                  "reader_mode", "path", "bytes", "sha256", "chapter_manifest",
+                  "chapter_bundle_profile", "chapter_bundle_error", "fallback_path"):
+        expected = result.get(field)
+        if field == "chapter_manifest" and data.get("bucket_migration") and expected:
+            expected = bucket_chapter_path(expected)
+        if current.get(field) != expected:
+            return False
+    return not (result.get("bucket") is not None and current.get("bucket") != result.get("bucket"))
+
+
 def bundle_is_published(manifest: dict, data: dict) -> bool:
     """Recognize a commit that succeeded remotely before its response timed out."""
     entries = manifest.get("files", {})
@@ -82,19 +94,33 @@ def bundle_is_published(manifest: dict, data: dict) -> bool:
         if not key or not current or current.get("status") != result.get("status"):
             return False
         if result.get("status") == "ready":
-            for field in ("source_revision", "source_sha256", "source_extension", "profile",
-                          "reader_mode", "path", "bytes", "sha256", "chapter_manifest",
-                          "chapter_bundle_profile", "chapter_bundle_error", "fallback_path"):
-                expected = result.get(field)
-                if field == "chapter_manifest" and data.get("bucket_migration") and expected:
-                    expected = bucket_chapter_path(expected)
-                if current.get(field) != expected:
-                    return False
-            if result.get("bucket") is not None and current.get("bucket") != result.get("bucket"):
+            if not _matches_published_artifact(current, result, data):
                 return False
         elif current.get("error") != result.get("error"):
             return False
     return bool(data.get("results"))
+
+
+def _is_dataset_pdf(result):
+    return result.get("reader_mode") == "pdf" and not result.get("page_stream")
+
+
+def _bucket_page_paths(result, bundle):
+    root = bundle / Path(result["path"]).parent / "pages"
+    if root.is_dir():
+        count = int(result.get("page_count") or 0)
+        for number in range(1, count + 1):
+            yield (Path(result["path"]).parent / "pages" / f"page-{number:06d}.webp").as_posix()
+
+
+def _bucket_chapter_paths(chapter_manifest, bundle):
+    local_manifest = local_chapter_path(chapter_manifest)
+    remote_prefix = Path(bucket_chapter_path(chapter_manifest)).parent
+    root = bundle / Path(local_manifest).parent
+    if root.is_dir():
+        for item in root.rglob("*"):
+            if item.is_file():
+                yield (remote_prefix / item.relative_to(root)).as_posix()
 
 
 def bucket_paths(data: dict, bundle: Path | None = None) -> list[str]:
@@ -102,26 +128,15 @@ def bucket_paths(data: dict, bundle: Path | None = None) -> list[str]:
     for result in data.get("results", []):
         if result.get("status") != "ready":
             continue
-        if result.get("reader_mode") == "pdf" and not result.get("page_stream"):
+        if _is_dataset_pdf(result):
             continue
         if ((result.get("reader_mode") in BUCKET_READER_MODES or result.get("page_stream"))
                 and isinstance(result.get("path"), str)):
             paths.add(result["path"])
             if result.get("page_stream") and bundle is not None:
-                root = (bundle / Path(result["path"]).parent / "pages")
-                if root.is_dir():
-                    count = int(result.get("page_count") or 0)
-                    paths.update((Path(result["path"]).parent / "pages"
-                                  / f"page-{number:06d}.webp").as_posix()
-                                 for number in range(1, count + 1))
-        if result.get("chapter_manifest"):
-            if bundle is not None:
-                local_manifest = local_chapter_path(result["chapter_manifest"])
-                remote_prefix = Path(bucket_chapter_path(result["chapter_manifest"])).parent
-                root = bundle / Path(local_manifest).parent
-                if root.is_dir():
-                    paths.update((remote_prefix / item.relative_to(root)).as_posix()
-                                 for item in root.rglob("*") if item.is_file())
+                paths.update(_bucket_page_paths(result, bundle))
+        if result.get("chapter_manifest") and bundle is not None:
+            paths.update(_bucket_chapter_paths(result["chapter_manifest"], bundle))
     return sorted(paths)
 
 
@@ -132,17 +147,7 @@ def load_bundle_data(bundle: Path) -> dict:
     return data
 
 
-def combine_bundles(bundles: list[Path]) -> tuple[dict, dict[str, Path]]:
-    """Combine shard bundles without copying their potentially large artifacts."""
-    if not bundles:
-        raise ValueError("at least one reader asset bundle is required")
-    data = [load_bundle_data(bundle) for bundle in bundles]
-    force_values = {bool(item.get("force_rebuild")) for item in data}
-    authoritative_values = {bool(item.get("authoritative_snapshot")) for item in data}
-    migration_values = {bool(item.get("bucket_migration")) for item in data}
-    if (len(force_values) > 1 or len(authoritative_values) > 1
-            or len(migration_values) > 1):
-        raise ValueError("reader asset bundles have incompatible publication modes")
+def _collect_bundle_results(bundles, data):
     results = []
     roots: dict[str, Path] = {}
     keys = set()
@@ -162,6 +167,20 @@ def combine_bundles(bundles: list[Path]) -> tuple[dict, dict[str, Path]]:
                     if previous is not None and previous != bundle:
                         raise ValueError(f"duplicate reader asset artifact path: {path}")
                     roots[path] = bundle
+    return results, roots
+
+
+def combine_bundles(bundles: list[Path]) -> tuple[dict, dict[str, Path]]:
+    """Combine shard bundles without copying their potentially large artifacts."""
+    if not bundles:
+        raise ValueError("at least one reader asset bundle is required")
+    data = [load_bundle_data(bundle) for bundle in bundles]
+    force_values = {bool(item.get("force_rebuild")) for item in data}
+    authoritative_values = {bool(item.get("authoritative_snapshot")) for item in data}
+    migration_values = {bool(item.get("bucket_migration")) for item in data}
+    if len(force_values) > 1 or len(authoritative_values) > 1 or len(migration_values) > 1:
+        raise ValueError("reader asset bundles have incompatible publication modes")
+    results, roots = _collect_bundle_results(bundles, data)
     active_keys = sorted({key for item in data for key in item.get("active_keys", [])})
     combined = {
         "version": 1,
@@ -174,13 +193,41 @@ def combine_bundles(bundles: list[Path]) -> tuple[dict, dict[str, Path]]:
     return combined, roots
 
 
+def _page_artifact_files(result, root, path):
+    page_root = root / Path(path).parent / "pages"
+    if not page_root.is_dir():
+        raise ValueError(f"missing spreadsheet page stream for {result['key']}")
+    count = int(result.get("page_count") or 0)
+    for number in range(1, count + 1):
+        child = page_root / f"page-{number:06d}.webp"
+        if not child.is_file():
+            raise ValueError(f"spreadsheet page {number} is missing for {result['key']}")
+        remote = (Path(path).parent / "pages" / child.name).as_posix()
+        yield remote, (root, str(child))
+
+
+def _chapter_artifacts(result, roots, bundle):
+    chapter_path = result["chapter_manifest"]
+    local_prefix = Path(local_chapter_path(chapter_path)).parent
+    remote_prefix = Path(bucket_chapter_path(chapter_path)).parent
+    chapter_root = roots.get(chapter_path, bundle) / local_prefix
+    if not chapter_root.is_dir():
+        raise ValueError(f"missing EPUB chapter bundle for {result['key']}")
+    for child in sorted(chapter_root.rglob("*")):
+        if child.is_file():
+            relative = child.relative_to(chapter_root)
+            remote = (remote_prefix / relative).as_posix()
+            validate_storage_path(remote)
+            yield remote, child, local_prefix / relative
+
+
 def artifact_files(data: dict, roots: dict[str, Path], bundle: Path | None = None) -> dict[str, tuple[Path, str]]:
     """Return bucket paths and local files for results from multiple bundles."""
     artifacts: dict[str, tuple[Path, str]] = {}
     for result in data.get("results", []):
         if result.get("status") != "ready":
             continue
-        if result.get("reader_mode") == "pdf" and not result.get("page_stream"):
+        if _is_dataset_pdf(result):
             continue
         path = result.get("path")
         root = roots.get(path, bundle)
@@ -190,30 +237,10 @@ def artifact_files(data: dict, roots: dict[str, Path], bundle: Path | None = Non
         if artifact.is_file():
             artifacts[path] = (root, str(artifact))
         if result.get("page_stream"):
-            page_root = root / Path(path).parent / "pages"
-            if not page_root.is_dir():
-                raise ValueError(f"missing spreadsheet page stream for {result['key']}")
-            count = int(result.get("page_count") or 0)
-            for number in range(1, count + 1):
-                child = page_root / f"page-{number:06d}.webp"
-                if not child.is_file():
-                    raise ValueError(f"spreadsheet page {number} is missing for {result['key']}")
-                remote = (Path(path).parent / "pages" / child.name).as_posix()
-                artifacts[remote] = (root, str(child))
+            artifacts.update(_page_artifact_files(result, root, path))
         if result.get("chapter_manifest"):
-            chapter_path = result["chapter_manifest"]
-            local_manifest = local_chapter_path(chapter_path)
-            local_prefix = Path(local_manifest).parent
-            remote_prefix = Path(bucket_chapter_path(chapter_path)).parent
-            chapter_root = roots.get(chapter_path, root) / local_prefix
-            if not chapter_root.is_dir():
-                raise ValueError(f"missing EPUB chapter bundle for {result['key']}")
-            for child in sorted(chapter_root.rglob("*")):
-                if child.is_file():
-                    relative = (remote_prefix / child.relative_to(chapter_root)).as_posix()
-                    validate_storage_path(relative)
-                    local_relative = (local_prefix / child.relative_to(chapter_root)).as_posix()
-                    artifacts[relative] = (root, str(root / local_relative))
+            for remote, _child, local_relative in _chapter_artifacts(result, roots, root):
+                artifacts[remote] = (root, str(root / local_relative.as_posix()))
     return artifacts
 
 
@@ -263,6 +290,25 @@ def _s3_client(bucket: str):
     )
 
 
+def _retry_s3_upload(error, attempt, max_attempts):
+    response = getattr(error, "response", None) or {}
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    code = response.get("Error", {}).get("Code")
+    timeout_error = isinstance(error, (ConnectTimeoutError, ReadTimeoutError, TimeoutError))
+    retryable = (timeout_error
+                 or isinstance(error, S3UploadSizeMismatch)
+                 or status in {408, 429, 500, 502, 503, 504}
+                 or code in {"SlowDown", "RequestTimeout"})
+    if not retryable or attempt + 1 == max_attempts:
+        return False
+    delay = shared.hf_retry_delay(attempt, cap=120) + random.uniform(0, 2)
+    reason = ("stale object metadata" if isinstance(error, S3UploadSizeMismatch)
+              else "timeout" if timeout_error else (code or status))
+    print(f"transient S3 Reader upload error ({reason}); retrying in {delay:.1f}s")
+    time.sleep(delay)
+    return True
+
+
 def s3_upload_artifacts(artifacts: dict[str, tuple[Path, str]], bucket: str,
                         max_attempts: int = 8) -> None:
     """Upload exactly the known artifact paths without listing the bucket."""
@@ -291,21 +337,8 @@ def s3_upload_artifacts(artifacts: dict[str, tuple[Path, str]], bucket: str,
                     raise S3UploadSizeMismatch(remote_path)
                 return
             except Exception as error:
-                response = getattr(error, "response", None) or {}
-                status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-                code = response.get("Error", {}).get("Code")
-                timeout_error = isinstance(error, (ConnectTimeoutError, ReadTimeoutError, TimeoutError))
-                retryable = (timeout_error
-                              or isinstance(error, S3UploadSizeMismatch)
-                              or status in {408, 429, 500, 502, 503, 504}
-                              or code in {"SlowDown", "RequestTimeout"})
-                if not retryable or attempt + 1 == max_attempts:
+                if not _retry_s3_upload(error, attempt, max_attempts):
                     raise
-                delay = shared.hf_retry_delay(attempt, cap=120) + random.uniform(0, 2)
-                reason = ("stale object metadata" if isinstance(error, S3UploadSizeMismatch)
-                          else "timeout" if timeout_error else (code or status))
-                print(f"transient S3 Reader upload error ({reason}); retrying in {delay:.1f}s")
-                time.sleep(delay)
 
     with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(workers, max(1, len(artifacts)))) as executor:
@@ -440,25 +473,18 @@ def remote_pdf_ocr_manifest(api: HfApi, repo_id: str, revision: str | None = Non
     return data
 
 
-def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None = None,
-                  *, data_override: dict | None = None,
-                  artifact_roots: dict[str, Path] | None = None):
-    data = data_override if data_override is not None else load_bundle_data(bundle)
-    if data.get("version") != 1 or not isinstance(data.get("results"), list):
-        raise ValueError("invalid reader asset bundle")
-    artifact_roots = artifact_roots or {}
-    manifest = remote_manifest(api, repo_id, revision)
-    pdf_manifest = remote_pdf_manifest(api, repo_id, revision)
-    ocr_manifest = remote_pdf_ocr_manifest(api, repo_id, revision)
-    files = dict(manifest["files"])
-    orphans = dict(manifest.get("orphans", {}))
+def _is_reusable_artifact(candidate):
+    return (candidate.get("status", "ready") == "ready" and candidate.get("source_sha256")
+            and candidate.get("profile") and candidate.get("path") and candidate.get("sha256")
+            and isinstance(candidate.get("bytes"), int) and candidate["bytes"] > 0
+            and candidate.get("reader_mode"))
+
+
+def _reusable_artifacts(files, orphans):
     reusable = {}
     candidates = list(files.items()) + [("", entry) for entry in orphans.values()]
     for key, candidate in candidates:
-        if (candidate.get("status", "ready") == "ready" and candidate.get("source_sha256")
-                and candidate.get("profile") and candidate.get("path") and candidate.get("sha256")
-                and isinstance(candidate.get("bytes"), int) and candidate["bytes"] > 0
-                and candidate.get("reader_mode")):
+        if _is_reusable_artifact(candidate):
             extension = candidate.get("source_extension", "")
             if not key and extension in {"htm", "html"}:
                 continue
@@ -467,53 +493,85 @@ def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None =
                 source_revision=candidate.get("source_revision", ""), key=key,
             )
             reusable[identity] = candidate
+    return reusable
+
+
+def _add_local_artifacts(result, bundle, artifact_roots, artifacts):
+    result_root = artifact_roots.get(result["path"], bundle)
+    artifact = result_root / result["path"]
+    if not artifact.is_file() or artifact.stat().st_size != result["bytes"]:
+        raise ValueError(f"missing or invalid artifact for {result['key']}")
+    if file_sha256(artifact) != result["sha256"]:
+        raise ValueError(f"artifact digest mismatch for {result['key']}")
+    artifacts[result["path"]] = str(artifact)
+    if result.get("chapter_manifest"):
+        for remote, child, _local_relative in _chapter_artifacts(result, artifact_roots, bundle):
+            artifacts[remote] = str(child)
+
+
+def _prepare_ready_entry(entry, result, data, bundle, artifact_roots, reusable, artifacts):
+    validate_storage_path(result.get("path"))
+    remote = None
+    if not data.get("force_rebuild") and not data.get("bucket_migration"):
+        identity = reusable_object_key(
+            result.get("source_sha256", ""), result.get("profile", ""),
+            extension=result.get("source_extension", ""),
+            source_revision=result.get("source_revision", ""), key=result.get("key", ""),
+        )
+        remote = reusable.get(identity)
+    if remote:
+        for field in ("path", "bytes", "sha256", "reader_mode", "bucket"):
+            if field in remote:
+                entry[field] = remote[field]
+        entry.pop("reused", None)
+    else:
+        _add_local_artifacts(result, bundle, artifact_roots, artifacts)
+    if result.get("reader_mode") in BUCKET_READER_MODES or result.get("page_stream"):
+        entry["bucket"] = READER_ASSETS_BUCKET
+    if result.get("page_stream"):
+        entry["bucket"] = READER_ASSETS_BUCKET
+    if result.get("chapter_manifest"):
+        if data.get("bucket_migration"):
+            entry["chapter_manifest"] = bucket_chapter_path(result["chapter_manifest"])
+        entry["chapter_bucket"] = READER_ASSETS_BUCKET
+
+
+def _replace_rebuilt_artifact(entry, files, orphans):
+    for key, candidate in list(files.items()):
+        if candidate.get("status") == "ready" and candidate.get("path") == entry["path"]:
+            files[key] = {
+                **candidate,
+                "bytes": entry["bytes"],
+                "sha256": entry["sha256"],
+                "reader_mode": entry["reader_mode"],
+            }
+    for path, candidate in list(orphans.items()):
+        if candidate.get("path", path) == entry["path"]:
+            orphans[path] = {
+                **candidate,
+                "bytes": entry["bytes"],
+                "sha256": entry["sha256"],
+                "reader_mode": entry["reader_mode"],
+            }
+
+
+def _store_result_entry(files, orphans, result, entry):
+    entry.pop("reused", None)
+    previous = files.get(result["key"], {})
+    if (previous.get("status") == "ready" and previous.get("path")
+            and previous["path"] != entry.get("path")):
+        orphans.setdefault(previous["path"], orphan_entry(previous))
+    files[result["key"]] = entry
+    orphans.pop(entry.get("path", ""), None)
+
+
+def _apply_bundle_results(data, bundle, artifact_roots, files, orphans):
+    reusable = _reusable_artifacts(files, orphans)
     artifacts = {}
     for result in data["results"]:
         entry = {key: value for key, value in result.items() if key != "key"}
         if result.get("status") == "ready":
-            validate_storage_path(result.get("path"))
-            remote = None
-            if not data.get("force_rebuild") and not data.get("bucket_migration"):
-                identity = reusable_object_key(
-                    result.get("source_sha256", ""), result.get("profile", ""),
-                    extension=result.get("source_extension", ""),
-                    source_revision=result.get("source_revision", ""), key=result.get("key", ""),
-                )
-                remote = reusable.get(identity)
-            if remote:
-                for field in ("path", "bytes", "sha256", "reader_mode", "bucket"):
-                    if field in remote:
-                        entry[field] = remote[field]
-                entry.pop("reused", None)
-            else:
-                result_root = artifact_roots.get(result["path"], bundle)
-                artifact = result_root / result["path"]
-                if not artifact.is_file() or artifact.stat().st_size != result["bytes"]:
-                    raise ValueError(f"missing or invalid artifact for {result['key']}")
-                if file_sha256(artifact) != result["sha256"]:
-                    raise ValueError(f"artifact digest mismatch for {result['key']}")
-                artifacts[result["path"]] = str(artifact)
-                if result.get("chapter_manifest"):
-                    local_manifest = local_chapter_path(result["chapter_manifest"])
-                    local_prefix = Path(local_manifest).parent
-                    remote_prefix = Path(bucket_chapter_path(result["chapter_manifest"])).parent
-                    root = artifact_roots.get(result["chapter_manifest"], bundle) / local_prefix
-                    if not root.is_dir():
-                        raise ValueError(f"missing EPUB chapter bundle for {result['key']}")
-                    for child in sorted(root.rglob("*")):
-                        if child.is_file():
-                            path = (remote_prefix / child.relative_to(root)).as_posix()
-                            validate_storage_path(path)
-                            artifacts[path] = str(child)
-            if (result.get("reader_mode") in BUCKET_READER_MODES
-                    or result.get("page_stream")):
-                entry["bucket"] = READER_ASSETS_BUCKET
-            if result.get("page_stream"):
-                entry["bucket"] = READER_ASSETS_BUCKET
-            if result.get("chapter_manifest"):
-                if data.get("bucket_migration"):
-                    entry["chapter_manifest"] = bucket_chapter_path(result["chapter_manifest"])
-                entry["chapter_bucket"] = READER_ASSETS_BUCKET
+            _prepare_ready_entry(entry, result, data, bundle, artifact_roots, reusable, artifacts)
         elif result.get("status") != "failed":
             raise ValueError("unknown reader asset result status")
         elif files.get(result["key"], {}).get("status") == "ready":
@@ -525,30 +583,13 @@ def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None =
             })
             files[result["key"]] = previous
             continue
-        entry.pop("reused", None)
-        previous = files.get(result["key"], {})
-        if (previous.get("status") == "ready" and previous.get("path")
-                and previous["path"] != entry.get("path")):
-            orphans.setdefault(previous["path"], orphan_entry(previous))
-        files[result["key"]] = entry
-        orphans.pop(entry.get("path", ""), None)
+        _store_result_entry(files, orphans, result, entry)
         if data.get("force_rebuild") and entry.get("status") == "ready":
-            for key, candidate in list(files.items()):
-                if candidate.get("status") == "ready" and candidate.get("path") == entry["path"]:
-                    files[key] = {
-                        **candidate,
-                        "bytes": entry["bytes"],
-                        "sha256": entry["sha256"],
-                        "reader_mode": entry["reader_mode"],
-                    }
-            for path, candidate in list(orphans.items()):
-                if candidate.get("path", path) == entry["path"]:
-                    orphans[path] = {
-                        **candidate,
-                        "bytes": entry["bytes"],
-                        "sha256": entry["sha256"],
-                        "reader_mode": entry["reader_mode"],
-                    }
+            _replace_rebuilt_artifact(entry, files, orphans)
+    return artifacts
+
+
+def _updated_manifest(data, files, orphans):
     active_keys = set(data.get("active_keys", []))
     if data.get("authoritative_snapshot") is True:
         for key in set(files) - active_keys:
@@ -563,6 +604,23 @@ def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None =
         "orphans": dict(sorted(orphans.items())),
     }
     validate_manifest(updated)
+    return updated
+
+
+def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None = None,
+                  *, data_override: dict | None = None,
+                  artifact_roots: dict[str, Path] | None = None):
+    data = data_override if data_override is not None else load_bundle_data(bundle)
+    if data.get("version") != 1 or not isinstance(data.get("results"), list):
+        raise ValueError("invalid reader asset bundle")
+    artifact_roots = artifact_roots or {}
+    manifest = remote_manifest(api, repo_id, revision)
+    pdf_manifest = remote_pdf_manifest(api, repo_id, revision)
+    ocr_manifest = remote_pdf_ocr_manifest(api, repo_id, revision)
+    files = dict(manifest["files"])
+    orphans = dict(manifest.get("orphans", {}))
+    artifacts = _apply_bundle_results(data, bundle, artifact_roots, files, orphans)
+    updated = _updated_manifest(data, files, orphans)
     operations = [
         CommitOperationAdd(path_in_repo=path, path_or_fileobj=source)
         for path, source in sorted(artifacts.items())
@@ -573,12 +631,96 @@ def build_publish(api: HfApi, repo_id: str, bundle: Path, revision: str | None =
     return updated, operations
 
 
-def publish_bundle(api: HfApi, repo_id: str, bundle: Path, *, max_attempts: int = 20) -> tuple[dict, int]:
-    data = load_bundle_data(bundle)
-    reject_full_chm_epub_publication(data)
-    result_keys = {result.get("key") for result in data.get("results", []) if result.get("key")}
-    if type(api) is HfApi:
-        return publish_bucket_bundle(api, repo_id, bundle, data, result_keys, max_attempts)
+def _dataset_upload_results(api, data):
+    if type(api) is not HfApi:
+        return [result for result in data.get("results", []) if result.get("status") == "ready"]
+    return [result for result in data.get("results", [])
+            if result.get("status") == "ready"
+            and result.get("reader_mode") not in BUCKET_READER_MODES
+            and not (result.get("reader_mode") == "foliate" and result.get("chapter_manifest"))]
+
+
+def _upload_dataset_objects(api, repo_id, bundle, results):
+    for result in results:
+        artifact = bundle / result["path"]
+        if artifact.is_file():
+            api.upload_file(path_or_fileobj=str(artifact), path_in_repo=result["path"],
+                            repo_id=repo_id, repo_type="dataset",
+                            commit_message="Upload non-static Reader Asset")
+    return api.repo_info(repo_id=repo_id, repo_type="dataset").sha
+
+
+def _has_bucket_assets(result):
+    return (result.get("reader_mode") in BUCKET_READER_MODES or result.get("page_stream")
+            or result.get("chapter_manifest"))
+
+
+def _lifecycle_record(result, bundle):
+    item = dict(result)
+    item["bucket_paths"] = bucket_paths({"results": [result]}, bundle)
+    return asset_record(item)
+
+
+def _sync_dataset_lifecycle(index_root, bundle, data, token):
+    lifecycle_path = index_root / INDEX_FILES["lifecycle"]
+    try:
+        lifecycle = read_bucket_json(INDEX_FILES["lifecycle"], token)
+    except (FileNotFoundError, OSError, ValueError):
+        lifecycle = {"version": 1, "files": {}}
+    updates = []
+    for result in data.get("results", []):
+        if result.get("status") == "ready" and _has_bucket_assets(result):
+            updates.append(_lifecycle_record(result, bundle))
+    lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
+    lifecycle_path.write_text(json.dumps(merge_lifecycle(lifecycle, updates),
+                                         ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+                              encoding="utf-8")
+    _sync_bucket_with_retry(str(index_root), token, ["reader-index/**"])
+
+
+def _stage_dataset_indexes(api, bundle, data, manifest, operations):
+    index_root = bundle / INDEX_FILES["manifest"].split("/", 1)[0]
+    stage_index(index_root.parent, "manifest", canonical_json(manifest, pretty=True))
+    sidecar = next(operation for operation in operations if operation.path_in_repo == SIDECAR_NAME)
+    stage_index(index_root.parent, "sidecar", sidecar.path_or_fileobj)
+    bucket_token = os.environ.get("HF_TOKEN")
+    if bucket_token and type(api) is HfApi:
+        _sync_dataset_lifecycle(index_root.parent, bundle, data, bucket_token)
+
+
+def _retry_dataset_publication(exc, attempt, max_attempts):
+    status = shared.hf_status_code(exc)
+    if status in {429, 500, 502, 503, 504} and attempt + 1 < max_attempts:
+        delay = shared.hf_retry_delay(attempt) + random.uniform(0, 2)
+        print(f"transient Hugging Face upload error ({status}); retrying in {delay:.1f}s")
+        time.sleep(delay)
+        return True
+    if status not in {409, 412} or attempt + 1 == max_attempts:
+        return False
+    print(f"reader asset parent changed; rebuilding publication ({attempt + 2}/{max_attempts})")
+    time.sleep(random.uniform(0.5, min(8.0, 0.5 * (attempt + 1))))
+    return True
+
+
+def _commit_dataset_indexes(api, repo_id, bundle, data, revision):
+    manifest, operations = build_publish(api, repo_id, bundle, revision)
+    operations = [operation for operation in operations
+                  if operation.path_in_repo in {MANIFEST_NAME, SIDECAR_NAME}]
+    api.create_commit(
+        repo_id=repo_id, repo_type="dataset", operations=operations,
+        commit_message="Update reader assets", parent_commit=revision,
+    )
+    _stage_dataset_indexes(api, bundle, data, manifest, operations)
+    return manifest
+
+
+def _sync_dataset_bucket_artifacts(api, bundle, data):
+    bucket_token = os.environ.get("HF_TOKEN")
+    if bucket_token and type(api) is HfApi:
+        _sync_bucket_with_retry(str(bundle), bucket_token, bucket_paths(data, bundle))
+
+
+def _publish_dataset_bundle(api, repo_id, bundle, data, result_keys, max_attempts):
     baseline = None
     objects_uploaded = False
     bucket_uploaded = False
@@ -593,95 +735,51 @@ def publish_bundle(api: HfApi, repo_id: str, bundle: Path, *, max_attempts: int 
                 baseline = current_entries
             elif current_entries != baseline:
                 raise RuntimeError("reader asset key changed during publication retry")
-            dataset_objects = ([result for result in data.get("results", [])
-                                if result.get("status") == "ready"] if type(api) is not HfApi else
-                               [result for result in data.get("results", [])
-                                if result.get("status") == "ready"
-                                 and result.get("reader_mode") not in BUCKET_READER_MODES
-                                and not (result.get("reader_mode") == "foliate"
-                                         and result.get("chapter_manifest"))])
+            dataset_objects = _dataset_upload_results(api, data)
             if not objects_uploaded and dataset_objects:
-                for result in dataset_objects:
-                    artifact = bundle / result["path"]
-                    if artifact.is_file():
-                        api.upload_file(path_or_fileobj=str(artifact), path_in_repo=result["path"],
-                                        repo_id=repo_id, repo_type="dataset",
-                                        commit_message="Upload non-static Reader Asset")
-                revision = api.repo_info(repo_id=repo_id, repo_type="dataset").sha
+                revision = _upload_dataset_objects(api, repo_id, bundle, dataset_objects)
                 objects_uploaded = True
             if not bucket_uploaded:
-                bucket_token = os.environ.get("HF_TOKEN")
-                if bucket_token and type(api) is HfApi:
-                    _sync_bucket_with_retry(str(bundle), bucket_token, bucket_paths(data, bundle))
+                _sync_dataset_bucket_artifacts(api, bundle, data)
                 bucket_uploaded = True
-            manifest, operations = build_publish(api, repo_id, bundle, revision)
-            operations = [operation for operation in operations
-                          if operation.path_in_repo in {MANIFEST_NAME, SIDECAR_NAME}]
-            api.create_commit(
-                repo_id=repo_id, repo_type="dataset", operations=operations,
-                commit_message="Update reader assets", parent_commit=revision,
-            )
-            index_root = bundle / INDEX_FILES["manifest"].split("/", 1)[0]
-            stage_index(index_root.parent, "manifest", canonical_json(manifest, pretty=True))
-            sidecar_operation = next(operation for operation in operations
-                                     if operation.path_in_repo == SIDECAR_NAME)
-            stage_index(index_root.parent, "sidecar", sidecar_operation.path_or_fileobj)
-            bucket_token = os.environ.get("HF_TOKEN")
-            if bucket_token and type(api) is HfApi:
-                lifecycle_path = index_root.parent / INDEX_FILES["lifecycle"]
-                try:
-                    lifecycle = read_bucket_json(INDEX_FILES["lifecycle"], bucket_token)
-                except (FileNotFoundError, OSError, ValueError):
-                    lifecycle = {"version": 1, "files": {}}
-                lifecycle_updates = []
-                for result in data.get("results", []):
-                    if result.get("status") != "ready":
-                        continue
-                    if not (result.get("reader_mode") in BUCKET_READER_MODES or result.get("page_stream")
-                            or result.get("chapter_manifest")):
-                        continue
-                    result_with_paths = dict(result)
-                    result_with_paths["bucket_paths"] = bucket_paths({"results": [result]}, bundle)
-                    lifecycle_updates.append(asset_record(result_with_paths))
-                lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
-                lifecycle_path.write_text(json.dumps(merge_lifecycle(lifecycle, lifecycle_updates),
-                                                     ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-                                          encoding="utf-8")
-                _sync_bucket_with_retry(str(index_root.parent), bucket_token,
-                                        ["reader-index/**"])
+            manifest = _commit_dataset_indexes(api, repo_id, bundle, data, revision)
             return manifest, len(result_keys)
         except HfHubHTTPError as exc:
-            status = shared.hf_status_code(exc)
-            if status in {429, 500, 502, 503, 504} and attempt + 1 < max_attempts:
-                delay = shared.hf_retry_delay(attempt) + random.uniform(0, 2)
-                print(f"transient Hugging Face upload error ({status}); retrying in {delay:.1f}s")
-                time.sleep(delay)
-                continue
-            if status not in {409, 412} or attempt + 1 == max_attempts:
+            if not _retry_dataset_publication(exc, attempt, max_attempts):
                 raise
-            print(f"reader asset parent changed; rebuilding publication ({attempt + 2}/{max_attempts})")
-            time.sleep(random.uniform(0.5, min(8.0, 0.5 * (attempt + 1))))
     raise RuntimeError("reader asset publication retry limit reached")
 
 
-def publish_dataset_pdf_artifacts(api: HfApi, repo_id: str, data: dict,
-                                  bundle: Path, artifact_roots: dict[str, Path] | None = None,
-                                  max_attempts: int = 20) -> None:
-    """Publish non-page-stream Reader PDFs to the Dataset."""
-    if not any(result.get("status") == "ready" and result.get("reader_mode") == "pdf"
-               and not result.get("page_stream") for result in data.get("results", [])):
-        return
-    artifact_roots = artifact_roots or {}
+def publish_bundle(api: HfApi, repo_id: str, bundle: Path, *, max_attempts: int = 20) -> tuple[dict, int]:
+    data = load_bundle_data(bundle)
+    reject_full_chm_epub_publication(data)
+    result_keys = {result.get("key") for result in data.get("results", []) if result.get("key")}
+    if type(api) is HfApi:
+        return publish_bucket_bundle(api, repo_id, bundle, data, result_keys, max_attempts)
+    return _publish_dataset_bundle(api, repo_id, bundle, data, result_keys, max_attempts)
+
+
+def _dataset_pdf_artifacts(data, bundle, artifact_roots):
     artifacts = {}
     for result in data.get("results", []):
-        if (result.get("status") != "ready" or result.get("reader_mode") != "pdf"
-                or result.get("page_stream")):
+        if result.get("status") != "ready" or not _is_dataset_pdf(result):
             continue
         path = result.get("path")
         root = artifact_roots.get(path, bundle)
         if not isinstance(path, str) or not (root / path).is_file():
             raise ValueError(f"missing Dataset PDF artifact for {result.get('key')}")
         artifacts[path] = root / path
+    return artifacts
+
+
+def publish_dataset_pdf_artifacts(api: HfApi, repo_id: str, data: dict,
+                                  bundle: Path, artifact_roots: dict[str, Path] | None = None,
+                                  max_attempts: int = 20) -> None:
+    """Publish non-page-stream Reader PDFs to the Dataset."""
+    if not any(result.get("status") == "ready" and _is_dataset_pdf(result)
+               for result in data.get("results", [])):
+        return
+    artifacts = _dataset_pdf_artifacts(data, bundle, artifact_roots or {})
     if not artifacts:
         return
     for attempt in range(max_attempts):
@@ -700,6 +798,41 @@ def publish_dataset_pdf_artifacts(api: HfApi, repo_id: str, data: dict,
                 raise
             time.sleep(shared.hf_retry_delay(attempt) + random.uniform(0, 2))
     raise RuntimeError("Dataset PDF publication retry limit reached")
+
+
+def _read_merged_bucket_lifecycle(data, bundle, artifact_roots, token):
+    lifecycle = {"version": 1, "files": {}, "orphans": {}}
+    try:
+        lifecycle = read_bucket_json(INDEX_FILES["lifecycle"], token)
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    updates = []
+    for result in data.get("results", []):
+        if result.get("status") != "ready" or _is_dataset_pdf(result) or not _has_bucket_assets(result):
+            continue
+        root = (artifact_roots or {}).get(result.get("path"), bundle)
+        updates.append(_lifecycle_record(result, root))
+    return merge_lifecycle(lifecycle, updates)
+
+
+def _upload_bucket_indexes(manifest, operations, lifecycle, token):
+    with tempfile.TemporaryDirectory(prefix="reader-index-") as root:
+        index_root = Path(root) / "reader-index"
+        index_root.mkdir(parents=True, exist_ok=True)
+        (index_root / "manifest.json").write_bytes(canonical_json(manifest, pretty=True))
+        sidecar = next(operation.path_or_fileobj for operation in operations
+                       if operation.path_in_repo == SIDECAR_NAME)
+        if isinstance(sidecar, str):
+            sidecar = Path(sidecar).read_bytes()
+        (index_root / SIDECAR_NAME).write_bytes(sidecar)
+        (index_root / INDEX_FILES["lifecycle"].rsplit("/", 1)[-1]).write_text(
+            json.dumps(lifecycle, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8")
+        if s3_upload_enabled(READER_ASSETS_BUCKET):
+            s3_upload_tree(root, READER_ASSETS_BUCKET)
+        else:
+            sync_bucket(root, f"hf://buckets/{READER_ASSETS_BUCKET}",
+                        include=["reader-index/**"], token=token, quiet=False)
 
 
 def publish_bucket_bundle(api: HfApi, repo_id: str, bundle: Path, data: dict,
@@ -723,42 +856,8 @@ def publish_bucket_bundle(api: HfApi, repo_id: str, bundle: Path, data: dict,
             artifacts = artifact_files(data, artifact_roots or {}, bundle)
             if artifacts:
                 sync_artifacts(artifacts, token, READER_ASSETS_BUCKET)
-            lifecycle = {"version": 1, "files": {}, "orphans": {}}
-            try:
-                lifecycle = read_bucket_json(INDEX_FILES["lifecycle"], token)
-            except (FileNotFoundError, OSError, ValueError):
-                pass
-            updates = []
-            for result in data.get("results", []):
-                if result.get("status") != "ready":
-                    continue
-                if result.get("reader_mode") == "pdf" and not result.get("page_stream"):
-                    continue
-                if not (result.get("reader_mode") in BUCKET_READER_MODES or result.get("page_stream")
-                        or result.get("chapter_manifest")):
-                    continue
-                item = dict(result)
-                item["bucket_paths"] = bucket_paths(
-                    {"results": [result]}, (artifact_roots or {}).get(result.get("path"), bundle))
-                updates.append(asset_record(item))
-            lifecycle = merge_lifecycle(lifecycle, updates)
-            with tempfile.TemporaryDirectory(prefix="reader-index-") as root:
-                index_root = Path(root) / "reader-index"
-                index_root.mkdir(parents=True, exist_ok=True)
-                (index_root / "manifest.json").write_bytes(canonical_json(manifest, pretty=True))
-                sidecar = next(operation.path_or_fileobj for operation in operations
-                               if operation.path_in_repo == SIDECAR_NAME)
-                if isinstance(sidecar, str):
-                    sidecar = Path(sidecar).read_bytes()
-                (index_root / SIDECAR_NAME).write_bytes(sidecar)
-                (index_root / INDEX_FILES["lifecycle"].rsplit("/", 1)[-1]).write_text(
-                    json.dumps(lifecycle, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-                    encoding="utf-8")
-                if s3_upload_enabled(READER_ASSETS_BUCKET):
-                    s3_upload_tree(root, READER_ASSETS_BUCKET)
-                else:
-                    sync_bucket(root, f"hf://buckets/{READER_ASSETS_BUCKET}",
-                                include=["reader-index/**"], token=token, quiet=False)
+            lifecycle = _read_merged_bucket_lifecycle(data, bundle, artifact_roots, token)
+            _upload_bucket_indexes(manifest, operations, lifecycle, token)
             return manifest, len(result_keys)
         except HfHubHTTPError as exc:
             status = shared.hf_status_code(exc)

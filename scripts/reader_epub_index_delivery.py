@@ -72,59 +72,56 @@ def _expected_raw(candidate):
     return hashlib.sha256((json.dumps(candidate,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode('utf8')).hexdigest()
 
 
-def apply_once(index_store,stage_store,current,*,checkpoints,protections,objects,revalidate,read_bytes):
-    if current['record']['state']!='prepared':raise ValueError('EPUB index is not prepared; reconcile instead')
-    active=_active(index_store,current);stage=_stage(stage_store,active);plan=stage.intent['plan']
-    canonical,path,shard=_parents(checkpoints,plan)
+def _verify_shard_parent(active,shard):
     if (hashlib.sha256((shard.etag or 'absent').encode()).hexdigest()!=active['intent']['parent_etag_sha256']
             or (shard.raw_sha256 or hashlib.sha256(b'absent').hexdigest())!=active['intent']['parent_raw_sha256']):
         raise ValueError('EPUB shard validator or exact bytes changed before index write')
-    new=active['intent']['candidate'];selected=set(s['key'] for s in plan['sources'])
+
+
+def _selected_checkpoint_time(new,selected):
     times={row.get('checkpointed_at') for row in new['files'] if row['key'] in selected}
     if len(times)!=1:raise ValueError('EPUB selected checkpoint time differs')
+    return times.pop()
+
+
+def _verify_candidate(stage_store,stage,plan,canonical,shard,active,*,protections,objects,revalidate,read_bytes):
+    new=active['intent']['candidate'];selected=set(s['key'] for s in plan['sources'])
+    checkpointed_at=_selected_checkpoint_time(new,selected)
     checked=preview.inspect(stage_store,plan['operation'],canonical.value,{} if shard.value is None else shard.value,
-        protections=protections,objects=objects,revalidate=revalidate,read_bytes=read_bytes,checkpointed_at=times.pop())
+        protections=protections,objects=objects,revalidate=revalidate,read_bytes=read_bytes,checkpointed_at=checkpointed_at)
     if checked['candidate']!=new or checked['candidate_sha256']!=active['intent']['candidate_sha256']:
         raise ValueError('EPUB candidate changed before index write')
+    return new
+
+
+def _assert_checkpoints_unchanged(checkpoints,canonical,path,shard,message):
     if checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)!=canonical or checkpoints.read(READER_ASSETS_BUCKET,path)!=shard:
-        raise ValueError('EPUB index parent changed during verification')
-    claimed=tx.claim(index_store,current)
-    _active(index_store,claimed)
-    # Check the other mutable root and the exact shard validator again after the
-    # durable claim; neither read is an external writer fence.
-    if checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)!=canonical or checkpoints.read(READER_ASSETS_BUCKET,path)!=shard:
-        raise ValueError('EPUB index parent changed after claim; inspect before recovery')
-    _active(index_store,claimed)
-    checkpoints.write_once(READER_ASSETS_BUCKET,path,new,shard.etag,operation_id=plan['operation'])
-    observed=checkpoints.read(READER_ASSETS_BUCKET,path)
-    if observed.raw_sha256!=_expected_raw(new):raise ValueError('EPUB index readback differs')
+        raise ValueError(message)
+
+
+def _assert_canonical_unchanged(checkpoints,canonical,message):
     if checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)!=canonical:
-        raise ValueError('EPUB canonical index changed after shard write')
-    _stage(stage_store,claimed)
-    # The pre-write verifier expects the parent shard; after our successful
-    # CAS that condition is intentionally false. Post-write revalidation must
-    # instead inspect the candidate and pinned consumers without replaying.
-    revalidate.after_write(plan,stage.intent['preview'],new)
-    if (checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)!=canonical
-            or checkpoints.read(READER_ASSETS_BUCKET,path)!=observed):
-        raise ValueError('EPUB index changed during post-write observation')
-    _stage(stage_store,claimed)
-    return tx.record_observed(index_store,claimed,snapshot=observed)
+        raise ValueError(message)
 
 
-def reconcile(index_store,stage_store,operation,*,checkpoints,protections,objects,revalidate):
-    """Read exact intended shard and protections after unknown outcome; never write the shard."""
+def _recovery_current(index_store,operation):
     current=tx.load(index_store,operation)
     if current is None or current['record']['state']!='write-intent':
         raise ValueError('EPUB index has no unresolved write intent')
-    stage=_stage(stage_store,current);plan=stage.intent['plan'];intent=current['intent']
+    return current
+
+
+def _verify_recovery_parents(checkpoints,intent):
     canonical=checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)
     if canonical.value is None or tx.digest(canonical.value)!=intent['parent_canonical_sha256']:
         raise ValueError('EPUB canonical index changed during recovery')
     observed=checkpoints.read(READER_ASSETS_BUCKET,intent['shard_path'])
     if observed.value!=intent['candidate'] or observed.raw_sha256!=_expected_raw(intent['candidate']):
         raise ValueError('EPUB shard does not contain the exact intended candidate; recovery remains unresolved')
-    revalidate.after_write(plan,stage.intent['preview'],intent['candidate'])
+    return canonical,observed
+
+
+def _verify_recovery_artifacts(stage,operation,plan,protections,objects):
     try:
         from . import reader_epub_protection as protection,search_snapshot
     except ImportError:
@@ -137,9 +134,44 @@ def reconcile(index_store,stage_store,operation,*,checkpoints,protections,object
         for item in action['files']:
             if objects.inspect(action['root'],item['path'])!={'sha256':item['sha256'],'bytes':item['bytes']}:
                 raise ValueError('EPUB object changed during index recovery')
+
+
+def apply_once(index_store,stage_store,current,*,checkpoints,protections,objects,revalidate,read_bytes):
+    if current['record']['state']!='prepared':raise ValueError('EPUB index is not prepared; reconcile instead')
+    active=_active(index_store,current);stage=_stage(stage_store,active);plan=stage.intent['plan']
+    canonical,path,shard=_parents(checkpoints,plan)
+    _verify_shard_parent(active,shard)
+    new=_verify_candidate(stage_store,stage,plan,canonical,shard,active,
+        protections=protections,objects=objects,revalidate=revalidate,read_bytes=read_bytes)
+    _assert_checkpoints_unchanged(checkpoints,canonical,path,shard,'EPUB index parent changed during verification')
+    claimed=tx.claim(index_store,current)
+    _active(index_store,claimed)
+    # Check the other mutable root and the exact shard validator again after the
+    # durable claim; neither read is an external writer fence.
+    _assert_checkpoints_unchanged(checkpoints,canonical,path,shard,'EPUB index parent changed after claim; inspect before recovery')
+    _active(index_store,claimed)
+    checkpoints.write_once(READER_ASSETS_BUCKET,path,new,shard.etag,operation_id=plan['operation'])
+    observed=checkpoints.read(READER_ASSETS_BUCKET,path)
+    if observed.raw_sha256!=_expected_raw(new):raise ValueError('EPUB index readback differs')
+    _assert_canonical_unchanged(checkpoints,canonical,'EPUB canonical index changed after shard write')
+    _stage(stage_store,claimed)
+    # The pre-write verifier expects the parent shard; after our successful
+    # CAS that condition is intentionally false. Post-write revalidation must
+    # instead inspect the candidate and pinned consumers without replaying.
+    revalidate.after_write(plan,stage.intent['preview'],new)
+    _assert_checkpoints_unchanged(checkpoints,canonical,path,observed,'EPUB index changed during post-write observation')
+    _stage(stage_store,claimed)
+    return tx.record_observed(index_store,claimed,snapshot=observed)
+
+
+def reconcile(index_store,stage_store,operation,*,checkpoints,protections,objects,revalidate):
+    """Read exact intended shard and protections after unknown outcome; never write the shard."""
+    current=_recovery_current(index_store,operation)
+    stage=_stage(stage_store,current);plan=stage.intent['plan'];intent=current['intent']
+    canonical,observed=_verify_recovery_parents(checkpoints,intent)
     revalidate.after_write(plan,stage.intent['preview'],intent['candidate'])
-    if (checkpoints.read(READER_ASSETS_BUCKET,CANONICAL)!=canonical
-            or checkpoints.read(READER_ASSETS_BUCKET,intent['shard_path'])!=observed):
-        raise ValueError('EPUB index changed during recovery')
+    _verify_recovery_artifacts(stage,operation,plan,protections,objects)
+    revalidate.after_write(plan,stage.intent['preview'],intent['candidate'])
+    _assert_checkpoints_unchanged(checkpoints,canonical,intent['shard_path'],observed,'EPUB index changed during recovery')
     _stage(stage_store,current)
     return tx.record_observed(index_store,current,snapshot=observed)

@@ -22,7 +22,7 @@ except ImportError:
 BUCKET = shared.PDF_PAGES_BUCKET
 
 
-def report_from_graph(report: dict, sizes: dict | None = None) -> dict:
+def _graph_inventory(report):
     if not isinstance(report, dict) or not isinstance(report.get('buckets'), dict):
         raise ValueError('invalid graph report')
     missing = sorted(set(graph.BUCKETS) - set(report['buckets']))
@@ -34,6 +34,10 @@ def report_from_graph(report: dict, sizes: dict | None = None) -> dict:
     candidates = data.get('candidates', []) if complete else []
     if not isinstance(candidates, list) or any(not isinstance(path, str) for path in candidates):
         raise ValueError('invalid page candidate paths')
+    return missing, complete, candidates
+
+
+def _candidate_groups(candidates, sizes):
     sizes = sizes or {}
     groups = {}
     for prefix in ('derived/', 'objects/'):
@@ -43,6 +47,12 @@ def report_from_graph(report: dict, sizes: dict | None = None) -> dict:
                           'known_bytes': sum(sizes.get((BUCKET, path), 0) for path in paths),
                           'sizes_complete': all((BUCKET, path) in sizes for path in paths),
                           'by_name': dict(sorted(counts.items())), 'paths': paths}
+    return groups
+
+
+def report_from_graph(report: dict, sizes: dict | None = None) -> dict:
+    missing, complete, candidates = _graph_inventory(report)
+    groups = _candidate_groups(candidates, sizes)
     return {'version': 1, 'kind': 'pdf-page-cleanup-report', 'bucket': BUCKET,
             'source_report_trusted': False, 'graph_complete': complete, 'missing_inventories': missing,
             'blockers': report.get('blockers', []), 'scanned_at': report.get('scanned_at'),

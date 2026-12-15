@@ -49,16 +49,81 @@ def _current(journal, transaction: str, bundle: Path) -> tx.Current:
     return current
 
 
-def _run(mode: str, transaction: str, *, bundle: Path, token: str, api, journal, pointer_store,
-         timeout: int, poll: int, sleep, clock, step) -> dict:
+def _validate_request(mode: str, transaction: str, timeout: int, poll: int) -> None:
     if (mode not in {'fresh', 'resume'} or not isinstance(transaction, str) or not tx.ID.fullmatch(transaction)
             or type(timeout) is not int or not 1 <= timeout <= 4 * 3600
             or type(poll) is not int or not 1 <= poll <= 300):
         raise ValueError('invalid CCRD release driver request')
-    deadline = clock() + timeout
-    initial = _current(journal, transaction, bundle)
+
+
+def _require_fresh_initial(mode: str, initial: tx.Current) -> None:
     if mode == 'fresh' and initial.record['state'] != 'space-claimed':
         raise ValueError('fresh CCRD release must follow the exact claimed Space activation')
+
+
+def _complete_result(transaction: str, current: tx.Current, last_verified_head) -> dict:
+    status = 'complete' if last_verified_head == current.head_raw else 'already-complete-unchecked'
+    return {'kind': 'ccrd-release-drive', 'status': status, 'transaction': transaction,
+            'generation': current.record['candidate_generation'], 'external_writers_verified': False}
+
+
+def _waiting_result(transaction: str, current: tx.Current, state: str) -> dict:
+    return {'kind': 'ccrd-release-drive', 'status': 'waiting', 'state': state, 'transaction': transaction,
+            'generation': current.record['candidate_generation'], 'external_writers_verified': False}
+
+
+def _manual_recovery_result(transaction: str, state: str) -> dict:
+    # A prior process may have died before or after its Space or pointer request.
+    # Never create a commit or replay an inherited intent from a resumed driver.
+    return {'kind': 'ccrd-release-drive', 'status': 'manual-recovery', 'state': state,
+            'transaction': transaction, 'external_writers_verified': False}
+
+
+def _status_result(transaction: str, current: tx.Current, state: str, last_verified_head,
+                   deadline: float, clock) -> dict | None:
+    if state not in STATES:
+        raise ValueError('CCRD release is not in a forward state; inspect rollback or conflict')
+    if state == 'complete':
+        return _complete_result(transaction, current, last_verified_head)
+    if clock() >= deadline:
+        return _waiting_result(transaction, current, state)
+    if state in {'prepared', 'space-intent'}:
+        return _manual_recovery_result(transaction, state)
+    return None
+
+
+def _observe_space(transaction: str, common: dict, deadline: float, poll: int, sleep, clock, step) -> bool:
+    try:
+        result = step('observe-space', transaction, **common)
+    except recovery.RuntimePending:
+        sleep(min(poll, max(0, deadline - clock())))
+        return True
+    if not result['result'].get('journal_advanced'):
+        sleep(poll)
+    return False
+
+
+def _observe_pointer(transaction: str, common: dict, poll: int, sleep, step) -> None:
+    result = step('observe-pointer', transaction, **common)
+    if not result['result'].get('journal_advanced'):
+        sleep(poll)
+
+
+def _finish(transaction: str, *, bundle: Path, journal, common: dict, step) -> str:
+    result = step('finish', transaction, **common)
+    after = _current(journal, transaction, bundle)
+    if (after.record['state'] != 'complete' or result.get('state') != 'complete'
+            or result.get('sequence') != after.record['sequence']):
+        raise ValueError('CCRD verified completion does not match its journal')
+    return after.head_raw
+
+
+def _run(mode: str, transaction: str, *, bundle: Path, token: str, api, journal, pointer_store,
+         timeout: int, poll: int, sleep, clock, step) -> dict:
+    _validate_request(mode, transaction, timeout, poll)
+    deadline = clock() + timeout
+    initial = _current(journal, transaction, bundle)
+    _require_fresh_initial(mode, initial)
     # A freshly created pointer intent can be dispatched once by this process.
     # An intent inherited from a terminated process is never replayed.
     pointer_intent_owned = False
@@ -66,54 +131,27 @@ def _run(mode: str, transaction: str, *, bundle: Path, token: str, api, journal,
     while True:
         current = _current(journal, transaction, bundle)
         state = current.record['state']
-        if state not in STATES:
-            raise ValueError('CCRD release is not in a forward state; inspect rollback or conflict')
-        if state == 'complete':
-            if last_verified_head != current.head_raw:
-                return {'kind': 'ccrd-release-drive', 'status': 'already-complete-unchecked',
-                        'transaction': transaction, 'generation': current.record['candidate_generation'],
-                        'external_writers_verified': False}
-            return {'kind': 'ccrd-release-drive', 'status': 'complete', 'transaction': transaction,
-                    'generation': current.record['candidate_generation'], 'external_writers_verified': False}
-        if clock() >= deadline:
-            return {'kind': 'ccrd-release-drive', 'status': 'waiting', 'state': state, 'transaction': transaction,
-                    'generation': current.record['candidate_generation'], 'external_writers_verified': False}
+        result = _status_result(transaction, current, state, last_verified_head, deadline, clock)
+        if result is not None:
+            return result
         # Every dispatched step is independently guarded, including an
         # observation after an uncertain write or a retry after RuntimePending.
         common = {'bundle': bundle, 'token': token, 'api': api, 'journal': journal, 'pointer_store': pointer_store}
-        if state in {'prepared', 'space-intent'}:
-            # A prior process may have died before or after its Space request.
-            # Never create a commit from a resumed driver.
-            return {'kind': 'ccrd-release-drive', 'status': 'manual-recovery', 'state': state,
-                    'transaction': transaction, 'external_writers_verified': False}
         if state == 'space-claimed':
-            try:
-                result = step('observe-space', transaction, **common)
-            except recovery.RuntimePending:
-                sleep(min(poll, max(0, deadline - clock())))
+            if _observe_space(transaction, common, deadline, poll, sleep, clock, step):
                 continue
-            if not result['result'].get('journal_advanced'):
-                sleep(poll)
         elif state == 'space-verified':
             step('start-pointer', transaction, **common)
             pointer_intent_owned = True
         elif state == 'pointer-intent':
             if not pointer_intent_owned:
-                return {'kind': 'ccrd-release-drive', 'status': 'manual-recovery', 'state': state,
-                        'transaction': transaction, 'external_writers_verified': False}
+                return _manual_recovery_result(transaction, state)
             pointer_intent_owned = False
             step('apply-pointer', transaction, **common)
         elif state == 'pointer-claimed':
-            result = step('observe-pointer', transaction, **common)
-            if not result['result'].get('journal_advanced'):
-                sleep(poll)
+            _observe_pointer(transaction, common, poll, sleep, step)
         elif state == 'pointer-verified':
-            result = step('finish', transaction, **common)
-            after = _current(journal, transaction, bundle)
-            if (after.record['state'] != 'complete' or result.get('state') != 'complete'
-                    or result.get('sequence') != after.record['sequence']):
-                raise ValueError('CCRD verified completion does not match its journal')
-            last_verified_head = after.head_raw
+            last_verified_head = _finish(transaction, bundle=bundle, journal=journal, common=common, step=step)
 
 
 def start(bundle: Path, *, metadata_root: Path, token: str, api, journal, pointer_store,

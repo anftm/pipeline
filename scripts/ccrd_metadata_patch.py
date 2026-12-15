@@ -107,63 +107,93 @@ class JsonWriter:
                 self.output.write(b',')
             frame['first'] = False
 
+    def _map_key(self, value):
+        if not self.stack or self.stack[-1]['kind'] != 'map' or self.after_key:
+            raise ValueError('invalid JSON map key')
+        frame = self.stack[-1]
+        if not frame['first']:
+            self.output.write(b',')
+        frame['first'] = False
+        self.output.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode() + b':')
+        self.after_key = True
+
+    def _start_container(self, kind):
+        self._value()
+        self.output.write(b'{' if kind == 'start_map' else b'[')
+        self.stack.append({'kind': 'map' if kind == 'start_map' else 'array', 'first': True})
+
+    def _end_container(self, kind):
+        expected = 'map' if kind == 'end_map' else 'array'
+        if not self.stack or self.stack.pop()['kind'] != expected or self.after_key:
+            raise ValueError('invalid JSON container ending')
+        self.output.write(b'}' if kind == 'end_map' else b']')
+
+    def _scalar(self, value):
+        self._value()
+        self.output.write(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode())
+
     def event(self, kind, value):
         if kind == 'map_key':
-            if not self.stack or self.stack[-1]['kind'] != 'map' or self.after_key:
-                raise ValueError('invalid JSON map key')
-            frame = self.stack[-1]
-            if not frame['first']:
-                self.output.write(b',')
-            frame['first'] = False
-            self.output.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode() + b':')
-            self.after_key = True
+            self._map_key(value)
         elif kind in ('start_map', 'start_array'):
-            self._value()
-            self.output.write(b'{' if kind == 'start_map' else b'[')
-            self.stack.append({'kind': 'map' if kind == 'start_map' else 'array', 'first': True})
+            self._start_container(kind)
         elif kind in ('end_map', 'end_array'):
-            expected = 'map' if kind == 'end_map' else 'array'
-            if not self.stack or self.stack.pop()['kind'] != expected or self.after_key:
-                raise ValueError('invalid JSON container ending')
-            self.output.write(b'}' if kind == 'end_map' else b']')
+            self._end_container(kind)
         elif kind in ('string', 'number', 'boolean', 'null'):
-            self._value()
-            self.output.write(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode())
+            self._scalar(value)
         else:
             raise ValueError('unsupported JSON event')
+
+
+def _buffer_event(builder, event, value, depth):
+    builder.event(event, value)
+    if event in ('start_map', 'start_array'):
+        depth += 1
+    elif event in ('end_map', 'end_array'):
+        depth -= 1
+    return depth
+
+
+def _write_buffered_item(item, writer, compressed, replacement, old_item):
+    replaced = 0
+    if isinstance(item, dict) and item.get('doc_id') == 'CW:0':
+        if item != old_item:
+            raise ValueError('CW:0 metadata changed between reads')
+        item = replacement
+        replaced = 1
+    writer._value()
+    compressed.write(json.dumps(item, ensure_ascii=False, sort_keys=True,
+                                separators=(',', ':'), allow_nan=False).encode())
+    return replaced
+
+
+def _rewrite_json_events(source, writer, compressed, target, replacement, old_item):
+    skip = 0
+    replaced = 0
+    for prefix, event, value in ijson.parse(LimitedReader(source, MAX_EXPANDED), use_float=True):
+        if not skip and prefix == target and event == 'start_map':
+            # Buffer only one bounded entry, then replace it if its ID matches.
+            from ijson.common import ObjectBuilder
+            builder = ObjectBuilder(); builder.event(event, value); skip = 1
+            continue
+        if skip:
+            skip = _buffer_event(builder, event, value, skip)
+            if skip == 0:
+                replaced += _write_buffered_item(builder.value, writer, compressed, replacement, old_item)
+            continue
+        writer.event(event, value)
+    if writer.stack or writer.after_key or replaced != 1:
+        raise ValueError('CW:0 metadata rewrite is incomplete')
 
 
 def rewrite(source: Path, output: Path, relative: str, old_item: dict, updates: dict) -> None:
     target = _item_prefix(relative)
     replacement = {**old_item, **updates}
-    skip = 0
-    replaced = 0
     with _open(source) as src, output.open('xb') as raw:
         compressed = gzip.GzipFile(filename='', mode='wb', fileobj=raw, compresslevel=9, mtime=0) if relative.endswith('.gz') else raw
         try:
             writer = JsonWriter(compressed)
-            for prefix, event, value in ijson.parse(LimitedReader(src, MAX_EXPANDED), use_float=True):
-                if not skip and prefix == target and event == 'start_map':
-                    # Buffer only one bounded entry, then replace it if its ID matches.
-                    from ijson.common import ObjectBuilder
-                    builder = ObjectBuilder(); builder.event(event, value); skip = 1
-                    continue
-                if skip:
-                    builder.event(event, value)
-                    if event in ('start_map', 'start_array'): skip += 1
-                    elif event in ('end_map', 'end_array'): skip -= 1
-                    if skip == 0:
-                        item = builder.value
-                        if isinstance(item, dict) and item.get('doc_id') == 'CW:0':
-                            if item != old_item: raise ValueError('CW:0 metadata changed between reads')
-                            item = replacement; replaced += 1
-                        writer._value()
-                        compressed.write(json.dumps(item, ensure_ascii=False, sort_keys=True,
-                                                    separators=(',', ':'), allow_nan=False).encode())
-                    continue
-                writer.event(event, value)
-            if writer.stack or writer.after_key or replaced != 1:
-                raise ValueError('CW:0 metadata rewrite is incomplete')
+            _rewrite_json_events(src, writer, compressed, target, replacement, old_item)
         finally:
             if compressed is not raw:
                 compressed.close()
@@ -214,30 +244,35 @@ def _input(root: Path, relative: str) -> Path:
     return path
 
 
-def build(root: Path, output: Path, *, expected: dict, old_text: str, new_text: str,
-          manifest: dict) -> dict:
-    try:
-        from . import ccrd_metadata_inventory as inventory
-    except ImportError:
-        import ccrd_metadata_inventory as inventory
+def _validate_expected(expected):
     if not isinstance(expected, dict) or set(expected) != set(PATHS):
         raise ValueError('exact CCRD metadata input identities are required')
-    complete = inventory.inventory(manifest, root)
-    inventory.classify(complete)
-    if any(complete['files'][name]['identity'] != expected[name] for name in PATHS):
-        raise ValueError('CCRD metadata patch identities differ from complete parent inventory')
+
+
+def _text_sizes(old_text, new_text):
     old_size, new_size = len(old_text.encode()), len(new_text.encode())
     if not old_text or not new_text or old_text == new_text or max(old_size, new_size) > 32 * 1024 * 1024:
         raise ValueError('CCRD text change is empty, unchanged or oversized')
+    return old_size, new_size
+
+
+def _validate_output_path(root, output):
     if (output.exists() or output.is_symlink() or root.resolve() == output.resolve()
             or root.resolve() in output.resolve().parents or output.resolve() in root.resolve().parents):
         raise ValueError('metadata output must be a new directory outside input root')
+
+
+def _collect_inputs(root, expected):
     inputs = {}
     for relative in PATHS:
         path = _input(root, relative)
         if identity(path) != expected[relative]:
             raise ValueError('CCRD metadata input identity differs: ' + relative)
         inputs[relative] = (_selected(path, relative), path)
+    return inputs
+
+
+def _write_outputs(output, expected, inputs, old_size, new_size, old_text, new_text):
     output.mkdir(parents=False, exist_ok=False, mode=0o700)
     results = {}
     try:
@@ -253,6 +288,24 @@ def build(root: Path, output: Path, *, expected: dict, old_text: str, new_text: 
     except BaseException:
         shutil.rmtree(output)
         raise
+    return results
+
+
+def build(root: Path, output: Path, *, expected: dict, old_text: str, new_text: str,
+          manifest: dict) -> dict:
+    try:
+        from . import ccrd_metadata_inventory as inventory
+    except ImportError:
+        import ccrd_metadata_inventory as inventory
+    _validate_expected(expected)
+    complete = inventory.inventory(manifest, root)
+    inventory.classify(complete)
+    if any(complete['files'][name]['identity'] != expected[name] for name in PATHS):
+        raise ValueError('CCRD metadata patch identities differ from complete parent inventory')
+    old_size, new_size = _text_sizes(old_text, new_text)
+    _validate_output_path(root, output)
+    inputs = _collect_inputs(root, expected)
+    results = _write_outputs(output, expected, inputs, old_size, new_size, old_text, new_text)
     return {'version': 1, 'kind': 'ccrd-cw0-local-metadata-candidate', 'files': results,
             'parent_generation': complete['generation'], 'parent_metadata_members': len(complete['files']),
             'old_bytes': old_size, 'new_bytes': new_size, 'all_other_json_values_verified': True,

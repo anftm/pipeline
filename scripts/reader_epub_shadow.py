@@ -90,6 +90,19 @@ def download(url, target, token):
         raise ValueError('empty EPUB source')
 
 
+def _verify_changed_download(row, sha, git):
+    if row['proof'] == 'current-lfs-sha256':
+        if sha != row['current_source_sha256']:
+            raise ValueError('downloaded EPUB differs from pinned LFS bytes')
+    elif row['proof'] == 'exact-revision-git-blobs':
+        if git != row['current_git_blob']:
+            raise ValueError('downloaded EPUB differs from pinned Git blob')
+    else:
+        raise ValueError('unverified EPUB content-change proof')
+    if sha == row['previous_source_sha256']:
+        raise ValueError('EPUB content is unchanged despite candidate proof')
+
+
 def source_identity(path: Path, row: dict) -> dict:
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_SOURCE:
         raise ValueError('invalid bounded EPUB source')
@@ -100,16 +113,7 @@ def source_identity(path: Path, row: dict) -> dict:
             count += len(chunk); digest.update(chunk); blob.update(chunk)
     sha, git = digest.hexdigest(), blob.hexdigest()
     if row['reason'] == 'content_changed':
-        if row['proof'] == 'current-lfs-sha256':
-            if sha != row['current_source_sha256']:
-                raise ValueError('downloaded EPUB differs from pinned LFS bytes')
-        elif row['proof'] == 'exact-revision-git-blobs':
-            if git != row['current_git_blob']:
-                raise ValueError('downloaded EPUB differs from pinned Git blob')
-        else:
-            raise ValueError('unverified EPUB content-change proof')
-        if sha == row['previous_source_sha256']:
-            raise ValueError('EPUB content is unchanged despite candidate proof')
+        _verify_changed_download(row, sha, git)
     elif row['reason'] == 'not_mapped':
         if row.get('proof') != 'unmapped-lfs-sha256' or sha != row.get('current_source_sha256'):
             raise ValueError('downloaded unmapped EPUB differs from pinned LFS bytes')
@@ -118,34 +122,46 @@ def source_identity(path: Path, row: dict) -> dict:
     return {'sha256': sha, 'git_blob': git, 'bytes': count}
 
 
+def _validate_changed_parent(source):
+    if (not re.fullmatch(r'[0-9a-f]{40}', str(source['previous_revision'] or ''))
+            or not re.fullmatch(r'[0-9a-f]{64}', str(source['previous_source_sha256'] or ''))
+            or source['previous_revision'] == source['source_revision']
+            or not isinstance(source['previous_manifest'], str) or not source['previous_manifest']):
+        raise ValueError('EPUB changed-source parent identity is invalid')
+
+
+def _validate_changed_git_proof(source):
+    if (source['current_source_sha256'] is not None
+            or not re.fullmatch(r'[0-9a-f]{40}', str(source['previous_git_blob'] or ''))
+            or not re.fullmatch(r'[0-9a-f]{40}', str(source['current_git_blob'] or ''))
+            or source['previous_git_blob'] == source['current_git_blob']):
+        raise ValueError('EPUB changed-source Git proof is invalid')
+
+
+def _validate_changed_proof(source):
+    if source['proof'] == 'current-lfs-sha256':
+        if (not re.fullmatch(r'[0-9a-f]{64}', str(source['current_source_sha256'] or ''))
+                or source['current_source_sha256'] == source['previous_source_sha256']
+                or source['previous_git_blob'] is not None or source['current_git_blob'] is not None):
+            raise ValueError('EPUB changed-source LFS proof is invalid')
+    elif source['proof'] == 'exact-revision-git-blobs':
+        _validate_changed_git_proof(source)
+    else:
+        raise ValueError('EPUB changed-source proof is invalid')
+
+
 def _safe_receipt(plan):
     """Project only immutable, non-secret source identities needed to resume."""
-    fields=('key','repo','path','source_revision','reason','proof','previous_revision',
-            'previous_source_sha256','current_source_sha256','previous_git_blob','current_git_blob','previous_manifest')
-    rows=[]
+    fields = ('key', 'repo', 'path', 'source_revision', 'reason', 'proof', 'previous_revision',
+              'previous_source_sha256', 'current_source_sha256', 'previous_git_blob', 'current_git_blob', 'previous_manifest')
+    rows = []
     for source in plan['sources']:
-        if not isinstance(source,dict) or set(source)!=set(fields):
+        if not isinstance(source, dict) or set(source) != set(fields):
             raise ValueError('EPUB plan source schema differs from the exact selection')
-        if source['reason']=='content_changed':
-            if (not re.fullmatch(r'[0-9a-f]{40}',str(source['previous_revision'] or ''))
-                    or not re.fullmatch(r'[0-9a-f]{64}',str(source['previous_source_sha256'] or ''))
-                    or source['previous_revision']==source['source_revision']
-                    or not isinstance(source['previous_manifest'],str) or not source['previous_manifest']):
-                raise ValueError('EPUB changed-source parent identity is invalid')
-            if source['proof']=='current-lfs-sha256':
-                if (not re.fullmatch(r'[0-9a-f]{64}',str(source['current_source_sha256'] or ''))
-                        or source['current_source_sha256']==source['previous_source_sha256']
-                        or source['previous_git_blob'] is not None or source['current_git_blob'] is not None):
-                    raise ValueError('EPUB changed-source LFS proof is invalid')
-            elif source['proof']=='exact-revision-git-blobs':
-                if (source['current_source_sha256'] is not None
-                        or not re.fullmatch(r'[0-9a-f]{40}',str(source['previous_git_blob'] or ''))
-                        or not re.fullmatch(r'[0-9a-f]{40}',str(source['current_git_blob'] or ''))
-                        or source['previous_git_blob']==source['current_git_blob']):
-                    raise ValueError('EPUB changed-source Git proof is invalid')
-            else:
-                raise ValueError('EPUB changed-source proof is invalid')
-        elif source['reason']=='not_mapped':
+        if source['reason'] == 'content_changed':
+            _validate_changed_parent(source)
+            _validate_changed_proof(source)
+        elif source['reason'] == 'not_mapped':
             if (source['proof'] != 'unmapped-lfs-sha256'
                     or not isinstance(source['current_source_sha256'], str)
                     or not re.fullmatch(r'[0-9a-f]{64}', source['current_source_sha256'])
@@ -154,37 +170,56 @@ def _safe_receipt(plan):
                 raise ValueError('unmapped EPUB lacks exact LFS proof or claims prior evidence')
         else:
             raise ValueError('EPUB source reason is invalid')
-        rows.append({field:source[field] for field in fields})
+        rows.append({field: source[field] for field in fields})
     return rows
 
 
-def _verify_plan(plan):
+def _valid_source_count(plan):
+    return isinstance(plan.get('sources'), list) and 1 <= len(plan['sources']) <= 3
+
+
+def _validate_plan_header(plan):
     if (not isinstance(plan, dict) or plan.get('version') != 1 or plan.get('kind') != 'reader-epub-exact-build-plan'
             or plan.get('publication_ready') is not False or plan.get('remote_writes') != 0
             or plan.get('external_writers_verified') is not False or plan.get('profile') != reader_epub_plan.builder.EPUB_PROFILE
             or type(plan.get('shard')) is not int or not 0 <= plan['shard'] < 8
-            or not isinstance(plan.get('sources'), list) or not 1 <= len(plan['sources']) <= 3
+            or not _valid_source_count(plan)
             or not re.fullmatch(r'[0-9a-f]{32}', str(plan.get('operation', '')))):
         raise ValueError('invalid exact EPUB shadow plan')
-    allowed={'version','kind','operation','shard','search_generation','reader_generation',
-             'canonical_index_sha256','shard_index_sha256','source_revisions_sha256','profile','max_attempts',
-             'sources','remote_writes','publication_ready','external_writers_verified','plan_sha256'}
+
+
+def _validate_plan_selection(plan):
+    allowed = {'version', 'kind', 'operation', 'shard', 'search_generation', 'reader_generation',
+               'canonical_index_sha256', 'shard_index_sha256', 'source_revisions_sha256', 'profile', 'max_attempts',
+               'sources', 'remote_writes', 'publication_ready', 'external_writers_verified', 'plan_sha256'}
     explicit = plan.get('selection_mode') == 'explicit-source-keys-v1'
     if (set(plan) not in (allowed, allowed | {'selection_offset'}, allowed | {'selection_mode'})
             or ('selection_mode' in plan and not explicit)
             or ('selection_offset' in plan and (type(plan['selection_offset']) is not int
-                                               or not 0 < plan['selection_offset'] <= 100_000))
-            or type(plan.get('max_attempts')) is not int
-            or (plan['max_attempts'] not in ((1,2,3) if explicit else (1,3)))
-            or len(plan['sources'])>plan['max_attempts']
-            or (explicit and len(plan['sources'])!=plan['max_attempts'])
-            or any(not isinstance(plan.get(field),str) or not re.fullmatch(r'[0-9a-f]{64}',plan[field])
-                   for field in ('search_generation','reader_generation','canonical_index_sha256',
-                                 'shard_index_sha256','source_revisions_sha256','plan_sha256'))):
+                                               or not 0 < plan['selection_offset'] <= 100_000))):
+        raise ValueError('EPUB exact plan schema or identity differs')
+    return explicit
+
+
+def _valid_attempt_budget(plan, explicit):
+    return (type(plan.get('max_attempts')) is int
+            and plan['max_attempts'] in ((1, 2, 3) if explicit else (1, 3))
+            and len(plan['sources']) <= plan['max_attempts']
+            and (not explicit or len(plan['sources']) == plan['max_attempts']))
+
+
+def _validate_plan_identity(plan, explicit):
+    if (not _valid_attempt_budget(plan, explicit)
+            or any(not isinstance(plan.get(field), str) or not re.fullmatch(r'[0-9a-f]{64}', plan[field])
+                   for field in ('search_generation', 'reader_generation', 'canonical_index_sha256',
+                                 'shard_index_sha256', 'source_revisions_sha256', 'plan_sha256'))):
         raise ValueError('EPUB exact plan schema or identity differs')
     expected = hashlib.sha256(search_snapshot.canonical({k: v for k, v in plan.items() if k != 'plan_sha256'})).hexdigest()
     if expected != plan.get('plan_sha256'):
         raise ValueError('EPUB shadow plan identity differs')
+
+
+def _validate_plan_sources(plan):
     keys = set()
     for row in plan['sources']:
         if (not isinstance(row, dict) or not isinstance(row.get('repo'), str) or not isinstance(row.get('path'), str)
@@ -194,10 +229,27 @@ def _verify_plan(plan):
                 or reader_epub_plan.builder.shard_for(row['key'], 8) != plan['shard']):
             raise ValueError('invalid EPUB shadow source identity')
         keys.add(row['key'])
+    return keys
+
+
+def _verify_plan(plan):
+    _validate_plan_header(plan)
+    explicit = _validate_plan_selection(plan)
+    _validate_plan_identity(plan, explicit)
+    keys = _validate_plan_sources(plan)
     _safe_receipt(plan)
     if explicit and [row['key'] for row in plan['sources']] != sorted(keys):
         raise ValueError('explicit EPUB source keys are not in canonical order')
     return plan
+
+
+def _archive_member_name(member, names):
+    name = member.filename
+    if (not name or name.startswith('/') or '\\' in name or '\0' in name
+            or any(part in {'', '.', '..'} for part in name.rstrip('/').split('/'))
+            or name in names or member.flag_bits & 1):
+        raise ValueError('invalid or duplicate EPUB ZIP member')
+    return name
 
 
 def validate_archive(source: Path) -> None:
@@ -208,12 +260,7 @@ def validate_archive(source: Path) -> None:
         if not members or len(members) > MAX_ARCHIVE_MEMBERS:
             raise ValueError('EPUB ZIP entry count exceeds limit')
         for member in members:
-            name = member.filename
-            if (not name or name.startswith('/') or '\\' in name or '\0' in name
-                    or any(part in {'', '.', '..'} for part in name.rstrip('/').split('/'))
-                    or name in names or member.flag_bits & 1):
-                raise ValueError('invalid or duplicate EPUB ZIP member')
-            names.add(name)
+            names.add(_archive_member_name(member, names))
             # Git-supplied EPUB links are not allowed to escape the input bundle.
             mode = (member.external_attr >> 16) & 0o170000
             if mode == 0o120000:
@@ -225,8 +272,7 @@ def validate_archive(source: Path) -> None:
                 raise ValueError('EPUB ZIP expands beyond limit')
 
 
-def _bundle_index(root: Path, manifest: dict) -> tuple[list[dict], str]:
-    reader_assets.validate_chapter_manifest(manifest)
+def _index_bundle_members(root):
     rows, total = [], 0
     for path in sorted(root.rglob('*')):
         if path.is_symlink():
@@ -245,6 +291,10 @@ def _bundle_index(root: Path, manifest: dict) -> tuple[list[dict], str]:
             raise ValueError('EPUB bundle exceeds output limit')
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         rows.append({'path': relative, 'bytes': size, 'sha256': digest})
+    return rows
+
+
+def _verify_bundle_members(root, manifest, rows):
     by_path = {row['path']: row for row in rows}
     if 'chapter-manifest.json' not in by_path:
         raise ValueError('EPUB chapter manifest was not produced')
@@ -264,7 +314,20 @@ def _bundle_index(root: Path, manifest: dict) -> tuple[list[dict], str]:
                           (root / 'chapter-manifest.json').read_bytes(),
                           (root / search['path']).read_bytes(),
                           (root / manifest['chapters'][0]['path']).read_bytes())
+
+
+def _bundle_index(root: Path, manifest: dict) -> tuple[list[dict], str]:
+    reader_assets.validate_chapter_manifest(manifest)
+    rows = _index_bundle_members(root)
+    _verify_bundle_members(root, manifest, rows)
     return rows, epub_chapters.bundle_version(root)
+
+
+def _read_bundle_manifest(bundle, error):
+    manifest_path = bundle / 'chapter-manifest.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file() or manifest_path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError(error)
+    return json.loads(manifest_path.read_bytes())
 
 
 def run_parser(source: Path, output: Path) -> None:
@@ -292,10 +355,7 @@ def build(plan, output: Path, *, token=None, fetch=download, parse=run_parser):
         identity = source_identity(source, row)
         validate_archive(source)
         parse(source, work / 'bundle')
-        manifest_path = work / 'bundle' / 'chapter-manifest.json'
-        if manifest_path.is_symlink() or not manifest_path.is_file() or manifest_path.stat().st_size > 16 * 1024 * 1024:
-            raise ValueError('EPUB shadow manifest is missing or oversized')
-        manifest = json.loads(manifest_path.read_bytes())
+        manifest = _read_bundle_manifest(work / 'bundle', 'EPUB shadow manifest is missing or oversized')
         files, version = _bundle_index(work / 'bundle', manifest)
         # Keep raw source and generated files only under the requested local
         # output; neither the old Reader root nor the bucket is changed.
@@ -307,6 +367,59 @@ def build(plan, output: Path, *, token=None, fetch=download, parse=run_parser):
             'reader_generation': plan['reader_generation'], 'sources': report, 'remote_writes': 0,
             'publication_ready': False, 'external_writers_verified': False}
 
+def _validate_shadow_report(plan, report, *, bound=False):
+    error = 'EPUB shadow report differs from exact plan'
+    if (not isinstance(report, dict) or report.get('kind') != 'reader-epub-local-shadow'
+            or any(report.get(field) != plan[field] for field in
+                   ('operation', 'plan_sha256', 'search_generation', 'reader_generation'))
+            or report.get('remote_writes') != 0 or report.get('publication_ready') is not False):
+        raise ValueError(error)
+    if bound and report.get('external_writers_verified') is not False:
+        raise ValueError(error)
+    if not isinstance(report.get('sources'), list) or len(report['sources']) != len(plan['sources']):
+        raise ValueError(error)
+
+
+def _validate_source_report(source, observed):
+    if (not isinstance(observed, dict) or observed.get('key') != source['key']
+            or observed.get('source_revision') != source['source_revision']
+            or observed.get('previous_manifest') != source['previous_manifest']):
+        raise ValueError('EPUB shadow source differs from plan')
+
+
+def _verify_report_bundle(bundle, observed, *, missing, changed):
+    manifest = _read_bundle_manifest(bundle, missing)
+    files, version = _bundle_index(bundle, manifest)
+    if (files != observed.get('files') or version != observed.get('bundle_version')
+            or len(manifest['chapters']) != observed.get('chapter_count')):
+        raise ValueError(changed)
+    return files, version
+
+
+def _staging_action(plan, number, source, identity, files, version, paths):
+    remote_root = f"chapters/ebook/epub/{identity['sha256']}/{version}"
+    if not reader_lifecycle.valid_processing_root(reader_assets.READER_ASSETS_BUCKET, remote_root):
+        raise ValueError('EPUB candidate has invalid processing root')
+    protection = f"reader-index/processing/epub-exact-{plan['operation']}-{number:02d}.json"
+    uploads = []
+    for row in files:
+        remote = remote_root + '/' + row['path']
+        if remote in paths:
+            raise ValueError('EPUB staging plan has duplicate remote objects')
+        paths.add(remote)
+        uploads.append({**row, 'remote': remote})
+    return {'key': source['key'], 'source_revision': source['source_revision'],
+            'source_sha256': identity['sha256'], 'previous_manifest': source['previous_manifest'],
+            'root': remote_root, 'protection_path': protection, 'files': uploads}
+
+
+def _staging_preview(plan, actions):
+    body = {'version': 1, 'kind': 'reader-epub-immutable-staging-preview', 'operation': plan['operation'],
+            'plan_sha256': plan['plan_sha256'], 'search_generation': plan['search_generation'],
+            'reader_generation': plan['reader_generation'], 'actions': actions, 'remote_writes': 0,
+            'index_written': False, 'publication_ready': False, 'external_writers_verified': False}
+    body['staging_sha256'] = hashlib.sha256(search_snapshot.canonical(body)).hexdigest()
+    return body
 
 
 def staging_plan(plan: dict, report: dict, output: Path) -> dict:
@@ -316,61 +429,50 @@ def staging_plan(plan: dict, report: dict, output: Path) -> dict:
     uploads data or advances an index. Existing Reader routes stay untouched.
     """
     _verify_plan(plan)
-    if (not isinstance(report, dict) or report.get('kind') != 'reader-epub-local-shadow'
-            or report.get('operation') != plan['operation'] or report.get('plan_sha256') != plan['plan_sha256']
-            or report.get('search_generation') != plan['search_generation']
-            or report.get('reader_generation') != plan['reader_generation']
-            or report.get('remote_writes') != 0 or report.get('publication_ready') is not False
-            or not isinstance(report.get('sources'), list) or len(report['sources']) != len(plan['sources'])):
-        raise ValueError('EPUB shadow report differs from exact plan')
+    _validate_shadow_report(plan, report)
     root = output.resolve()
     if output.is_symlink() or not output.is_dir():
         raise ValueError('EPUB shadow output must be an ordinary directory')
     actions, paths = [], set()
-    for number, (source_plan, source_report) in enumerate(zip(plan['sources'], report['sources'])):
-        if (not isinstance(source_report, dict) or source_report.get('key') != source_plan['key']
-                or source_report.get('source_revision') != source_plan['source_revision']
-                or source_report.get('previous_manifest') != source_plan['previous_manifest']):
-            raise ValueError('EPUB shadow source differs from plan')
+    for number, (source, observed) in enumerate(zip(plan['sources'], report['sources'])):
+        _validate_source_report(source, observed)
         work = root / str(number)
         if work.is_symlink() or not work.is_dir():
             raise ValueError('EPUB shadow source directory is invalid')
-        local_source = work / 'source.epub'
-        identity = source_identity(local_source, source_plan)
-        if source_report.get('source') != identity:
+        identity = source_identity(work / 'source.epub', source)
+        if observed.get('source') != identity:
             raise ValueError('EPUB source identity changed after shadow build')
         bundle = work / 'bundle'
         if bundle.is_symlink() or not bundle.is_dir():
             raise ValueError('EPUB shadow bundle directory is invalid')
-        manifest_path = bundle / 'chapter-manifest.json'
-        if (manifest_path.is_symlink() or not manifest_path.is_file()
-                or manifest_path.stat().st_size > 16 * 1024 * 1024):
-            raise ValueError('EPUB shadow manifest is missing or oversized')
-        manifest = json.loads(manifest_path.read_bytes())
-        files, version = _bundle_index(bundle, manifest)
-        if (files != source_report.get('files') or version != source_report.get('bundle_version')
-                or len(manifest['chapters']) != source_report.get('chapter_count')):
-            raise ValueError('EPUB shadow bundle changed after verification')
-        remote_root = f"chapters/ebook/epub/{identity['sha256']}/{version}"
-        if not reader_lifecycle.valid_processing_root(reader_assets.READER_ASSETS_BUCKET, remote_root):
-            raise ValueError('EPUB candidate has invalid processing root')
-        protection = f"reader-index/processing/epub-exact-{plan['operation']}-{number:02d}.json"
-        uploads = []
-        for row in files:
-            remote = remote_root + '/' + row['path']
-            if remote in paths:
-                raise ValueError('EPUB staging plan has duplicate remote objects')
-            paths.add(remote)
-            uploads.append({**row, 'remote': remote})
-        actions.append({'key': source_plan['key'], 'source_revision': source_plan['source_revision'],
-                        'source_sha256': identity['sha256'], 'previous_manifest': source_plan['previous_manifest'],
-                        'root': remote_root, 'protection_path': protection, 'files': uploads})
-    body = {'version': 1, 'kind': 'reader-epub-immutable-staging-preview', 'operation': plan['operation'],
-            'plan_sha256': plan['plan_sha256'], 'search_generation': plan['search_generation'],
-            'reader_generation': plan['reader_generation'], 'actions': actions, 'remote_writes': 0,
-            'index_written': False, 'publication_ready': False, 'external_writers_verified': False}
-    body['staging_sha256'] = hashlib.sha256(search_snapshot.canonical(body)).hexdigest()
-    return body
+        files, version = _verify_report_bundle(bundle, observed,
+                                               missing='EPUB shadow manifest is missing or oversized',
+                                               changed='EPUB shadow bundle changed after verification')
+        actions.append(_staging_action(plan, number, source, identity, files, version, paths))
+    return _staging_preview(plan, actions)
+
+
+def _reported_source_identity(observed):
+    identity = observed.get('source')
+    if (not isinstance(identity, dict) or set(identity) != {'sha256', 'git_blob', 'bytes'}
+            or not isinstance(identity['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', identity['sha256'])
+            or not isinstance(identity['git_blob'], str) or not re.fullmatch(r'[0-9a-f]{40}', identity['git_blob'])
+            or type(identity['bytes']) is not int or not 0 < identity['bytes'] <= MAX_SOURCE):
+        raise ValueError('invalid EPUB source byte identity')
+    return identity
+
+
+def _verify_reported_source_proof(source, identity):
+    if source['reason'] == 'content_changed':
+        if identity['sha256'] == source['previous_source_sha256']:
+            raise ValueError('EPUB source was not actually changed')
+        if source['proof'] == 'current-lfs-sha256' and identity['sha256'] != source['current_source_sha256']:
+            raise ValueError('EPUB source differs from pinned LFS proof')
+        if source['proof'] == 'exact-revision-git-blobs' and identity['git_blob'] != source['current_git_blob']:
+            raise ValueError('EPUB source differs from pinned Git proof')
+    elif identity['sha256'] != source['current_source_sha256']:
+        raise ValueError('unmapped EPUB source differs from pinned LFS proof')
+
 
 def bound_staging_plan(plan: dict, report: dict, output: Path, *, validate_source=None) -> dict:
     """Verify a protected bundle without retaining its native EPUB in the artifact.
@@ -383,61 +485,24 @@ def bound_staging_plan(plan: dict, report: dict, output: Path, *, validate_sourc
     if not callable(validate_source):
         raise ValueError('fresh EPUB source revalidation is required')
     validate_source(plan)
-    if (not isinstance(report,dict) or report.get('kind')!='reader-epub-local-shadow'
-            or report.get('operation')!=plan['operation'] or report.get('plan_sha256')!=plan['plan_sha256']
-            or report.get('search_generation')!=plan['search_generation']
-            or report.get('reader_generation')!=plan['reader_generation'] or report.get('remote_writes')!=0
-            or report.get('publication_ready') is not False or report.get('external_writers_verified') is not False
-            or not isinstance(report.get('sources'),list) or len(report['sources'])!=len(plan['sources'])):
-        raise ValueError('EPUB shadow report differs from exact plan')
-    if output.is_symlink() or not output.is_dir():raise ValueError('EPUB bundle output must be an ordinary directory')
-    root=output.resolve();actions=[];paths=set()
-    for number,(source,observed) in enumerate(zip(plan['sources'],report['sources'])):
-        if (not isinstance(observed,dict) or observed.get('key')!=source['key']
-                or observed.get('source_revision')!=source['source_revision']
-                or observed.get('previous_manifest')!=source['previous_manifest']):
-            raise ValueError('EPUB shadow source differs from plan')
-        identity=observed.get('source')
-        if (not isinstance(identity,dict) or set(identity)!={'sha256','git_blob','bytes'}
-                or not isinstance(identity['sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',identity['sha256'])
-                or not isinstance(identity['git_blob'],str) or not re.fullmatch(r'[0-9a-f]{40}',identity['git_blob'])
-                or type(identity['bytes']) is not int or not 0<identity['bytes']<=MAX_SOURCE):
-            raise ValueError('invalid EPUB source byte identity')
-        if source['reason']=='content_changed':
-            if identity['sha256']==source['previous_source_sha256']:
-                raise ValueError('EPUB source was not actually changed')
-            if source['proof']=='current-lfs-sha256' and identity['sha256']!=source['current_source_sha256']:
-                raise ValueError('EPUB source differs from pinned LFS proof')
-            if source['proof']=='exact-revision-git-blobs' and identity['git_blob']!=source['current_git_blob']:
-                raise ValueError('EPUB source differs from pinned Git proof')
-        elif identity['sha256']!=source['current_source_sha256']:
-            raise ValueError('unmapped EPUB source differs from pinned LFS proof')
-        work=root/str(number);bundle=work/'bundle'
+    _validate_shadow_report(plan, report, bound=True)
+    if output.is_symlink() or not output.is_dir():
+        raise ValueError('EPUB bundle output must be an ordinary directory')
+    root = output.resolve()
+    actions, paths = [], set()
+    for number, (source, observed) in enumerate(zip(plan['sources'], report['sources'])):
+        _validate_source_report(source, observed)
+        identity = _reported_source_identity(observed)
+        _verify_reported_source_proof(source, identity)
+        work = root / str(number)
+        bundle = work / 'bundle'
         if work.is_symlink() or not work.is_dir() or bundle.is_symlink() or not bundle.is_dir():
             raise ValueError('EPUB bundle directory is invalid')
-        manifest_path=bundle/'chapter-manifest.json'
-        if manifest_path.is_symlink() or not manifest_path.is_file() or manifest_path.stat().st_size>16*1024*1024:
-            raise ValueError('EPUB manifest is missing or oversized')
-        manifest=json.loads(manifest_path.read_bytes());files,version=_bundle_index(bundle,manifest)
-        if (files!=observed.get('files') or version!=observed.get('bundle_version')
-                or len(manifest['chapters'])!=observed.get('chapter_count')):
-            raise ValueError('EPUB bundle changed after conversion')
-        remote_root=f"chapters/ebook/epub/{identity['sha256']}/{version}"
-        if not reader_lifecycle.valid_processing_root(reader_assets.READER_ASSETS_BUCKET,remote_root):
-            raise ValueError('EPUB candidate has invalid processing root')
-        protection=f"reader-index/processing/epub-exact-{plan['operation']}-{number:02d}.json";uploads=[]
-        for row in files:
-            remote=remote_root+'/'+row['path']
-            if remote in paths:raise ValueError('EPUB staging plan has duplicate remote objects')
-            paths.add(remote);uploads.append({**row,'remote':remote})
-        actions.append({'key':source['key'],'source_revision':source['source_revision'],
-                        'source_sha256':identity['sha256'],'previous_manifest':source['previous_manifest'],
-                        'root':remote_root,'protection_path':protection,'files':uploads})
-    body={'version':1,'kind':'reader-epub-immutable-staging-preview','operation':plan['operation'],
-          'plan_sha256':plan['plan_sha256'],'search_generation':plan['search_generation'],
-          'reader_generation':plan['reader_generation'],'actions':actions,'remote_writes':0,
-          'index_written':False,'publication_ready':False,'external_writers_verified':False}
-    body['staging_sha256']=hashlib.sha256(search_snapshot.canonical(body)).hexdigest()
+        files, version = _verify_report_bundle(bundle, observed,
+                                               missing='EPUB manifest is missing or oversized',
+                                               changed='EPUB bundle changed after conversion')
+        actions.append(_staging_action(plan, number, source, identity, files, version, paths))
+    body = _staging_preview(plan, actions)
     validate_source(plan)
     return body
 

@@ -53,6 +53,19 @@ def prepare(store, api, *, expected_index, expected_generation, workers=4):
     if hashlib.sha256(raw).hexdigest() != expected_index:
         raise ValueError('PDF index changed after audit')
     index = json.loads(raw)
+    updated, changed = _reconcile_entries(index, mapping, by_old)
+    encoded = audit.encode(updated)
+    index_diff = _exact_index_diff(index, updated, changed)
+    return {'pointer': pointer, 'snapshot': snapshot, 'before': raw,
+            'after': encoded if changed else raw, 'changed': changed, 'redirects': len(mapping), 'index_diff': index_diff}
+
+
+def _copy_identity_changed(entry, row):
+    return (any(row.get(field) != entry.get(field) for field in ('source_sha256', 'derived_sha256'))
+            or row.get('bytes') != entry.get('derived_bytes'))
+
+
+def _reconcile_entries(index, mapping, by_old):
     updated = copy.deepcopy(index)
     by_key = {entry.get('key'): entry for entry in updated['files']}
     changed = 0
@@ -63,9 +76,7 @@ def prepare(store, api, *, expected_index, expected_generation, workers=4):
             raise ValueError('PDF index source disappeared')
         current = entry.get('new_path')
         if current == old:
-            if (entry.get('manifest_path') != row['old_manifest']
-                    or any(row.get(field) != entry.get(field) for field in ('source_sha256', 'derived_sha256'))
-                    or row.get('bytes') != entry.get('derived_bytes')):
+            if entry.get('manifest_path') != row['old_manifest'] or _copy_identity_changed(entry, row):
                 raise ValueError('legacy PDF identity changed after audit')
             entry['new_path'], entry['manifest_path'] = new, row['new_manifest']
             if entry.get('path') == old:
@@ -73,12 +84,14 @@ def prepare(store, api, *, expected_index, expected_generation, workers=4):
             changed += 1
         elif current == new:
             if (entry.get('manifest_path') != row['new_manifest'] or entry.get('path') == old
-                    or any(row.get(field) != entry.get(field) for field in ('source_sha256', 'derived_sha256'))
-                    or row.get('bytes') != entry.get('derived_bytes')):
+                    or _copy_identity_changed(entry, row)):
                 raise ValueError('reconciled PDF index has inconsistent identity or paths')
         else:
             raise ValueError('PDF index source no longer names either audited copy')
-    encoded = audit.encode(updated)
+    return updated, changed
+
+
+def _exact_index_diff(index, updated, changed):
     index_diff = []
     for before, after in zip(index['files'], updated['files']):
         fields = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
@@ -88,8 +101,7 @@ def prepare(store, api, *, expected_index, expected_generation, workers=4):
             index_diff.append({'key': before['key'], 'changed_fields': fields})
     if len(index_diff) != changed:
         raise ValueError('PDF index change count differs from exact diff')
-    return {'pointer': pointer, 'snapshot': snapshot, 'before': raw,
-            'after': encoded if changed else raw, 'changed': changed, 'redirects': len(mapping), 'index_diff': index_diff}
+    return index_diff
 
 
 def result(plan, *, applied):

@@ -32,6 +32,43 @@ def public_get(url):
     return raw
 
 
+def _valid_pages_metadata(pages):
+    if not isinstance(pages, dict):
+        return False
+    if pages.get('kind') != 'search-snapshot-local' or type(pages.get('version')) is not int:
+        return False
+    if pages['version'] != 1 or type(pages.get('record_count')) is not int or pages['record_count'] < 1:
+        return False
+    if not isinstance(pages.get('files'), dict) or set(pages['files']) != {'pages', 'space'}:
+        return False
+    if not isinstance(pages.get('objects'), dict) or set(pages['objects']) != {'pages', 'space'}:
+        return False
+    return True
+
+
+def _valid_space_metadata(space):
+    if not isinstance(space, dict):
+        return False
+    if space.get('verified') is not True or space.get('surface') != 'space':
+        return False
+    if type(space.get('records')) is not int or space['records'] < 1:
+        return False
+    if type(space.get('files')) is not int or space['files'] < 1:
+        return False
+    if not isinstance(space.get('api_generation'), str) or not space['api_generation'].startswith('api:'):
+        return False
+    return True
+
+
+def _valid_loaded_members(pages):
+    for group in ('files', 'objects'):
+        for surface in ('pages', 'space'):
+            members = pages[group][surface]
+            if not isinstance(members, dict) or not members or not isinstance(members.get('search_data.json.gz'), dict):
+                return False
+    return True
+
+
 def collect(*, session, api, get=public_get):
     def config():
         response = session.get(PAGES_API + '/git/ref/heads/main', timeout=20)
@@ -54,21 +91,10 @@ def collect(*, session, api, get=public_get):
     def loaded():
         pages = json.loads(get('https://vomebook.github.io/search/data/generation-manifest.json'))
         space = json.loads(get('https://voiceofml-search.hf.space/api/search-data-generation'))
-        if (not isinstance(pages, dict) or not isinstance(space, dict)
-                or pages.get('kind') != 'search-snapshot-local' or type(pages.get('version')) is not int
-                or pages['version'] != 1 or type(pages.get('record_count')) is not int or pages['record_count'] < 1
-                or not isinstance(pages.get('files'), dict) or set(pages['files']) != {'pages', 'space'}
-                or not isinstance(pages.get('objects'), dict) or set(pages['objects']) != {'pages', 'space'}
-                or space.get('verified') is not True or space.get('surface') != 'space'
-                or type(space.get('records')) is not int or space['records'] < 1
-                or type(space.get('files')) is not int or space['files'] < 1
-                or not isinstance(space.get('api_generation'), str) or not space['api_generation'].startswith('api:')):
+        if not _valid_pages_metadata(pages) or not _valid_space_metadata(space):
             raise ValueError('consumer generation is not verified')
-        for group in ('files', 'objects'):
-            for surface in ('pages', 'space'):
-                members = pages[group][surface]
-                if not isinstance(members, dict) or not members or not isinstance(members.get('search_data.json.gz'), dict):
-                    raise ValueError('invalid loaded Pages surface members')
+        if not _valid_loaded_members(pages):
+            raise ValueError('invalid loaded Pages surface members')
         return {'pages_loaded': generation(pages.get('generation')),
                 'space_loaded': generation(space.get('generation'))}
 

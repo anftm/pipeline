@@ -19,13 +19,21 @@ def valid_run(value):
     return int(value)
 
 
+def _valid_source_run_fields(run, rid, sha):
+    return (type(run.get('id')) is int and run['id'] == rid
+            and run.get('head_sha') == sha and run.get('head_branch') == 'main'
+            and run.get('event') == 'workflow_dispatch' and run.get('path') == SYNC_PATH
+            and type(run.get('run_attempt')) is int and run['run_attempt'] == 1)
+
+
+def _valid_source_run_actors(run):
+    return (run.get('actor', {}).get('login') == BOT
+            and run.get('triggering_actor', {}).get('login') == BOT
+            and not any(run.get(k, {}).get('full_name') != REPOSITORY for k in ('repository', 'head_repository')))
+
+
 def source_identity(run, rid, sha):
-    if (type(run.get('id')) is not int or run['id'] != rid
-            or run.get('head_sha') != sha or run.get('head_branch') != 'main'
-            or run.get('event') != 'workflow_dispatch' or run.get('path') != SYNC_PATH
-            or type(run.get('run_attempt')) is not int or run['run_attempt'] != 1
-            or run.get('actor', {}).get('login') != BOT or run.get('triggering_actor', {}).get('login') != BOT
-            or any(run.get(k, {}).get('full_name') != REPOSITORY for k in ('repository', 'head_repository'))):
+    if not _valid_source_run_fields(run, rid, sha) or not _valid_source_run_actors(run):
         raise ValueError('Source must be an exact first-attempt bot Search run on main')
 
 
@@ -53,7 +61,7 @@ def send(api, rid, sha):
     api.dispatch(DAILY,{'search_source_run':str(rid)})
 
 
-def observe(api,rid,sha,reader_id,*,clock=time.monotonic,sleep=time.sleep):
+def wait_for_terminal_source(api,rid,sha,clock,sleep):
     deadline=clock()+300
     while True:
         run=api.get_run(rid);source_identity(run,rid,sha)
@@ -61,31 +69,73 @@ def observe(api,rid,sha,reader_id,*,clock=time.monotonic,sleep=time.sleep):
         if run.get('status') not in {'in_progress','queued','pending'} or clock()>=deadline:
             raise ValueError('Exact source run is not terminal; no Reader writes')
         sleep(min(5,max(0,deadline-clock())))
+    return run
+
+
+def verify_source_success(run):
     if run.get('conclusion')!='success':raise ValueError('Search source run did not succeed')
-    source_identity(api.request('GET',f'/actions/runs/{rid}/attempts/1'),rid,sha)
-    data=api.request('GET',f'/actions/runs/{rid}/attempts/1/jobs',params={'per_page':100});jobs=data.get('jobs')
+
+
+def verify_job_inventory(data,jobs):
     if not isinstance(jobs,list) or type(data.get('total_count')) is not int or data['total_count']!=len(jobs) or len(jobs)>100:
         raise ValueError('Incomplete source job inventory')
-    matching=[j for j in jobs if j.get('name')=='sync']
+
+
+def verify_sync_job(matching,sha,rid):
     if (len(matching)!=1 or matching[0].get('conclusion')!='success' or matching[0].get('head_sha')!=sha
             or matching[0].get('run_id')!=rid or matching[0].get('run_attempt')!=1):
         raise ValueError('Exact full Search sync did not succeed')
+
+
+def verify_sync_steps(job):
     for step in ('Publish staged generation in this job','Verify fresh publication receipt and terminal journal',
                  'Preserve verified Search handoff receipt','Start Reader once for the bot Search handoff'):
-        found=[s for s in matching[0].get('steps',[]) if s.get('name')==step]
+        found=[s for s in job.get('steps',[]) if s.get('name')==step]
         if len(found)!=1 or found[0].get('conclusion')!='success':raise ValueError('Search did not publish and verify a changed generation')
-    raw,_,_=api.report_artifact(run,ARTIFACT,sha)
-    reports=read_report_archive(raw,{'handoff.json'});r=reports['handoff.json']
+
+
+def verify_source_publication(api,rid,sha,run):
+    source_identity(api.request('GET',f'/actions/runs/{rid}/attempts/1'),rid,sha)
+    data=api.request('GET',f'/actions/runs/{rid}/attempts/1/jobs',params={'per_page':100});jobs=data.get('jobs')
+    verify_job_inventory(data,jobs)
+    matching=[j for j in jobs if j.get('name')=='sync']
+    verify_sync_job(matching,sha,rid)
+    verify_sync_steps(matching[0])
+
+
+def validate_handoff_receipt(r,rid,sha):
     if (set(r)!={'run','attempt','sha','previous','generation','transition','head_sha256'} or type(r['run']) is not int or r['run']!=rid
             or type(r['attempt']) is not int or r['attempt']!=1 or r['sha']!=sha
             or not all(isinstance(r[k],str) and re.fullmatch('[0-9a-f]{64}',r[k]) for k in ('previous','generation','head_sha256'))
             or r['previous']==r['generation'] or not re.fullmatch('[0-9a-f]{32}',r['transition'])):
         raise ValueError('Unbound Search handoff receipt')
+
+
+def read_handoff_receipt(api,run,rid,sha):
+    raw,_,_=api.report_artifact(run,ARTIFACT,sha)
+    reports=read_report_archive(raw,{'handoff.json'});r=reports['handoff.json']
+    validate_handoff_receipt(r,rid,sha)
+    return r
+
+
+def verify_reader_handoff(api,run,rid,reader_id):
     ids=[x['id'] for x in api.runs(DAILY,created='>='+run['created_at']) if x.get('display_title')==f'reader-search-handoff/{rid}']
     if ids!=[reader_id]:raise ValueError('Reader handoff is not the unique run for this source')
+
+
+def verify_source_unchanged(api,rid,sha):
     run=api.get_run(rid);source_identity(run,rid,sha)
     if run.get('status')!='completed' or run.get('conclusion')!='success':raise ValueError('Source run changed')
     api.check_main(sha)
+
+
+def observe(api,rid,sha,reader_id,*,clock=time.monotonic,sleep=time.sleep):
+    run=wait_for_terminal_source(api,rid,sha,clock,sleep)
+    verify_source_success(run)
+    verify_source_publication(api,rid,sha,run)
+    r=read_handoff_receipt(api,run,rid,sha)
+    verify_reader_handoff(api,run,rid,reader_id)
+    verify_source_unchanged(api,rid,sha)
     return r
 
 
@@ -103,6 +153,29 @@ def check_backlog(handoff, summary):
         raise ValueError('Reader backlog is not pinned to the accepted Search handoff')
 
 
+def _require_trusted_environment(env, sha):
+    if (env['GITHUB_REPOSITORY'] != REPOSITORY or env['GITHUB_REF'] != 'refs/heads/main'
+            or env['GITHUB_RUN_ATTEMPT'] != '1' or env['GITHUB_ACTOR'] != BOT
+            or env['GITHUB_EVENT_NAME'] != 'workflow_dispatch' or env['GITHUB_WORKFLOW_SHA'] != sha):
+        raise ValueError('Requires trusted bot workflow first attempt on main')
+
+
+def _prepare_handoff(rid, sha, p, path):
+    def read(name):
+        return json.loads((p / name).read_bytes())
+    v=receipt(rid,sha,read('search-published-receipt.json'),read('search-final-receipt.json'),read('search-final-journal.json'))
+    with path.open('x') as f:json.dump(v,f)
+
+
+def _verify_handoff(env, rid, sha, p, path):
+    from . import search_daily, search_daily_journal, search_transition as tx
+    v=observe(GitHub(env['GH_TOKEN']),rid,sha,valid_run(env['GITHUB_RUN_ID']))
+    store=tx.CachedTransitionStore(tx.S3TransitionStore())
+    j=search_daily_journal.inspect(store);check_live(v,j,search_daily.inspect_published())
+    search_daily_journal.verify_unchanged(j,search_daily_journal.inspect(store))
+    with path.open('x') as f:json.dump(v,f)
+
+
 def main():
     mode=sys.argv[1:];env=os.environ
     if mode==['check-backlog']:
@@ -111,26 +184,17 @@ def main():
                       json.loads(Path('output/format-daily/summary.json').read_bytes()))
         return
     sha=env['GITHUB_SHA'];rid=valid_run(env['SOURCE_RUN'])
-    if (env['GITHUB_REPOSITORY']!=REPOSITORY or env['GITHUB_REF']!='refs/heads/main' or env['GITHUB_RUN_ATTEMPT']!='1'
-            or env['GITHUB_ACTOR']!=BOT or env['GITHUB_EVENT_NAME']!='workflow_dispatch'
-            or env['GITHUB_WORKFLOW_SHA']!=sha):raise ValueError('Requires trusted bot workflow first attempt on main')
+    _require_trusted_environment(env, sha)
     workflow = '.github/workflows/' + DAILY if mode==['verify'] else SYNC_PATH
     if env.get('GITHUB_WORKFLOW_REF') != f'{REPOSITORY}/{workflow}@refs/heads/main':
         raise ValueError('Wrong trusted workflow for handoff mode')
     p=Path(env['RUNNER_TEMP']); path=p/'handoff.json'
     if mode==['prepare']:
-        def read(name):return json.loads((p/name).read_bytes())
-        v=receipt(rid,sha,read('search-published-receipt.json'),read('search-final-receipt.json'),read('search-final-journal.json'))
-        with path.open('x') as f:json.dump(v,f)
+        _prepare_handoff(rid, sha, p, path)
     elif mode==['send']:
         send(GitHub(env['GH_TOKEN']),rid,sha)
     elif mode==['verify']:
-        from . import search_daily, search_daily_journal, search_transition as tx
-        v=observe(GitHub(env['GH_TOKEN']),rid,sha,valid_run(env['GITHUB_RUN_ID']))
-        store=tx.CachedTransitionStore(tx.S3TransitionStore())
-        j=search_daily_journal.inspect(store);check_live(v,j,search_daily.inspect_published())
-        search_daily_journal.verify_unchanged(j,search_daily_journal.inspect(store))
-        with path.open('x') as f:json.dump(v,f)
+        _verify_handoff(env, rid, sha, p, path)
     else:raise ValueError('Unknown handoff mode')
 
 

@@ -24,18 +24,26 @@ except ImportError:
     import publish_reader_v3 as publication
 
 
-def prepare(store, api, *, expected_parent=None, action='unify', options=None, workers=4):
+def _refresh_roots(store, expected_parent):
     pointer, catalog = publication.current(store)
     if not pointer or expected_parent is not None and pointer['generation'] != expected_parent:
         raise ValueError('v3 generation changed before audited base refresh')
     mapping = redirects.validated(catalog)
     if not mapping or not catalog.get('base_sidecar'):
         raise ValueError('audited base refresh requires active redirects and a pinned base')
+    return pointer, catalog, mapping
+
+
+def _audited_snapshot(store, api, pointer, mapping, workers):
     snapshot = audit.audit(store, api, workers=workers, active_redirects=mapping)
     if (snapshot['v3_generation'] != pointer['generation'] or snapshot['unresolved']
             or publication.current(store)[0] != pointer):
         raise ValueError('redirect audit is stale or has unresolved PDF copies')
     reconcile.validate_snapshot(snapshot, mapping)
+    return snapshot
+
+
+def _canonical_base(store, snapshot):
     canonical = store.read_bytes(audit.ASSETS, audit.SIDECAR)
     if hashlib.sha256(canonical).hexdigest() != snapshot['canonical_sidecar_sha256']:
         raise ValueError('canonical sidecar changed during redirect audit')
@@ -50,40 +58,63 @@ def prepare(store, api, *, expected_parent=None, action='unify', options=None, w
             or current_generation.get('sidecar_sha256') != hashlib.sha256(audit.encode(base)).hexdigest()):
         raise ValueError('legacy catalog does not bind the canonical sidecar')
     snapshot['legacy_catalog_sha256'] = hashlib.sha256(legacy_raw).hexdigest()
-    pinned = publication.pinned_base(store, catalog, {})
-    keys = control.validated_sources(catalog)
-    files = copy.deepcopy(catalog['files'])
+    return canonical, base
+
+
+def _validate_no_active_redirect_override(snapshot, mapping, files):
     if any(row['key'] in files for row in snapshot['planned'] if row['old_path'] in mapping):
         raise ValueError('a redirect source has an active v3 override')
-    details = {}
-    if action != 'unify':
-        if (action not in {'remove', 'restore'} or not isinstance(options, dict)
-                or set(options) != {'repo', 'path'} or expected_parent is None):
-            raise ValueError('provide one exact route, expected generation and valid action')
-        key = routes.source_key(options['repo'], options['path'])
-        if action == 'remove':
-            if key not in keys and key not in base['f'] and key not in pinned['f'] and key not in files:
-                raise ValueError('source has no Reader route; nothing was changed')
-            removed_override = files.pop(key, None)
-            keys = sorted(set(keys) | {key})
-        else:
-            if key not in keys:
-                if key not in pinned['f'] or key in files:
-                    raise ValueError('source is not suppressed')
-                return {'unchanged': True, 'old_pointer': pointer, 'audit': snapshot,
-                        'action': action, 'source_key': key, 'redirect_audited': True}
-            if key not in base['f']:
-                raise ValueError('canonical source route is unavailable; cannot restore')
-            removed_override = None
-            keys = [item for item in keys if item != key]
-        details = {'action': action, 'source_key': key, 'removed_override': removed_override is not None,
-                   'search_record_removed': False}
+
+
+def _validate_route_action(action, options, expected_parent):
+    if (action not in {'remove', 'restore'} or not isinstance(options, dict)
+            or set(options) != {'repo', 'path'} or expected_parent is None):
+        raise ValueError('provide one exact route, expected generation and valid action')
+    return routes.source_key(options['repo'], options['path'])
+
+
+def _remove_route(key, keys, base, pinned, files):
+    if key not in keys and key not in base['f'] and key not in pinned['f'] and key not in files:
+        raise ValueError('source has no Reader route; nothing was changed')
+    removed_override = files.pop(key, None)
+    return sorted(set(keys) | {key}), removed_override
+
+
+def _restore_route(key, keys, base, pinned, files):
+    if key not in keys:
+        if key not in pinned['f'] or key in files:
+            raise ValueError('source is not suppressed')
+        return None
+    if key not in base['f']:
+        raise ValueError('canonical source route is unavailable; cannot restore')
+    return [item for item in keys if item != key]
+
+
+def _apply_route_action(action, options, expected_parent, pointer, snapshot, keys, base, pinned, files):
+    if action == 'unify':
+        return keys, {}, None
+    key = _validate_route_action(action, options, expected_parent)
+    if action == 'remove':
+        keys, removed_override = _remove_route(key, keys, base, pinned, files)
+    else:
+        keys = _restore_route(key, keys, base, pinned, files)
+        if keys is None:
+            return keys, {}, {'unchanged': True, 'old_pointer': pointer, 'audit': snapshot,
+                              'action': action, 'source_key': key, 'redirect_audited': True}
+        removed_override = None
+    details = {'action': action, 'source_key': key, 'removed_override': removed_override is not None,
+               'search_record_removed': False}
+    return keys, details, None
+
+
+def _refresh_candidate(store, catalog, mapping, canonical, pointer, files, keys, snapshot, details):
     revised = {**catalog, 'files': files, 'suppressed_sources': keys}
     packed, ref = control.prepare_base(revised, canonical)
     same = (catalog.get('base_sidecar') == ref and catalog.get('files') == files
             and control.validated_sources(catalog) == keys)
     if same:
-        return {'unchanged': True, 'old_pointer': pointer, 'audit': snapshot, 'redirect_audited': True, **details}
+        return {'unchanged': True, 'old_pointer': pointer, 'audit': snapshot,
+                'redirect_audited': True, **details}
     candidate = {'version': 3, 'kind': 'reader-reading-catalog', 'files': files,
                  **({'suppressed_sources': keys} if 'suppressed_sources' in catalog or keys else {}),
                  redirects.FIELD: copy.deepcopy(mapping), 'base_sidecar': ref,
@@ -99,6 +130,21 @@ def prepare(store, api, *, expected_parent=None, action='unify', options=None, w
     return {'unchanged': False, 'audit': snapshot, 'old_pointer': pointer, 'pointer': new_pointer,
             'redirect_audited': True, 'catalog': candidate, 'catalog_raw': raw, 'packed': packed, 'snapshot_ref': ref,
             'changed_routes': 0, **details}
+
+
+def prepare(store, api, *, expected_parent=None, action='unify', options=None, workers=4):
+    pointer, catalog, mapping = _refresh_roots(store, expected_parent)
+    snapshot = _audited_snapshot(store, api, pointer, mapping, workers)
+    canonical, base = _canonical_base(store, snapshot)
+    pinned = publication.pinned_base(store, catalog, {})
+    keys = control.validated_sources(catalog)
+    files = copy.deepcopy(catalog['files'])
+    _validate_no_active_redirect_override(snapshot, mapping, files)
+    keys, details, unchanged = _apply_route_action(
+        action, options, expected_parent, pointer, snapshot, keys, base, pinned, files)
+    if unchanged is not None:
+        return unchanged
+    return _refresh_candidate(store, catalog, mapping, canonical, pointer, files, keys, snapshot, details)
 
 
 def run(store, api, *, apply=False, expected_parent=None, action='unify', options=None):

@@ -32,7 +32,7 @@ def _matches_id(value, expected):
     return _id(value) and value == expected
 
 
-def validate(run, jobs, *, run_id, sha, require_success=False):
+def _validate_run(run, run_id, sha, require_success=False):
     conclusions = ('success',) if require_success else ('success', 'failure', 'timed_out', 'cancelled')
     if (not _id(run_id) or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha)
             or not isinstance(run, dict) or not _matches_id(run.get('id'), run_id)
@@ -42,10 +42,16 @@ def validate(run, jobs, *, run_id, sha, require_success=False):
             or run.get('path') not in (STAGE_WORKFLOW, STAGE_WORKFLOW + '@refs/heads/main', STAGE_WORKFLOW + '@main')
             or not _matches_id(run.get('run_attempt'), 1)):
         raise ValueError('staging run identity, conclusion or attempt differs')
+
+
+def _single_staging_job(jobs):
     if (not isinstance(jobs, dict) or not _matches_id(jobs.get('total_count'), 1)
             or not isinstance(jobs.get('jobs'), list) or len(jobs['jobs']) != 1):
         raise ValueError('complete single staging job required')
-    job = jobs['jobs'][0]
+    return jobs['jobs'][0]
+
+
+def _staging_steps(job, run_id, sha):
     # Jobs are fetched from /attempts/1/jobs; also check the attempt if returned.
     if (not isinstance(job, dict) or not _matches_id(job.get('run_id'), run_id)
             or not _matches_id(job.get('run_attempt', 1), 1)
@@ -54,6 +60,10 @@ def validate(run, jobs, *, run_id, sha, require_success=False):
     steps = job.get('steps')
     if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
         raise ValueError('staging steps missing or malformed')
+    return steps
+
+
+def _required_step_numbers(steps):
     numbers = []
     for name in STAGE_STEPS:
         selected = [step for step in steps if step.get('name') == name]
@@ -63,36 +73,83 @@ def validate(run, jobs, *, run_id, sha, require_success=False):
         numbers.append(selected[0]['number'])
     if numbers[0] >= numbers[1]:
         raise ValueError('staging artifact order differs')
+
+
+def validate(run, jobs, *, run_id, sha, require_success=False):
+    _validate_run(run, run_id, sha, require_success=require_success)
+    job = _single_staging_job(jobs)
+    steps = _staging_steps(job, run_id, sha)
+    _required_step_numbers(steps)
     return {'run': run_id, 'sha': sha, 'staging_verified': True, 'publication_conclusion': run['conclusion']}
 
 
-def validate_artifact(inventory, *, run_id, sha):
-    """Select exactly one immutable candidate from the run-scoped API inventory."""
+def _artifact_inventory(inventory):
     artifacts = inventory.get('artifacts') if isinstance(inventory, dict) else None
     if (not isinstance(artifacts, list) or not 1 <= len(artifacts) <= 100
             or not _matches_id(inventory.get('total_count'), len(artifacts))
             or not all(isinstance(artifact, dict) for artifact in artifacts)):
         raise ValueError('complete staging artifact inventory required')
-    candidates = [artifact for artifact in artifacts if artifact.get('name') == ARTIFACT_NAME]
-    if len(candidates) != 1:
-        raise ValueError('exactly one staging candidate artifact required')
-    artifact = candidates[0]
+    return artifacts
+
+
+def _artifact_identity(artifact):
     size, digest = artifact.get('size_in_bytes'), artifact.get('digest')
     if (not _id(artifact.get('id')) or artifact.get('expired') is not False
             or not _id(size) or size > MAX_ARCHIVE
             or not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest)):
         raise ValueError('staging artifact lacks bounded immutable identity')
+
+
+def _artifact_run(artifact, run_id, sha):
     # The request is scoped to the approved run. Some API responses also embed it.
-    if 'workflow_run' in artifact:
-        source = artifact['workflow_run']
-        if (not isinstance(source, dict) or not _matches_id(source.get('id'), run_id)
-                or source.get('head_sha') != sha or source.get('head_branch') != 'main'):
-            raise ValueError('foreign staging artifact')
+    if 'workflow_run' not in artifact:
+        return
+    source = artifact['workflow_run']
+    if (not isinstance(source, dict) or not _matches_id(source.get('id'), run_id)
+            or source.get('head_sha') != sha or source.get('head_branch') != 'main'):
+        raise ValueError('foreign staging artifact')
+
+
+def validate_artifact(inventory, *, run_id, sha):
+    """Select exactly one immutable candidate from the run-scoped API inventory."""
+    artifacts = _artifact_inventory(inventory)
+    candidates = [artifact for artifact in artifacts if artifact.get('name') == ARTIFACT_NAME]
+    if len(candidates) != 1:
+        raise ValueError('exactly one staging candidate artifact required')
+    artifact = candidates[0]
+    _artifact_identity(artifact)
+    _artifact_run(artifact, run_id, sha)
     return artifact
 
 
-def extract_artifact(archive_path, bundle, artifact):
-    """Check exact downloaded ZIP bytes before unpacking only the five index files."""
+def _invalid_archive_entry(entry):
+    return (not 0 < entry.file_size <= BUNDLE_LIMITS[entry.orig_filename]
+            or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+            or entry.flag_bits & 1 or entry.compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED))
+
+
+def _validate_archive_entries(entries):
+    if len(entries) != len(BUNDLE_LIMITS) or {entry.orig_filename for entry in entries} != BUNDLE_LIMITS.keys():
+        raise ValueError('staging artifact must contain exactly the flat index-only bundle')
+    if any(_invalid_archive_entry(entry) for entry in entries):
+        raise ValueError('staging artifact contains an invalid bundle entry')
+
+
+def _read_archive_entries(archive):
+    entries = archive.infolist()
+    _validate_archive_entries(entries)
+    # Bound each decompression request, and check sizes and CRC before creating the bundle.
+    files = {}
+    for entry in entries:
+        with archive.open(entry) as member:
+            raw = b''.join(iter(lambda: member.read(64 * 1024), b''))
+        if len(raw) != entry.file_size:
+            raise ValueError('staging artifact entry size differs')
+        files[entry.orig_filename] = raw
+    return files
+
+
+def _verified_archive_files(archive_path, artifact):
     with archive_path.open('rb') as source:
         info = os.fstat(source.fileno())
         if (not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ARCHIVE
@@ -102,22 +159,12 @@ def extract_artifact(archive_path, bundle, artifact):
             raise ValueError('downloaded staging artifact digest differs')
         source.seek(0)
         with zipfile.ZipFile(source) as archive:
-            entries = archive.infolist()
-            if len(entries) != len(BUNDLE_LIMITS) or {entry.orig_filename for entry in entries} != BUNDLE_LIMITS.keys():
-                raise ValueError('staging artifact must contain exactly the flat index-only bundle')
-            if any(not 0 < entry.file_size <= BUNDLE_LIMITS[entry.orig_filename]
-                   or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
-                   or entry.flag_bits & 1 or entry.compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)
-                   for entry in entries):
-                raise ValueError('staging artifact contains an invalid bundle entry')
-            # Bound each decompression request, and check sizes and CRC before creating the bundle.
-            files = {}
-            for entry in entries:
-                with archive.open(entry) as member:
-                    raw = b''.join(iter(lambda: member.read(64 * 1024), b''))
-                if len(raw) != entry.file_size:
-                    raise ValueError('staging artifact entry size differs')
-                files[entry.orig_filename] = raw
+            return _read_archive_entries(archive)
+
+
+def extract_artifact(archive_path, bundle, artifact):
+    """Check exact downloaded ZIP bytes before unpacking only the five index files."""
+    files = _verified_archive_files(archive_path, artifact)
     bundle.mkdir(mode=0o700)
     for name, raw in files.items():
         with (bundle / name).open('xb') as output:

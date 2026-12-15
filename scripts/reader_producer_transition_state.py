@@ -61,23 +61,36 @@ def create(receipt_raws, *, prepared=None, now=None):
     return value
 
 
+def _valid_candidate_header(value, prepared):
+    return (isinstance(value, dict) and set(value) == FIELDS
+            and type(value.get('version')) is int and value.get('version') == 1
+            and value.get('kind') == 'reader-producer-scope-migration'
+            and value.get('phase') == 'prepared'
+            and value.get('transition_sha256') == prepared.get('sha256')
+            and value.get('legacy_scope_sha256') == prepared.get('legacy_sha256'))
+
+
+def _valid_candidate_inventory(value):
+    return (value.get('additional_repository_ids') == scope.ADDITIONAL
+            and value.get('source_writer_proofs') is None
+            and isinstance(value.get('deleted_receipts'), dict)
+            and set(value['deleted_receipts']) == set(scope.EXPECTED))
+
+
+def _validate_receipt_entries(entries, expected, message):
+    for name, entry in entries.items():
+        if (not isinstance(entry, dict) or set(entry) != {'repository_id', 'sha256'}
+                or type(entry.get('repository_id')) is not int or entry['repository_id'] != expected[name]
+                or not isinstance(entry.get('sha256'), str) or not HEX.fullmatch(entry['sha256'])):
+            raise ValueError(message + name)
+
+
 def validate(value, *, prepared=None):
     prepared = prepared or scope.prepare()
-    if (not isinstance(value, dict) or set(value) != FIELDS or type(value.get('version')) is not int
-            or value.get('version') != 1 or value.get('kind') != 'reader-producer-scope-migration'
-            or value.get('phase') != 'prepared'
-            or value.get('transition_sha256') != prepared.get('sha256')
-            or value.get('legacy_scope_sha256') != prepared.get('legacy_sha256')
-            or value.get('additional_repository_ids') != scope.ADDITIONAL
-            or value.get('source_writer_proofs') is not None
-            or not isinstance(value.get('deleted_receipts'), dict)
-            or set(value['deleted_receipts']) != set(scope.EXPECTED)):
+    if not _valid_candidate_header(value, prepared) or not _valid_candidate_inventory(value):
         raise ValueError('invalid or unauthorized producer scope migration')
-    for name, entry in value['deleted_receipts'].items():
-        if (not isinstance(entry, dict) or set(entry) != {'repository_id', 'sha256'}
-                or type(entry.get('repository_id')) is not int or entry['repository_id'] != scope.EXPECTED[name]
-                or not isinstance(entry.get('sha256'), str) or not HEX.fullmatch(entry['sha256'])):
-            raise ValueError('producer migration deletion receipt differs: ' + name)
+    _validate_receipt_entries(value['deleted_receipts'], scope.EXPECTED,
+                              'producer migration deletion receipt differs: ')
     return copy.deepcopy(value)
 
 
@@ -97,20 +110,24 @@ def add_additional_deletions(previous, additional_raws, *, prepared=None, now=No
     return result
 
 
+def _valid_extended_header(value, previous):
+    return (isinstance(value, dict) and set(value) == EXTENDED_FIELDS
+            and value.get('parent_candidate_sha256') == digest(previous)
+            and {key: value[key] for key in FIELDS} == previous)
+
+
+def _valid_extended_inventory(value):
+    return (isinstance(value.get('additional_deleted_receipts'), dict)
+            and set(value['additional_deleted_receipts']) == set(scope.ADDITIONAL))
+
+
 def validate_extended(value, previous, *, prepared=None):
     prepared = prepared or scope.prepare()
     validate(previous, prepared=prepared)
-    if (not isinstance(value, dict) or set(value) != EXTENDED_FIELDS
-            or value.get('parent_candidate_sha256') != digest(previous)
-            or {key: value[key] for key in FIELDS} != previous
-            or not isinstance(value.get('additional_deleted_receipts'), dict)
-            or set(value['additional_deleted_receipts']) != set(scope.ADDITIONAL)):
+    if not _valid_extended_header(value, previous) or not _valid_extended_inventory(value):
         raise ValueError('additional deletion transition differs')
-    for name, entry in value['additional_deleted_receipts'].items():
-        if (not isinstance(entry, dict) or set(entry) != {'repository_id', 'sha256'}
-                or type(entry.get('repository_id')) is not int or entry['repository_id'] != scope.ADDITIONAL[name]
-                or not isinstance(entry.get('sha256'), str) or not HEX.fullmatch(entry['sha256'])):
-            raise ValueError('additional deletion receipt differs: ' + name)
+    _validate_receipt_entries(value['additional_deleted_receipts'], scope.ADDITIONAL,
+                              'additional deletion receipt differs: ')
     return copy.deepcopy(value)
 
 

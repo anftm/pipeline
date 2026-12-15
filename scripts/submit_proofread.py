@@ -323,23 +323,28 @@ def find_tracker_issue(token, correction_id):
     return None
 
 
-def change_summary(request):
+def _patch_summary(patch):
     changes = []
-    patch = payload_field(request, "patch") or {}
     if patch.get("parts"):
         changes.append(f"正文段落 {len(patch['parts'])} 处")
     if patch.get("comments") or patch.get("newComments"):
         changes.append("注释")
     if patch.get("description"):
         changes.append("描述")
-    labels = {
-        "title": "标题", "authors": "作者", "dates": "日期", "tags": "标签",
-        "name": "来源名称", "author": "来源作者", "type": "来源类型", "files": "来源文件",
-    }
-    changed_metadata = [
-        item.get("field") for item in request.get("changed") or []
+    return changes
+
+
+def _metadata_changes(request):
+    return [
+        item for item in request.get("changed") or []
         if item.get("kind") == "metadata" and item.get("old") != item.get("new")
     ]
+
+
+def change_summary(request):
+    changes = _patch_summary(payload_field(request, "patch") or {})
+    labels = METADATA_FIELD_LABELS
+    changed_metadata = [item.get("field") for item in _metadata_changes(request)]
     if isinstance(request.get("changed"), list):
         changes.extend(labels.get(key, key) for key in changed_metadata)
     else:
@@ -349,7 +354,7 @@ def change_summary(request):
     return changes or ["校订"]
 
 
-def validate_patch(patch):
+def _validate_patch_fields(patch):
     if not isinstance(patch, dict) or patch.get("version") != 2:
         fail("patch must be a PatchV2 object")
     if set(patch) - {"version", "parts", "comments", "description", "newComments"}:
@@ -363,37 +368,51 @@ def validate_patch(patch):
         or any(not isinstance(value, str) for value in patch["newComments"])
     ):
         fail("patch newComments must be a string list")
-    for collection, allowed in ((patch["parts"], {"insertBefore", "insertAfter", "delete", "diff", "type"}),
-                                (patch["comments"], {"insertBefore", "insertAfter", "delete", "diff"})):
-        for index, change in collection.items():
-            if not isinstance(index, str) or not index.isdigit() or (len(index) > 1 and index[0] == "0"):
-                fail("patch index is invalid")
-            if not isinstance(change, dict) or not change or set(change) - allowed:
-                fail("patch operation is invalid")
-            if "delete" in change and not isinstance(change["delete"], bool):
-                fail("patch delete must be boolean")
-            if change.get("delete") is False:
-                fail("patch delete must describe a deletion")
-            if collection is patch["parts"] and change.get("delete") and any(key in change for key in ("diff", "type")):
-                fail("deleted part cannot also be changed")
-            if "diff" in change and not isinstance(change["diff"], str):
-                fail("patch diff must be a string")
-            if "type" in change and not isinstance(change["type"], str):
-                fail("patch type must be a string")
-            for key in ("insertBefore", "insertAfter"):
-                if key not in change:
-                    continue
-                if not isinstance(change[key], list) or not change[key]:
-                    fail("patch insert operation must be a non-empty list")
-                for value in change[key]:
-                    allowed_insert = {"text", "type"} if collection is patch["parts"] else {"id", "text"}
-                    if (
-                        not isinstance(value, dict)
-                        or set(value) - allowed_insert
-                        or not isinstance(value.get("text"), str)
-                        or (collection is patch["parts"] and not isinstance(value.get("type"), str))
-                    ):
-                        fail("patch insert item is invalid")
+
+
+def _validate_patch_operation(change, is_part):
+    if "delete" in change and not isinstance(change["delete"], bool):
+        fail("patch delete must be boolean")
+    if change.get("delete") is False:
+        fail("patch delete must describe a deletion")
+    if is_part and change.get("delete") and any(key in change for key in ("diff", "type")):
+        fail("deleted part cannot also be changed")
+    if "diff" in change and not isinstance(change["diff"], str):
+        fail("patch diff must be a string")
+    if "type" in change and not isinstance(change["type"], str):
+        fail("patch type must be a string")
+
+
+def _validate_patch_insertions(change, is_part):
+    allowed_insert = {"text", "type"} if is_part else {"id", "text"}
+    for key in ("insertBefore", "insertAfter"):
+        if key not in change:
+            continue
+        if not isinstance(change[key], list) or not change[key]:
+            fail("patch insert operation must be a non-empty list")
+        for value in change[key]:
+            if (not isinstance(value, dict) or set(value) - allowed_insert
+                    or not isinstance(value.get("text"), str)
+                    or (is_part and not isinstance(value.get("type"), str))):
+                fail("patch insert item is invalid")
+
+
+def _validate_patch_collection(collection, allowed, *, is_part):
+    for index, change in collection.items():
+        if not isinstance(index, str) or not index.isdigit() or (len(index) > 1 and index[0] == "0"):
+            fail("patch index is invalid")
+        if not isinstance(change, dict) or not change or set(change) - allowed:
+            fail("patch operation is invalid")
+        _validate_patch_operation(change, is_part)
+        _validate_patch_insertions(change, is_part)
+
+
+def validate_patch(patch):
+    _validate_patch_fields(patch)
+    operations = {"insertBefore", "insertAfter", "delete", "diff"}
+    parts, comments = patch["parts"], patch["comments"]
+    _validate_patch_collection(parts, operations | {"type"}, is_part=True)
+    _validate_patch_collection(comments, operations, is_part=comments is parts)
     if not patch["parts"] and not patch["comments"] and not patch.get("description") and "newComments" not in patch:
         fail("patch contains no changes")
 
@@ -428,6 +447,64 @@ def utf16_length(value):
     return len(value.encode("utf-16-le")) // 2
 
 
+def _merge_insertion_cost(change):
+    delta, cost = 0, 0
+    for key in ("insertBefore", "insertAfter"):
+        if key not in change:
+            continue
+        if not isinstance(change[key], list) or not change[key]:
+            return None
+        delta += len(change[key])
+        for part in change[key]:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                return None
+            cost += utf16_length(part["text"])
+    return delta, cost
+
+
+def _merge_part_cost(change):
+    if not isinstance(change, dict) or not change:
+        return None
+    if set(change) - {"diff", "type", "insertBefore", "insertAfter", "delete"}:
+        return None
+    if "delete" in change and change["delete"] is not True:
+        return None
+    deleted = bool(change.get("delete"))
+    inserted = _merge_insertion_cost(change)
+    if inserted is None:
+        return None
+    delta, cost = inserted
+    if "diff" in change:
+        if not isinstance(change["diff"], str):
+            return None
+        partial = diff_cost(change["diff"])
+        if partial is None:
+            return None
+        cost += partial
+    return delta - deleted, cost
+
+
+def _merge_changes_within_policy(parts, comments):
+    delta, cost = 0, 0
+    for change in parts.values():
+        partial = _merge_part_cost(change)
+        if partial is None:
+            return False
+        part_delta, part_cost = partial
+        delta += part_delta
+        cost += part_cost
+    for change in comments.values():
+        if not isinstance(change, dict) or set(change) != {"diff"} or not isinstance(change.get("diff"), str):
+            return False
+        partial = diff_cost(change["diff"])
+        if partial is None:
+            return False
+        cost += partial
+    if not -3 <= delta <= 3:
+        return False
+    return cost <= AUTO_MERGE_MAX_DIFF_COST
+
+
 def auto_merge_allowed(kind, patch, metadata):
     if kind != "proofread" or not isinstance(patch, dict) or isinstance(metadata, dict):
         return False
@@ -439,43 +516,7 @@ def auto_merge_allowed(kind, patch, metadata):
         return False
     if not parts and not comments:
         return False
-    delta = 0
-    cost = 0
-    for change in parts.values():
-        if not isinstance(change, dict) or not change:
-            return False
-        if set(change) - {"diff", "type", "insertBefore", "insertAfter", "delete"}:
-            return False
-        if "delete" in change and change["delete"] is not True:
-            return False
-        if change.get("delete"):
-            delta -= 1
-        for key in ("insertBefore", "insertAfter"):
-            if key in change:
-                if not isinstance(change[key], list) or not change[key]:
-                    return False
-                delta += len(change[key])
-                for part in change[key]:
-                    if not isinstance(part, dict) or not isinstance(part.get("text"), str):
-                        return False
-                    cost += utf16_length(part["text"])
-        if "diff" in change:
-            if not isinstance(change["diff"], str):
-                return False
-            partial = diff_cost(change["diff"])
-            if partial is None:
-                return False
-            cost += partial
-    for change in comments.values():
-        if not isinstance(change, dict) or set(change) != {"diff"} or not isinstance(change.get("diff"), str):
-            return False
-        partial = diff_cost(change["diff"])
-        if partial is None:
-            return False
-        cost += partial
-    if not -3 <= delta <= 3:
-        return False
-    return cost <= AUTO_MERGE_MAX_DIFF_COST
+    return _merge_changes_within_policy(parts, comments)
 
 
 METADATA_FIELD_LABELS = {
@@ -505,12 +546,16 @@ def apply_text_delta(text, delta):
     return output.decode("utf-16-le")
 
 
+def _article_list(article, field):
+    return article.get(field) if isinstance(article.get(field), list) else []
+
+
 def article_part_text(article, index):
-    parts = article.get("parts") if isinstance(article.get("parts"), list) else []
+    parts = _article_list(article, "parts")
     if index < 0 or index >= len(parts) or not isinstance(parts[index], dict):
         fail("BHA preview contains an invalid part index")
     values = list(str(parts[index].get("text") or ""))
-    pivots = article.get("comment_pivots") if isinstance(article.get("comment_pivots"), list) else []
+    pivots = _article_list(article, "comment_pivots")
     selected = [item for item in pivots if isinstance(item, dict) and item.get("part_idx") == index]
     for pivot in sorted(selected, key=lambda item: int(item.get("offset", 0)), reverse=True):
         offset = int(pivot.get("offset", 0))
@@ -520,29 +565,29 @@ def article_part_text(article, index):
     return "".join(values)
 
 
-def fetch_bha_changes(request):
-    supplied_metadata = payload_field(request, "metadata")
-    if request.get("changed") and request.get("fulltext") and not isinstance(supplied_metadata, dict):
-        return
-    doc_id = str(request.get("doc_id") or "")
-    if not doc_id:
-        return
+def _read_bha_preview(doc_id):
     bha_url = os.environ.get("BHA_PUBLIC_URL", "https://vomebook-bha-search.hf.space").rstrip("/")
     preview_url = f"{bha_url}/api/preview/{urllib.parse.quote(doc_id, safe='')}"
     preview_request = urllib.request.Request(preview_url, headers={"User-Agent": "anftm-pipeline-proofread/1.0"})
     try:
         with urllib.request.urlopen(preview_request, timeout=30) as response:
-            preview = json.loads(response.read())
+            return json.loads(response.read())
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
         fail(f"cannot load BHA text for proofreading issue: {exc}")
-    article = preview.get("article") if isinstance(preview.get("article"), dict) else {}
-    source_old = {
+
+
+def _bha_source_metadata(preview):
+    return {
         "name": preview.get("publication_name"),
         "author": preview.get("publication_author"),
         "type": preview.get("publication_type"),
         "files": [item.get("url") for item in preview.get("source_files") or [] if isinstance(item, dict)],
     }
-    metadata = supplied_metadata if isinstance(supplied_metadata, dict) else {}
+
+
+def _normalize_bha_metadata(request, metadata, article, source_old):
+    if not isinstance(metadata, dict):
+        return
     normalized_metadata = {}
     for section, current, fields in (
         ("article", article, {"title", "authors", "dates", "tags"}),
@@ -557,78 +602,78 @@ def fetch_bha_changes(request):
         }
         if changed_values:
             normalized_metadata[section] = changed_values
-    if isinstance(supplied_metadata, dict):
-        set_payload_field(request, "metadata", normalized_metadata)
-        metadata = normalized_metadata
-    comments = article.get("comments") if isinstance(article.get("comments"), list) else []
-    patch = payload_field(request, "patch") if isinstance(payload_field(request, "patch"), dict) else {}
+    set_payload_field(request, "metadata", normalized_metadata)
+
+
+def _apply_bha_change(edited, original, change):
+    edited.extend(str(item.get("text") or "") for item in change.get("insertBefore") or [])
+    if not change.get("delete"):
+        edited.append(apply_text_delta(original, change["diff"]) if "diff" in change else original)
+    edited.extend(str(item.get("text") or "") for item in change.get("insertAfter") or [])
+
+
+def _article_fulltext(parts_text, comments_text):
+    body = "\n".join(parts_text)
+    if comments_text:
+        body += "\n\n" + "\n".join(f"〔{index}〕{text}" for index, text in enumerate(comments_text, start=1))
+    return body
+
+
+def _set_bha_fulltext(request, article, comments, patch):
     original_parts = [article_part_text(article, index) for index in range(len(article.get("parts") or []))]
     edited_parts = []
     for index, original in enumerate(original_parts):
         part_change = (patch.get("parts") or {}).get(str(index), {})
-        edited_parts.extend(str(part.get("text") or "") for part in part_change.get("insertBefore") or [])
-        if not part_change.get("delete"):
-            edited_parts.append(apply_text_delta(original, part_change["diff"]) if "diff" in part_change else original)
-        edited_parts.extend(str(part.get("text") or "") for part in part_change.get("insertAfter") or [])
+        _apply_bha_change(edited_parts, original, part_change)
 
     edited_comments = []
     for index, original_value in enumerate(comments, start=1):
         original = str(original_value or "")
         comment_change = (patch.get("comments") or {}).get(str(index), {})
-        edited_comments.extend(str(item.get("text") or "") for item in comment_change.get("insertBefore") or [])
-        if not comment_change.get("delete"):
-            edited_comments.append(apply_text_delta(original, comment_change["diff"]) if "diff" in comment_change else original)
-        edited_comments.extend(str(item.get("text") or "") for item in comment_change.get("insertAfter") or [])
+        _apply_bha_change(edited_comments, original, comment_change)
     edited_comments.extend(str(value) for value in patch.get("newComments") or [])
-
-    def fulltext(parts_text, comments_text):
-        body = "\n".join(parts_text)
-        if comments_text:
-            body += "\n\n" + "\n".join(f"〔{index}〕{text}" for index, text in enumerate(comments_text, start=1))
-        return body
-
     request["fulltext"] = {
-        "original": fulltext(original_parts, [str(value or "") for value in comments]),
-        "edited": fulltext(edited_parts, edited_comments),
+        "original": _article_fulltext(original_parts, [str(value or "") for value in comments]),
+        "edited": _article_fulltext(edited_parts, edited_comments),
     }
-    if request.get("changed"):
-        return
-    changes = []
+
+
+def _record_bha_text_change(changes, kind, index, change, original):
+    if "diff" in change:
+        edited = apply_text_delta(original, change["diff"])
+        if edited != original:
+            changes.append({"kind": kind, "index": index, "original": original, "edited": edited})
+    if change.get("delete"):
+        changes.append({"kind": kind, "index": index, "delete": True, "original": original})
+
+
+def _record_bha_part_changes(changes, article, patch):
     for raw_index in sorted((patch.get("parts") or {}), key=int):
         index = int(raw_index)
         change = patch["parts"][raw_index]
         original = article_part_text(article, index)
-        if "diff" in change:
-            edited = apply_text_delta(original, change["diff"])
-            if edited != original:
-                changes.append({"kind": "part", "index": index + 1, "original": original, "edited": edited})
-        if change.get("delete"):
-            changes.append({"kind": "part", "index": index + 1, "delete": True, "original": original})
+        _record_bha_text_change(changes, "part", index + 1, change, original)
         for key in ("insertBefore", "insertAfter"):
             for part in change.get(key) or []:
                 changes.append({"kind": "part", "index": index + 1, "insert": key == "insertAfter", "text": part.get("text"), "part_type": part.get("type")})
         if "type" in change:
-            parts = article.get("parts") if isinstance(article.get("parts"), list) else []
+            parts = _article_list(article, "parts")
             old_type = parts[index].get("type") if index < len(parts) and isinstance(parts[index], dict) else None
             if old_type != change["type"]:
                 changes.append({"kind": "part_type", "index": index + 1, "old": old_type, "new": change["type"]})
+
+
+def _record_bha_comment_changes(changes, comments, patch):
     for raw_index in sorted((patch.get("comments") or {}), key=int):
         index = int(raw_index) - 1
         change = patch["comments"][raw_index]
         original = str(comments[index] or "") if 0 <= index < len(comments) else ""
-        if "diff" in change:
-            edited = apply_text_delta(original, change["diff"])
-            if edited != original:
-                changes.append({"kind": "comment", "index": index + 1, "original": original, "edited": edited})
-        if change.get("delete"):
-            changes.append({"kind": "comment", "index": index + 1, "delete": True, "original": original})
+        _record_bha_text_change(changes, "comment", index + 1, change, original)
     for offset, text in enumerate(patch.get("newComments") or [], start=1):
         changes.append({"kind": "new_comment", "index": len(comments) + offset, "text": text})
-    if patch.get("description"):
-        original = str(article.get("description") or "")
-        edited = apply_text_delta(original, patch["description"])
-        if edited != original:
-            changes.append({"kind": "description", "original": original, "edited": edited})
+
+
+def _record_bha_metadata_changes(changes, request, article, source_old):
     metadata = payload_field(request, "metadata") if isinstance(payload_field(request, "metadata"), dict) else {}
     for field, new_value in (metadata.get("article") or {}).items():
         if field in ("title", "authors", "dates", "tags") and article.get(field) != new_value:
@@ -636,9 +681,39 @@ def fetch_bha_changes(request):
     for field, new_value in (metadata.get("source") or {}).items():
         if source_old.get(field) != new_value:
             changes.append({"kind": "metadata", "field": field, "old": source_old.get(field), "new": new_value})
+
+
+def _bha_change_details(request, article, source_old, comments, patch):
+    changes = []
+    _record_bha_part_changes(changes, article, patch)
+    _record_bha_comment_changes(changes, comments, patch)
+    if patch.get("description"):
+        original = str(article.get("description") or "")
+        edited = apply_text_delta(original, patch["description"])
+        if edited != original:
+            changes.append({"kind": "description", "original": original, "edited": edited})
+    _record_bha_metadata_changes(changes, request, article, source_old)
     if not changes:
         fail("BHA preview did not contain the text needed for proofreading issue")
-    request["changed"] = changes
+    return changes
+
+
+def fetch_bha_changes(request):
+    supplied_metadata = payload_field(request, "metadata")
+    if request.get("changed") and request.get("fulltext") and not isinstance(supplied_metadata, dict):
+        return
+    doc_id = str(request.get("doc_id") or "")
+    if not doc_id:
+        return
+    preview = _read_bha_preview(doc_id)
+    article = preview.get("article") if isinstance(preview.get("article"), dict) else {}
+    source_old = _bha_source_metadata(preview)
+    _normalize_bha_metadata(request, supplied_metadata, article, source_old)
+    comments = _article_list(article, "comments")
+    patch = payload_field(request, "patch") if isinstance(payload_field(request, "patch"), dict) else {}
+    _set_bha_fulltext(request, article, comments, patch)
+    if not request.get("changed"):
+        request["changed"] = _bha_change_details(request, article, source_old, comments, patch)
 
 
 def issue_value(value):
@@ -683,6 +758,10 @@ def metadata_item(field, value):
     return issue_value(value)
 
 
+def _metadata_list_difference(field, values, other_keys, key):
+    return [markdown_value(metadata_item(field, value)) for value in values if key(value) not in other_keys]
+
+
 def metadata_list_details(label, field, old, new):
     old_values = metadata_list(old)
     new_values = metadata_list(new)
@@ -691,8 +770,8 @@ def metadata_list_details(label, field, old, new):
     key = lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True)
     old_keys = {key(value) for value in old_values}
     new_keys = {key(value) for value in new_values}
-    removed = [markdown_value(metadata_item(field, value)) for value in old_values if key(value) not in new_keys]
-    added = [markdown_value(metadata_item(field, value)) for value in new_values if key(value) not in old_keys]
+    removed = _metadata_list_difference(field, old_values, new_keys, key)
+    added = _metadata_list_difference(field, new_values, old_keys, key)
     if not removed and not added:
         return []
     parts = []
@@ -714,10 +793,7 @@ def metadata_display(field, value):
 
 
 def append_metadata_comparison(lines, request):
-    changes = [
-        item for item in request.get("changed") or []
-        if item.get("kind") == "metadata" and item.get("old") != item.get("new")
-    ]
+    changes = _metadata_changes(request)
     if not changes:
         return
     lines.extend(["", "## 元数据对照", "", "| 字段 | 原元数据 | 修改后元数据 |", "| --- | --- | --- |"])
@@ -729,19 +805,22 @@ def append_metadata_comparison(lines, request):
         lines.append(f"| {label} | {old} | {new} |")
 
 
+def _text_change_detail(kind, change):
+    label = f"段落 {change.get('index')}" if kind == "part" else f"注释 {change.get('index')}"
+    if change.get("delete"):
+        return f"- {label}（删除）：{markdown_value(change.get('original'))}"
+    if change.get("text") is not None:
+        place = "后" if change.get("insert") else "前"
+        return f"- {label}{place}插入：{markdown_value(change.get('text'))}"
+    return f"- {label}：{markdown_value(change.get('original'))} → {markdown_value(change.get('edited'))}"
+
+
 def change_details(request):
     lines = []
     for change in request.get("changed") or []:
         kind = change.get("kind")
         if kind in ("part", "comment"):
-            label = f"段落 {change.get('index')}" if kind == "part" else f"注释 {change.get('index')}"
-            if change.get("delete"):
-                lines.append(f"- {label}（删除）：{markdown_value(change.get('original'))}")
-            elif change.get("text") is not None:
-                place = "后" if change.get("insert") else "前"
-                lines.append(f"- {label}{place}插入：{markdown_value(change.get('text'))}")
-            else:
-                lines.append(f"- {label}：{markdown_value(change.get('original'))} → {markdown_value(change.get('edited'))}")
+            lines.append(_text_change_detail(kind, change))
         elif kind == "part_type":
             lines.append(f"- 段落 {change.get('index')}：类型 {markdown_value(change.get('old'))} → {markdown_value(change.get('new'))}")
         elif kind == "new_comment":
@@ -774,6 +853,22 @@ def append_fulltext(lines, request):
         ])
 
 
+def _fulltext_chunks(text):
+    if not text:
+        return [""]
+    chunks = []
+    cursor = 0
+    while cursor < len(text):
+        size = min(55_000, len(text) - cursor)
+        while size > 0 and len(fenced_text(text[cursor:cursor + size])) + 500 > GITHUB_BODY_LIMIT:
+            size //= 2
+        if size <= 0:
+            fail("cannot split proofreading full text for GitHub comments")
+        chunks.append(text[cursor:cursor + size])
+        cursor += size
+    return chunks
+
+
 def fulltext_comment_bodies(request, marker_prefix):
     fulltext = request.get("fulltext") if isinstance(request.get("fulltext"), dict) else {}
     if "original" not in fulltext or "edited" not in fulltext or fulltext["original"] == fulltext["edited"]:
@@ -781,18 +876,7 @@ def fulltext_comment_bodies(request, marker_prefix):
     bodies = []
     for key, label in (("original", "原全文"), ("edited", "修改后全文")):
         text = str(fulltext[key] if fulltext[key] is not None else "")
-        chunks = []
-        cursor = 0
-        if not text:
-            chunks.append("")
-        while cursor < len(text):
-            size = min(55_000, len(text) - cursor)
-            while size > 0 and len(fenced_text(text[cursor:cursor + size])) + 500 > GITHUB_BODY_LIMIT:
-                size //= 2
-            if size <= 0:
-                fail("cannot split proofreading full text for GitHub comments")
-            chunks.append(text[cursor:cursor + size])
-            cursor += size
+        chunks = _fulltext_chunks(text)
         total = len(chunks)
         for index, chunk in enumerate(chunks, start=1):
             marker = f"<!-- {marker_prefix}:{key}:{index}:{total} -->"
@@ -904,6 +988,12 @@ def parse_article_summary(article, index):
         f"- 页码：{page_range}",
         f"- OCR 基线：{article['base_part_count']} 段",
     ]
+    lines.extend(_article_crop_details(article))
+    return lines
+
+
+def _article_crop_details(article):
+    lines = []
     article_crop = (article.get("ocr") or {}).get("content_thresholds")
     if article_crop and any(article_crop):
         lines.append(f"- 整篇裁剪：`{json.dumps(article_crop, ensure_ascii=False)}`")
@@ -1236,6 +1326,12 @@ def request_with_metadata(request, metadata):
     return copied
 
 
+def _append_source_config_update(files, config_path, config_content, request, metadata):
+    if metadata.get("source"):
+        source_request = request_with_metadata(request, {"source": metadata["source"]})
+        files.append(("config", config_path, update_config(config_content, source_request)[0]))
+
+
 SOURCE_PARSERS = {
     "rmrb", "whb", "jfjb", "maoistlegacy-txt", "result-json", "result-json-v2",
     "CCRD", "CND", "aisixiang",
@@ -1270,30 +1366,63 @@ def list_directory(token, repo, branch, path):
     return [str(item.get("path") or "") for item in data if item.get("type") == "file" and item.get("path")]
 
 
-def normalized_article_id(article):
+def _identity_date(date):
+    return f"{date.get('year') or '0000'}-{int(date.get('month') or 0):02d}-{int(date.get('day') or 0):02d}"
+
+
+def _validate_source_article_identity(article):
     if not isinstance(article, dict) or not isinstance(article.get("title"), str):
         fail("source article is missing a title")
     if not isinstance(article.get("authors") or [], list) or not isinstance(article.get("dates") or [], list):
         fail("source article has invalid identity metadata")
-    dates = sorted(
-        f"{date.get('year') or '0000'}-{int(date.get('month') or 0):02d}-{int(date.get('day') or 0):02d}"
-        for date in article.get("dates") or [] if isinstance(date, dict)
-    )
+
+
+def normalized_article_id(article):
+    _validate_source_article_identity(article)
+    dates = sorted(_identity_date(date) for date in article.get("dates") or [] if isinstance(date, dict))
     return hashlib.md5(json.dumps([
         str(article.get("title") or ""), dates, bool(article.get("is_range_date")),
         sorted(str(value) for value in article.get("authors") or []), str(article.get("file_id") or ""),
     ], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:10]
 
 
-def db_source_paths(token, repo, parser_id, locator):
+def _database_source_date(locator):
     dates = locator.get("dates") if isinstance(locator, dict) else None
     if not isinstance(dates, list) or len(dates) != 1 or not isinstance(dates[0], dict):
         fail("database article metadata requires one source date")
     date = dates[0]
     try:
-        year, month, day = int(date["year"]), int(date["month"]), int(date["day"])
+        return int(date["year"]), int(date["month"]), int(date["day"])
     except (KeyError, TypeError, ValueError):
         fail("database article metadata requires a complete source date")
+
+
+def _database_search_needles(title, parser_id):
+    # WHB splits a displayed title across three fields.
+    needles = [title]
+    if parser_id == "whb":
+        for width in (16, 12, 8, 4, 2):
+            if len(title) < width:
+                continue
+            for start in (0, max(0, (len(title) - width) // 2), len(title) - width):
+                value = title[start:start + width]
+                if value not in needles:
+                    needles.append(value)
+    return needles
+
+
+def _search_source_candidates(token, parser_id, query):
+    status, data = api_request(token, "GET", f"/search/code?q={query}&per_page=100")
+    if status != 200 or not isinstance(data.get("items"), list):
+        fail(f"cannot locate {parser_id} source article: {data}")
+    total = int(data.get("total_count") or 0)
+    if 0 < total <= 100:
+        return [str(item.get("path") or "") for item in data["items"] if item.get("path")]
+    return None
+
+
+def db_source_paths(token, repo, parser_id, locator):
+    year, month, day = _database_source_date(locator)
     paths = {
         "rmrb": f"json/{year}/{month}",
         "whb": "json",
@@ -1307,31 +1436,17 @@ def db_source_paths(token, repo, parser_id, locator):
             path for path in list_directory(token, repo, "origin", paths[parser_id])
             if path.rsplit("/", 1)[-1].startswith(prefix)
         ]
-    # These parsers discard the source filename. WHB also splits a displayed
-    # title across three fields, so try selective title fragments until one
-    # yields a bounded candidate set. Article identity verification below is
-    # still authoritative.
+    # These parsers discard the source filename. Find a bounded candidate set
+    # for the article identity check.
     title = str(locator.get("title") or "")
-    needles = [title]
-    if parser_id == "whb":
-        for width in (16, 12, 8, 4, 2):
-            if len(title) < width:
-                continue
-            for start in (0, max(0, (len(title) - width) // 2), len(title) - width):
-                value = title[start:start + width]
-                if value not in needles:
-                    needles.append(value)
-    for needle in needles:
+    for needle in _database_search_needles(title, parser_id):
         needle = needle.replace("\\", " ").replace('"', " ").strip()
         if not needle:
             continue
         query = urllib.parse.quote(f'repo:{OWNER}/{repo} path:{paths[parser_id]} "{needle}"')
-        status, data = api_request(token, "GET", f"/search/code?q={query}&per_page=100")
-        if status != 200 or not isinstance(data.get("items"), list):
-            fail(f"cannot locate {parser_id} source article: {data}")
-        total = int(data.get("total_count") or 0)
-        if 0 < total <= 100:
-            return [str(item.get("path") or "") for item in data["items"] if item.get("path")]
+        candidates = _search_source_candidates(token, parser_id, query)
+        if candidates is not None:
+            return candidates
     fail(f"{parser_id} source article search did not yield a bounded candidate set")
 
 
@@ -1347,6 +1462,10 @@ def decode_db_source(parser_id, content):
             "authors": raw.get("authors") or [], "dates": raw.get("date") or [],
             "is_range_date": False,
         }
+    return _decode_jfjb_source(content)
+
+
+def _decode_jfjb_source(content):
     title = re.search(r"〖BT/标题〗(.*?)〖-BT/标题〗", content, re.DOTALL)
     subtitle = re.search(r"〖FT/副题〗(.*?)〖-FT/副题〗", content, re.DOTALL)
     authors = re.search(r"〖ZZ/作者〗(.*?)〖-ZZ/作者〗", content, re.DOTALL)
@@ -1408,9 +1527,7 @@ def update_db_metadata_file(token, repo, parser_id, config_path, config_content,
     path, content, article = matches[0]
     article["authors"] = article_patch.get("authors", article.get("authors") or [])
     files.append(("origin", path, update_db_source(parser_id, content, article_patch)))
-    if metadata.get("source"):
-        source_request = request_with_metadata(request, {"source": metadata["source"]})
-        files.append(("config", config_path, update_config(config_content, source_request)[0]))
+    _append_source_config_update(files, config_path, config_content, request, metadata)
     return files, normalized_article_id(article)
 
 
@@ -1430,35 +1547,36 @@ def searched_source_paths(token, repo, parser_id, config_content, locator):
     root = "html/CR" if parser_id == "CND" else config_source_path(config_content)
     extension = "json" if parser_id == "CCRD" else "html"
     query = urllib.parse.quote(f'repo:{OWNER}/{repo} path:{root} extension:{extension} "{title}"')
-    status, data = api_request(token, "GET", f"/search/code?q={query}&per_page=100")
-    if status != 200 or not isinstance(data.get("items"), list):
-        fail(f"cannot locate {parser_id} source article: {data}")
-    total = int(data.get("total_count") or 0)
-    if not 0 < total <= 100:
+    candidates = _search_source_candidates(token, parser_id, query)
+    if candidates is None:
         fail(f"{parser_id} source article search did not yield a bounded candidate set")
-    return [str(item.get("path") or "") for item in data["items"] if item.get("path")]
+    return candidates
 
 
 def html_text(value):
     return html.unescape(re.sub(r"<[^>]*>", "", value)).strip()
 
 
+def _decode_ccrd_article(content):
+    try:
+        raw = json.loads(content)
+        values = str(raw.get("date") or "").split("-")
+        date = {"year": int(values[0])}
+        if len(values) > 1 and int(values[1] or 0):
+            date["month"] = int(values[1])
+        if len(values) > 2 and int(values[2] or 0):
+            date["day"] = int(values[2])
+    except (TypeError, ValueError, json.JSONDecodeError, IndexError) as exc:
+        fail(f"CCRD source metadata is invalid: {exc}")
+    return {
+        "title": raw.get("title") or "", "authors": raw.get("authors") or [],
+        "dates": [date], "is_range_date": False,
+    }
+
+
 def direct_source_article(parser_id, content):
     if parser_id == "CCRD":
-        try:
-            raw = json.loads(content)
-            values = str(raw.get("date") or "").split("-")
-            date = {"year": int(values[0])}
-            if len(values) > 1 and int(values[1] or 0):
-                date["month"] = int(values[1])
-            if len(values) > 2 and int(values[2] or 0):
-                date["day"] = int(values[2])
-        except (TypeError, ValueError, json.JSONDecodeError, IndexError) as exc:
-            fail(f"CCRD source metadata is invalid: {exc}")
-        return {
-            "title": raw.get("title") or "", "authors": raw.get("authors") or [],
-            "dates": [date], "is_range_date": False,
-        }
+        return _decode_ccrd_article(content)
     title = re.search(r"<h3\b[^>]*>(.*?)</h3\s*>", content, re.I | re.DOTALL)
     author = re.search(r"<strong\b[^>]*>(.*?)</strong\s*>", content, re.I | re.DOTALL)
     info = re.search(r"<div\b[^>]*class=(['\"])[^'\"]*\binfo\b[^'\"]*\1[^>]*>(.*?)</div\s*>", content, re.I | re.DOTALL)
@@ -1472,6 +1590,44 @@ def direct_source_article(parser_id, content):
     }
 
 
+def _replace_aisixiang_heading(content, pattern, value, error):
+    updated, count = re.subn(
+        pattern, lambda match: match.group(1) + html.escape(value, quote=False) + match.group(2),
+        content, count=1, flags=re.I | re.DOTALL,
+    )
+    if count != 1:
+        fail(error)
+    return updated
+
+
+def _update_aisixiang_title(content, title):
+    if not isinstance(title, str) or not title.strip():
+        fail("aisixiang article title is invalid")
+    return _replace_aisixiang_heading(content, r"(<h3\b[^>]*>).*?(</h3\s*>)", title,
+                                     "aisixiang source title was not found")
+
+
+def _update_aisixiang_author(content, authors):
+    if not isinstance(authors, list) or len(authors) != 1 or not isinstance(authors[0], str) or not authors[0].strip():
+        fail("aisixiang article requires exactly one author")
+    return _replace_aisixiang_heading(content, r"(<strong\b[^>]*>).*?(</strong\s*>)", authors[0],
+                                     "aisixiang source author was not found")
+
+
+def _update_aisixiang_date(content, dates):
+    if not isinstance(dates, list) or len(dates) != 1 or not isinstance(dates[0], dict) or set(dates[0]) != {"year", "month", "day"}:
+        fail("aisixiang article requires one complete date")
+    try:
+        date = f"{int(dates[0]['year']):04d}-{int(dates[0]['month']):02d}-{int(dates[0]['day']):02d}"
+    except (TypeError, ValueError):
+        fail("aisixiang article date is invalid")
+    info = re.search(r"<div\b[^>]*class=(['\"])[^'\"]*\binfo\b[^'\"]*\1[^>]*>.*?</div\s*>", content, re.I | re.DOTALL)
+    if not info or not re.search(r"\d{4}-\d{2}-\d{2}", info.group()):
+        fail("aisixiang source date was not found")
+    replacement = re.sub(r"\d{4}-\d{2}-\d{2}", date, info.group(), count=1)
+    return content[:info.start()] + replacement + content[info.end():]
+
+
 def update_direct_source(parser_id, content, article_patch):
     if parser_id == "CCRD":
         if not article_patch or set(article_patch) - {"title", "authors"}:
@@ -1482,39 +1638,10 @@ def update_direct_source(parser_id, content, article_patch):
     if not article_patch or set(article_patch) - {"title", "authors", "dates"}:
         fail("aisixiang article metadata supports title, authors, and dates only")
     updated = content
-    if "title" in article_patch:
-        title = article_patch["title"]
-        if not isinstance(title, str) or not title.strip():
-            fail("aisixiang article title is invalid")
-        updated, count = re.subn(
-            r"(<h3\b[^>]*>).*?(</h3\s*>)", lambda match: match.group(1) + html.escape(title, quote=False) + match.group(2),
-            updated, count=1, flags=re.I | re.DOTALL,
-        )
-        if count != 1:
-            fail("aisixiang source title was not found")
-    if "authors" in article_patch:
-        authors = article_patch["authors"]
-        if not isinstance(authors, list) or len(authors) != 1 or not isinstance(authors[0], str) or not authors[0].strip():
-            fail("aisixiang article requires exactly one author")
-        updated, count = re.subn(
-            r"(<strong\b[^>]*>).*?(</strong\s*>)", lambda match: match.group(1) + html.escape(authors[0], quote=False) + match.group(2),
-            updated, count=1, flags=re.I | re.DOTALL,
-        )
-        if count != 1:
-            fail("aisixiang source author was not found")
-    if "dates" in article_patch:
-        dates = article_patch["dates"]
-        if not isinstance(dates, list) or len(dates) != 1 or not isinstance(dates[0], dict) or set(dates[0]) != {"year", "month", "day"}:
-            fail("aisixiang article requires one complete date")
-        try:
-            date = f"{int(dates[0]['year']):04d}-{int(dates[0]['month']):02d}-{int(dates[0]['day']):02d}"
-        except (TypeError, ValueError):
-            fail("aisixiang article date is invalid")
-        info = re.search(r"<div\b[^>]*class=(['\"])[^'\"]*\binfo\b[^'\"]*\1[^>]*>.*?</div\s*>", updated, re.I | re.DOTALL)
-        if not info or not re.search(r"\d{4}-\d{2}-\d{2}", info.group()):
-            fail("aisixiang source date was not found")
-        replacement = re.sub(r"\d{4}-\d{2}-\d{2}", date, info.group(), count=1)
-        updated = updated[:info.start()] + replacement + updated[info.end():]
+    for field, update in (("title", _update_aisixiang_title), ("authors", _update_aisixiang_author),
+                          ("dates", _update_aisixiang_date)):
+        if field in article_patch:
+            updated = update(updated, article_patch[field])
     return updated
 
 
@@ -1537,10 +1664,44 @@ def update_direct_metadata_file(token, repo, parser_id, config_path, config_cont
     updated = update_direct_source(parser_id, content, article_patch)
     article = direct_source_article(parser_id, updated)
     files = [("main", path, updated)]
-    if metadata.get("source"):
-        source_request = request_with_metadata(request, {"source": metadata["source"]})
-        files.append(("config", config_path, update_config(config_content, source_request)[0]))
+    _append_source_config_update(files, config_path, config_content, request, metadata)
     return files, normalized_article_id(article)
+
+
+def _cnd_article_title(article):
+    article_type = 0
+    if "·~}" not in article:
+        end = article.find("\n\n") if "back to TOC" in article or "</a>" not in article else article.find("</a>")
+        heading = article[:max(0, end)]
+        if re.search(r"\n +·", article):
+            article_type = 1
+    else:
+        heading = re.split(r"~\{[ 　]*·", article, maxsplit=1)[0]
+    rest = article[len(heading):]
+    if article_type == 1:
+        before_anchor = heading.split("</a>", 1)[0]
+        title = before_anchor.split(">", 1)[1].strip() if ">" in before_anchor else ""
+        return title, article_type, rest
+    title = ""
+    while "~{" in heading and "~}" in heading:
+        start, end = heading.find("~{") + 2, heading.find("~}")
+        value = heading[start:end].strip()
+        if not value.startswith(("【", "〖")):
+            title += value
+        heading = heading[end + 2:]
+    return title, article_type, rest
+
+
+def _cnd_article_authors(rest, article_type):
+    author_start = rest.find("·") + 1
+    author_end = rest.find("·~}") if article_type == 0 else rest.find("·\n")
+    if author_start <= 0 or author_end < author_start:
+        return []
+    return [
+        value.replace(" ", "").replace("　", "")
+        for value in rest[author_start:author_end].strip().split("·")
+        if value.replace(" ", "").replace("　", "")
+    ]
 
 
 def cnd_source_articles(content):
@@ -1551,31 +1712,7 @@ def cnd_source_articles(content):
         ).replace("　", " ").replace("\t", " ")
         if article.startswith("=T"):
             continue
-        article_type = 0
-        if "·~}" not in article:
-            if "back to TOC" in article:
-                end = article.find("\n\n")
-            elif "</a>" not in article:
-                end = article.find("\n\n")
-            else:
-                end = article.find("</a>")
-            tmp = article[:max(0, end)]
-            if re.search(r"\n +·", article):
-                article_type = 1
-        else:
-            tmp = re.split(r"~\{[ 　]*·", article, maxsplit=1)[0]
-        tmp2 = article[len(tmp):]
-        title = ""
-        if article_type == 0:
-            while "~{" in tmp and "~}" in tmp:
-                start, end = tmp.find("~{") + 2, tmp.find("~}")
-                value = tmp[start:end].strip()
-                if not value.startswith(("【", "〖")):
-                    title += value
-                tmp = tmp[end + 2:]
-        else:
-            before_anchor = tmp.split("</a>", 1)[0]
-            title = before_anchor.split(">", 1)[1].strip() if ">" in before_anchor else ""
+        title, article_type, rest = _cnd_article_title(article)
         if title.startswith("杂志上连载"):
             continue
         if title.startswith("端思潮》一书的电子"):
@@ -1584,21 +1721,10 @@ def cnd_source_articles(content):
             title = "我心中的文革"
         if title.startswith("·杨道远·"):
             title = "武汉地区文革初期的“五十天”（上）——《武汉地区文革纪实》选载"
-            tmp2 = article[article.find("·杨道远·"):]
+            rest = article[article.find("·杨道远·"):]
         if not title:
             continue
-        if article_type == 0:
-            author_start, author_end = tmp2.find("·") + 1, tmp2.find("·~}")
-        else:
-            author_start, author_end = tmp2.find("·") + 1, tmp2.find("·\n")
-        if author_start <= 0 or author_end < author_start:
-            authors = []
-        else:
-            authors = [
-                value.replace(" ", "").replace("　", "")
-                for value in tmp2[author_start:author_end].strip().split("·")
-                if value.replace(" ", "").replace("　", "")
-            ]
+        authors = _cnd_article_authors(rest, article_type)
         if any(len(value) >= 10 for value in authors) or len(title) > 50:
             continue
         articles.append((index, article_type, {
@@ -1651,9 +1777,7 @@ def update_cnd_metadata_file(token, repo, config_path, config_content, request):
     if len(updated_matches) != 1:
         fail("updated CND source article could not be verified")
     files = [("main", path, updated)]
-    if metadata.get("source"):
-        source_request = request_with_metadata(request, {"source": metadata["source"]})
-        files.append(("config", config_path, update_config(config_content, source_request)[0]))
+    _append_source_config_update(files, config_path, config_content, request, metadata)
     return files, normalized_article_id(updated_matches[0])
 
 
@@ -1717,10 +1841,82 @@ def update_structured_metadata_file(token, repo, parser_id, config_path, config_
     updated_content = update_structured_source(parser_id, content, index, article_patch)
     _raw, updated_articles = structured_source_articles(parser_id, updated_content)
     files = [("main", path, updated_content)]
+    _append_source_config_update(files, config_path, config_content, request, metadata)
+    return files, normalized_article_id(updated_articles[index])
+
+
+def _load_article_override(token, repo, publication_id, current_article_id):
+    override_path = f"metadata_overrides/{publication_id}/{current_article_id}.json"
+    existing_override, _sha = get_file(token, repo, "config", override_path)
+    if existing_override:
+        return override_path, json.loads(existing_override)
+    candidates = []
+    directory = f"metadata_overrides/{publication_id}"
+    for candidate_path in list_directory(token, repo, "config", directory):
+        content, _candidate_sha = get_file(token, repo, "config", candidate_path)
+        try:
+            value = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and value.get("new_article_id") == current_article_id:
+            candidates.append((candidate_path, value))
+    if len(candidates) > 1:
+        fail("multiple article metadata overrides match the current article")
+    return candidates[0] if candidates else (override_path, None)
+
+
+def _locator_article_identity(locator):
+    return {
+        "title": locator.get("title"), "authors": locator.get("authors") or [],
+        "dates": locator.get("dates") or [], "is_range_date": bool(locator.get("is_range_date")),
+    }
+
+
+def _update_override_metadata_file(token, repo, publication_id, config_path, config_content, request, metadata):
+    article_patch = metadata.get("article") or {}
+    if not article_patch:
+        return [("config", config_path, update_config(config_content, request)[0])], request.get("article_id")
+    if set(article_patch) - {"title", "authors", "dates", "tags"}:
+        fail("article metadata override contains unsupported fields")
+    locator = payload_field(request, "locator") or {}
+    current_article_id = str(request.get("article_id") or "")
+    override_path, previous = _load_article_override(token, repo, publication_id, current_article_id)
+    article = _locator_article_identity(locator)
+    article.update(article_patch)
+    new_article_id = normalized_article_id(article)
+    source_article_id = str(previous.get("article_id")) if isinstance(previous, dict) else current_article_id
+    source_article = previous.get("article") if isinstance(previous, dict) else _locator_article_identity(locator)
+    merged_patch = dict(previous.get("metadata") or {}) if isinstance(previous, dict) else {}
+    merged_patch.update(article_patch)
+    override = json.dumps({
+        "version": 1, "publication_id": publication_id,
+        "article_id": source_article_id, "new_article_id": new_article_id,
+        "article": source_article, "metadata": merged_patch,
+    }, ensure_ascii=False, separators=(",", ":"))
+    files = [("config", override_path, override)]
+    _append_source_config_update(files, config_path, config_content, request, metadata)
+    return files, new_article_id
+
+
+def _update_config_metadata_files(token, repo, config_path, config_content, request, metadata):
+    try:
+        content, article_id = update_config(config_content, request)
+        return [("config", config_path, content)], article_id
+    except RuntimeError as exc:
+        if "config does not contain parser_option.articles" not in str(exc) or not metadata.get("article"):
+            raise
+
+    article_request = request_with_metadata(request, {"article": metadata["article"]})
+    article_content, _sha = get_file(token, repo, "ocr_config", config_path)
+    if not article_content:
+        fail(f"legacy article config file does not exist: {config_path}")
+    updated_article, article_id = update_config(article_content, article_request)
+    files = [("ocr_config", config_path, updated_article)]
     if metadata.get("source"):
         source_request = request_with_metadata(request, {"source": metadata["source"]})
-        files.append(("config", config_path, update_config(config_content, source_request)[0]))
-    return files, normalized_article_id(updated_articles[index])
+        updated_source, _unchanged_article_id = update_config(config_content, source_request)
+        files.append(("config", config_path, updated_source))
+    return files, article_id
 
 
 def update_metadata_files(token, repo, publication_id, request):
@@ -1730,85 +1926,19 @@ def update_metadata_files(token, repo, publication_id, request):
     if not config_content:
         fail(f"config file does not exist: {config_path}")
     parser_id = config_parser_id(config_content)
-    if parser_id in {"rmrb", "whb", "jfjb"}:
-        return update_db_metadata_file(token, repo, parser_id, config_path, config_content, request)
-    if parser_id in {"CCRD", "aisixiang"}:
-        return update_direct_metadata_file(token, repo, parser_id, config_path, config_content, request)
+    source_update = {
+        "rmrb": update_db_metadata_file, "whb": update_db_metadata_file, "jfjb": update_db_metadata_file,
+        "CCRD": update_direct_metadata_file, "aisixiang": update_direct_metadata_file,
+    }.get(parser_id)
+    if source_update is not None:
+        return source_update(token, repo, parser_id, config_path, config_content, request)
     if parser_id == "CND":
         return update_cnd_metadata_file(token, repo, config_path, config_content, request)
     if parser_id in SOURCE_PARSERS:
         return update_structured_metadata_file(token, repo, parser_id, config_path, config_content, request)
     if parser_id in OVERRIDE_PARSERS:
-        article_patch = metadata.get("article") or {}
-        if not article_patch:
-            return [("config", config_path, update_config(config_content, request)[0])], request.get("article_id")
-        if set(article_patch) - {"title", "authors", "dates", "tags"}:
-            fail("article metadata override contains unsupported fields")
-        locator = payload_field(request, "locator") or {}
-        current_article_id = str(request.get("article_id") or "")
-        override_path = f"metadata_overrides/{publication_id}/{current_article_id}.json"
-        existing_override, _sha = get_file(token, repo, "config", override_path)
-        if not existing_override:
-            candidates = []
-            directory = f"metadata_overrides/{publication_id}"
-            for candidate_path in list_directory(token, repo, "config", directory):
-                content, _candidate_sha = get_file(token, repo, "config", candidate_path)
-                try:
-                    value = json.loads(content)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(value, dict) and value.get("new_article_id") == current_article_id:
-                    candidates.append((candidate_path, value))
-            if len(candidates) > 1:
-                fail("multiple article metadata overrides match the current article")
-            if candidates:
-                override_path, previous = candidates[0]
-            else:
-                previous = None
-        else:
-            previous = json.loads(existing_override)
-        article = {
-            "title": locator.get("title"), "authors": locator.get("authors") or [],
-            "dates": locator.get("dates") or [], "is_range_date": bool(locator.get("is_range_date")),
-        }
-        article.update(article_patch)
-        new_article_id = normalized_article_id(article)
-        source_article_id = str(previous.get("article_id")) if isinstance(previous, dict) else current_article_id
-        source_article = previous.get("article") if isinstance(previous, dict) else {
-            "title": locator.get("title"), "authors": locator.get("authors") or [],
-            "dates": locator.get("dates") or [], "is_range_date": bool(locator.get("is_range_date")),
-        }
-        merged_patch = dict(previous.get("metadata") or {}) if isinstance(previous, dict) else {}
-        merged_patch.update(article_patch)
-        override = json.dumps({
-            "version": 1, "publication_id": publication_id,
-            "article_id": source_article_id, "new_article_id": new_article_id,
-            "article": source_article, "metadata": merged_patch,
-        }, ensure_ascii=False, separators=(",", ":"))
-        files = [("config", override_path, override)]
-        if metadata.get("source"):
-            source_request = request_with_metadata(request, {"source": metadata["source"]})
-            files.append(("config", config_path, update_config(config_content, source_request)[0]))
-        return files, new_article_id
-    try:
-        content, article_id = update_config(config_content, request)
-        return [("config", config_path, content)], article_id
-    except RuntimeError as exc:
-        if "config does not contain parser_option.articles" not in str(exc) or not metadata.get("article"):
-            raise
-
-    files = []
-    article_request = request_with_metadata(request, {"article": metadata["article"]})
-    article_content, _sha = get_file(token, repo, "ocr_config", config_path)
-    if not article_content:
-        fail(f"legacy article config file does not exist: {config_path}")
-    updated_article, article_id = update_config(article_content, article_request)
-    files.append(("ocr_config", config_path, updated_article))
-    if metadata.get("source"):
-        source_request = request_with_metadata(request, {"source": metadata["source"]})
-        updated_source, _unchanged_article_id = update_config(config_content, source_request)
-        files.append(("config", config_path, updated_source))
-    return files, article_id
+        return _update_override_metadata_file(token, repo, publication_id, config_path, config_content, request, metadata)
+    return _update_config_metadata_files(token, repo, config_path, config_content, request, metadata)
 
 
 def replace_config_articles(existing, request):
@@ -1841,13 +1971,7 @@ def replace_config_articles(existing, request):
     return result["content"]
 
 
-def validate_parse_request(request, archive_id):
-    if archive_id != 25:
-        fail("parse is currently limited to archive 25")
-    locator = payload_field(request, "locator")
-    articles = payload_field(request, "articles")
-    if not isinstance(locator, dict) or not isinstance(articles, list) or not 1 <= len(articles) <= 200:
-        fail("parse requires a locator and 1-200 articles")
+def _parse_source_range(request, locator):
     source_files = payload_field(request, "source_files")
     if (
         not isinstance(source_files, list) or not 1 <= len(source_files) <= 1000
@@ -1855,81 +1979,107 @@ def validate_parse_request(request, archive_id):
     ):
         fail("parse source files are invalid")
     try:
-        source_start = int(locator["page_start"])
-        source_end = int(locator["page_end"])
+        return int(locator["page_start"]), int(locator["page_end"])
     except (KeyError, TypeError, ValueError):
         fail("parse locator has invalid page range")
+
+
+def _validate_parse_article_content(article):
     allowed = {"title", "authors", "dates", "is_range_date", "page_start", "page_end", "content", "base_part_count", "ocr", "ocr_exceptions"}
+    if not isinstance(article, dict) or set(article) - allowed:
+        fail("parse article contains unsupported fields")
+    title = article.get("title")
+    if not isinstance(title, str) or not title.strip() or title.startswith("【文章待拆分】"):
+        fail("parse article has an invalid title")
+    content = article.get("content")
+    if not isinstance(content, str) or not content.strip() or len(content) > 200000:
+        fail("parse article has invalid content")
+    base_part_count = article.get("base_part_count")
+    if not isinstance(base_part_count, int) or not 1 <= base_part_count <= 15000:
+        fail("parse article has invalid OCR baseline size")
+
+
+def _parse_article_range(article, source_start, source_end):
+    try:
+        start = int(article["page_start"])
+        end = int(article["page_end"])
+    except (KeyError, TypeError, ValueError):
+        fail("parse article has an invalid page range")
+    if start < source_start or end > source_end or start > end:
+        fail("parse article page range is outside the source range")
+    return start, end
+
+
+def _validate_parse_date(date):
+    if not isinstance(date, dict) or set(date) - {"year", "month", "day"}:
+        fail("parse article date is invalid")
+    if not any(key in date for key in ("year", "month", "day")):
+        fail("parse article date is empty")
+    for key, maximum in (("year", 9999), ("month", 12), ("day", 31)):
+        if key in date and (not isinstance(date[key], int) or not 1 <= date[key] <= maximum):
+            fail(f"parse article {key} is invalid")
+
+
+def _validate_parse_article_identity(article):
+    authors = article.get("authors", [])
+    if not isinstance(authors, list) or any(not isinstance(value, str) or not value.strip() for value in authors):
+        fail("parse article authors are invalid")
+    dates = article.get("dates", [])
+    if not isinstance(dates, list):
+        fail("parse article dates are invalid")
+    for date in dates:
+        _validate_parse_date(date)
+
+
+def _validate_parse_crop(thresholds):
+    if thresholds is not None and (
+        not isinstance(thresholds, list) or len(thresholds) != 4
+        or any(not isinstance(number, (int, float)) or number < 0 or number > 1 for number in thresholds)
+        or thresholds[0] + thresholds[1] >= 1 or thresholds[2] + thresholds[3] >= 1
+    ):
+        fail("parse OCR crop is invalid")
+
+
+def _validate_parse_ocr_options(value):
+    if not isinstance(value, dict) or set(value) - {"content_thresholds", "auto_vsplit", "vsplit"}:
+        fail("parse OCR options contain unsupported fields")
+    _validate_parse_crop(value.get("content_thresholds"))
+    if "auto_vsplit" in value and not isinstance(value["auto_vsplit"], bool):
+        fail("parse OCR auto split is invalid")
+    if "vsplit" in value and (
+        not isinstance(value["vsplit"], (int, float)) or not 0 <= value["vsplit"] <= 1
+    ):
+        fail("parse OCR split is invalid")
+
+
+def _validate_parse_ocr(article, start, end):
+    exceptions = article.get("ocr_exceptions") or {}
+    if not isinstance(exceptions, dict):
+        fail("parse OCR exceptions are invalid")
+    for value in [article.get("ocr") or {}, *exceptions.values()]:
+        _validate_parse_ocr_options(value)
+    for key in exceptions:
+        if not re.fullmatch(r"[1-9][0-9]*", str(key)) or not start <= int(key) <= end:
+            fail("parse OCR exception page is invalid")
+
+
+def validate_parse_request(request, archive_id):
+    if archive_id != 25:
+        fail("parse is currently limited to archive 25")
+    locator = payload_field(request, "locator")
+    articles = payload_field(request, "articles")
+    if not isinstance(locator, dict) or not isinstance(articles, list) or not 1 <= len(articles) <= 200:
+        fail("parse requires a locator and 1-200 articles")
+    source_start, source_end = _parse_source_range(request, locator)
     covered = set()
     article_ids = set()
     for article in articles:
-        if not isinstance(article, dict) or set(article) - allowed:
-            fail("parse article contains unsupported fields")
-        title = article.get("title")
-        if not isinstance(title, str) or not title.strip() or title.startswith("【文章待拆分】"):
-            fail("parse article has an invalid title")
-        content = article.get("content")
-        if not isinstance(content, str) or not content.strip() or len(content) > 200000:
-            fail("parse article has invalid content")
-        base_part_count = article.get("base_part_count")
-        if not isinstance(base_part_count, int) or not 1 <= base_part_count <= 15000:
-            fail("parse article has invalid OCR baseline size")
-        try:
-            start = int(article["page_start"])
-            end = int(article["page_end"])
-        except (KeyError, TypeError, ValueError):
-            fail("parse article has an invalid page range")
-        if start < source_start or end > source_end or start > end:
-            fail("parse article page range is outside the source range")
+        _validate_parse_article_content(article)
+        start, end = _parse_article_range(article, source_start, source_end)
         covered.update(range(start, end + 1))
-        authors = article.get("authors", [])
-        if not isinstance(authors, list) or any(not isinstance(value, str) or not value.strip() for value in authors):
-            fail("parse article authors are invalid")
-        dates = article.get("dates", [])
-        if not isinstance(dates, list):
-            fail("parse article dates are invalid")
-        for date in dates:
-            if not isinstance(date, dict) or set(date) - {"year", "month", "day"}:
-                fail("parse article date is invalid")
-            if not any(key in date for key in ("year", "month", "day")):
-                fail("parse article date is empty")
-            if "year" in date and (not isinstance(date["year"], int) or not 1 <= date["year"] <= 9999):
-                fail("parse article year is invalid")
-            if "month" in date and (not isinstance(date["month"], int) or not 1 <= date["month"] <= 12):
-                fail("parse article month is invalid")
-            if "day" in date and (not isinstance(date["day"], int) or not 1 <= date["day"] <= 31):
-                fail("parse article day is invalid")
-        exceptions = article.get("ocr_exceptions") or {}
-        if not isinstance(exceptions, dict):
-            fail("parse OCR exceptions are invalid")
-        ocr_values = [article.get("ocr") or {}, *exceptions.values()]
-        for value in ocr_values:
-            if not isinstance(value, dict) or set(value) - {"content_thresholds", "auto_vsplit", "vsplit"}:
-                fail("parse OCR options contain unsupported fields")
-            thresholds = value.get("content_thresholds")
-            if thresholds is not None and (
-                not isinstance(thresholds, list) or len(thresholds) != 4
-                or any(not isinstance(number, (int, float)) or number < 0 or number > 1 for number in thresholds)
-                or thresholds[0] + thresholds[1] >= 1 or thresholds[2] + thresholds[3] >= 1
-            ):
-                fail("parse OCR crop is invalid")
-            if "auto_vsplit" in value and not isinstance(value["auto_vsplit"], bool):
-                fail("parse OCR auto split is invalid")
-            if "vsplit" in value and (
-                not isinstance(value["vsplit"], (int, float)) or not 0 <= value["vsplit"] <= 1
-            ):
-                fail("parse OCR split is invalid")
-        for key in exceptions:
-            if not re.fullmatch(r"[1-9][0-9]*", str(key)) or not start <= int(key) <= end:
-                fail("parse OCR exception page is invalid")
-        normalized_dates = sorted(
-            f"{date.get('year') or '0000'}-{int(date.get('month') or 0):02d}-{int(date.get('day') or 0):02d}"
-            for date in dates
-        )
-        article_id = hashlib.md5(json.dumps([
-            title.strip(), normalized_dates, bool(article.get("is_range_date")),
-            sorted(value.strip() for value in authors), "",
-        ], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:10]
+        _validate_parse_article_identity(article)
+        _validate_parse_ocr(article, start, end)
+        article_id = parse_article_id(article)
         if article_id in article_ids:
             fail("parse articles would generate duplicate article IDs")
         article_ids.add(article_id)
@@ -1938,10 +2088,7 @@ def validate_parse_request(request, archive_id):
 
 
 def parse_article_id(article):
-    dates = sorted(
-        f"{date.get('year') or '0000'}-{int(date.get('month') or 0):02d}-{int(date.get('day') or 0):02d}"
-        for date in article.get("dates", [])
-    )
+    dates = sorted(_identity_date(date) for date in article.get("dates", []))
     return hashlib.md5(json.dumps([
         article["title"].strip(), dates, bool(article.get("is_range_date")),
         sorted(value.strip() for value in article.get("authors", [])), "",
@@ -1957,6 +2104,37 @@ def manual_content_patch(article):
         {"type": "paragraph", "text": paragraph} for paragraph in paragraphs
     ]
     return {"version": 2, "parts": parts, "comments": {}, "description": ""}
+
+
+def _read_segmented_blob(token, sha):
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        fail("segmented workflow payload has an invalid blob SHA")
+    data = response_or_fail(
+        token, "GET", f"{full_repo_path(TRACKER_REPOSITORY)}/git/blobs/{sha}", (200,),
+    )
+    if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+        fail("segmented workflow payload blob is invalid")
+    try:
+        encoded = "".join(data["content"].split())
+        return base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        fail(f"segmented workflow payload blob cannot be decoded: {exc}")
+
+
+def _restore_segmented_request(request, serialized, expected_hash, expected_characters):
+    if len(serialized) != expected_characters:
+        fail("segmented workflow payload character count does not match")
+    if hashlib.sha256(serialized.encode("utf-8")).hexdigest() != expected_hash:
+        fail("segmented workflow payload hash does not match")
+    try:
+        restored = json.loads(serialized)
+    except json.JSONDecodeError as exc:
+        fail(f"segmented workflow payload is invalid JSON: {exc}")
+    if not isinstance(restored, dict):
+        fail("segmented workflow payload must restore an object")
+    if request.get("request_id") != restored.get("request_id"):
+        fail("segmented workflow payload request ID does not match")
+    return restored
 
 
 def segmented_request(request):
@@ -1976,34 +2154,8 @@ def segmented_request(request):
     token = os.environ.get("TRACKER_TOKEN", "")
     if not token:
         fail("TRACKER_TOKEN is required for segmented workflow payloads")
-    chunks = []
-    for sha in blobs:
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
-            fail("segmented workflow payload has an invalid blob SHA")
-        data = response_or_fail(
-            token, "GET", f"{full_repo_path(TRACKER_REPOSITORY)}/git/blobs/{sha}", (200,),
-        )
-        if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
-            fail("segmented workflow payload blob is invalid")
-        try:
-            encoded = "".join(data["content"].split())
-            chunks.append(base64.b64decode(encoded, validate=True).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            fail(f"segmented workflow payload blob cannot be decoded: {exc}")
-    serialized = "".join(chunks)
-    if len(serialized) != expected_characters:
-        fail("segmented workflow payload character count does not match")
-    if hashlib.sha256(serialized.encode("utf-8")).hexdigest() != expected_hash:
-        fail("segmented workflow payload hash does not match")
-    try:
-        restored = json.loads(serialized)
-    except json.JSONDecodeError as exc:
-        fail(f"segmented workflow payload is invalid JSON: {exc}")
-    if not isinstance(restored, dict):
-        fail("segmented workflow payload must restore an object")
-    if request.get("request_id") != restored.get("request_id"):
-        fail("segmented workflow payload request ID does not match")
-    return restored
+    chunks = [_read_segmented_blob(token, sha) for sha in blobs]
+    return _restore_segmented_request(request, "".join(chunks), expected_hash, expected_characters)
 
 
 def require_paused_delivery():
@@ -2053,193 +2205,201 @@ def execute_request(request):
         json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:12]
     if kind == "parse":
-        validate_parse_request(request, archive_id)
-        tracker_token = os.environ.get("TRACKER_TOKEN", "")
-        if not tracker_token:
-            fail("TRACKER_TOKEN is required for parse review")
-        publication_id = str(request.get("publication_id", ""))
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", publication_id):
-            fail("publication_id is invalid")
-        path = f"{publication_id}.ts"
-        existing, _existing_sha = get_file(token, repo, "config", path)
-        if not existing:
-            fail(f"config file does not exist: {path}")
-        content = replace_config_articles(existing, request)
-        title = request.get("title") or f"解析 {publication_id}"
-        crop_assets = build_review_crops(request)
-        description = parse_review_body(request, repo, publication_id, correction_id, crop_assets)
-        config_pull = submit_file(token, repo, "config", path, content, title, description, correction_id)
-        patch_contents = {}
-        for article in payload_field(request, "articles"):
-            article_id = parse_article_id(article)
-            target_path = patch_path(archive_id, article_id, publication_id)
-            existing_patch, _existing_patch_sha = get_file(token, repo, "ocr_patch", target_path)
-            patch_contents[target_path] = append_patch(existing_patch, manual_content_patch(article))
-        patch_pull = submit_files(
-            token, repo, "ocr_patch", patch_contents, title, description, correction_id,
-        )
-        if "<!-- parse-fulltext:embedded -->" not in description:
-            for pull in (config_pull, patch_pull):
-                post_parse_pull_comments(
-                    token, repo, pull["number"], request, correction_id, crop_assets,
-                )
-        tracker_issue = upsert_parse_tracker_issue(
-            tracker_token, correction_id, request, repo, publication_id, [config_pull, patch_pull], crop_assets,
-        )
-        print(json.dumps({
-            "repository": repo,
-            "path": path,
-            "pull_requests": [config_pull["url"], patch_pull["url"]],
-            "tracker_issue": tracker_issue,
-        }, ensure_ascii=False))
-        return
+        return _submit_parse_request(token, repo, request, archive_id, correction_id)
     if kind == "proofread":
-        article_id = str(request.get("article_id", ""))
-        publication_id = str(request.get("publication_id", ""))
-        patch = payload_field(request, "patch", payload_field(request, "patch_json"))
-        metadata = payload_field(request, "metadata", payload_field(request, "metadata_json"))
-        if isinstance(patch, str):
-            if patch.strip():
-                try:
-                    patch = json.loads(patch)
-                except json.JSONDecodeError as exc:
-                    fail(f"patch_json is invalid JSON: {exc}")
-                set_payload_field(request, "patch", patch)
-            else:
-                patch = None
-        if isinstance(metadata, str):
-            if metadata.strip():
-                try:
-                    metadata = json.loads(metadata)
-                except json.JSONDecodeError as exc:
-                    fail(f"metadata_json is invalid JSON: {exc}")
-                set_payload_field(request, "metadata", metadata)
-            else:
-                metadata = None
-        if patch is None and not isinstance(metadata, dict):
-            fail("proofread requires patch or metadata")
-        if patch is not None:
-            validate_patch(patch)
-        fetch_bha_changes(request)
-        metadata = payload_field(request, "metadata")
-        if patch is None and not metadata:
-            fail("proofread metadata does not change the BHA preview")
-        correction_id = hashlib.sha256(json.dumps({
-            "archive_id": archive_id, "kind": "proofread", "article_id": article_id,
-            "publication_id": publication_id, "patch": patch, "metadata": metadata,
-            "request_id": request.get("request_id"),
-        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
-        patch_path(archive_id, article_id, publication_id)
-        title = request.get("title") or f"校订 {article_id}"
-        pull_requests = []
-        new_article_id = article_id
-        if isinstance(metadata, dict) and metadata:
-            metadata_files, new_article_id = update_metadata_files(token, repo, publication_id, request)
-            description = proofread_pr_body(request, repo, new_article_id, correction_id)
-            grouped = {}
-            for base, config_path, updated_config in metadata_files:
-                grouped.setdefault(base, {})[config_path] = updated_config
-            for base, contents in grouped.items():
-                if len(contents) == 1:
-                    config_path, updated_config = next(iter(contents.items()))
-                    pull_requests.append(submit_file(
-                        token, repo, base, config_path, updated_config,
-                        title, description, correction_id,
-                    ))
-                else:
-                    pull_requests.append(submit_files(
-                        token, repo, base, contents, title, description, correction_id,
-                    ))
-        if patch is not None:
-            target_path = patch_path(archive_id, new_article_id, publication_id)
-            target_content, _sha = get_file(token, repo, "ocr_patch", target_path)
-            if not target_content and new_article_id != article_id:
-                old_path = patch_path(archive_id, article_id, publication_id)
-                target_content, _sha = get_file(token, repo, "ocr_patch", old_path)
-            target_content = append_patch(target_content, patch)
-            pull_requests.append(submit_file(
-                token, repo, "ocr_patch", target_path, target_content,
-                title, proofread_pr_body(request, repo, new_article_id, correction_id), correction_id,
-            ))
-        elif new_article_id != article_id:
-            target_path = patch_path(archive_id, new_article_id, publication_id)
-            target_content, _sha = get_file(token, repo, "ocr_patch", target_path)
-            if not target_content:
-                old_path = patch_path(archive_id, article_id, publication_id)
-                old_content, _sha = get_file(token, repo, "ocr_patch", old_path)
-                if old_content:
-                    pull_requests.append(submit_file(
-                        token, repo, "ocr_patch", target_path, old_content,
-                        title, proofread_pr_body(request, repo, new_article_id, correction_id), correction_id,
-                    ))
-        auto_merged = []
-        if (
-            request.get("auto_merge") is True
-            and request.get("auto_merge_policy") == AUTO_MERGE_POLICY
-            and auto_merge_allowed(kind, patch, metadata)
-        ):
-            for pull in pull_requests:
-                if merge_pull(token, repo, pull):
-                    auto_merged.append(pull["url"])
-                    delete_pull_branch(token, repo, pull)
-        auto_merged_urls = set(auto_merged)
-        pending_pulls = [pull for pull in pull_requests if pull["url"] not in auto_merged_urls]
-        tracker_issue = None
-        auto_merge_log = None
-        tracker_token = os.environ.get("TRACKER_TOKEN", "")
-        if pending_pulls and tracker_token:
-            tracker_issue = upsert_tracker_issue(
-                tracker_token, correction_id, request, repo, new_article_id, pending_pulls,
-            )
-        merged_pulls = [pull for pull in pull_requests if pull["url"] in auto_merged_urls]
-        if merged_pulls and tracker_token:
-            auto_merge_log = notify_auto_merged(
-                tracker_token, correction_id, request, repo, new_article_id, merged_pulls,
-            )
-        print(json.dumps({
-            "repository": repo,
-            "article_id": new_article_id,
-            "pull_requests": [pull["url"] for pull in pull_requests],
-            "auto_merged": auto_merged,
-            "tracker_issue": tracker_issue,
-            "auto_merge_log": auto_merge_log,
-        }, ensure_ascii=False))
-        return
-    base = kind
-    if kind == "ocr_patch":
-        path = patch_path(archive_id, request.get("article_id"), request.get("publication_id"))
-        patch_json = payload_field(request, "patch_json", payload_field(request, "patch"))
-        if isinstance(patch_json, str):
-            try:
-                patch = json.loads(patch_json)
-            except json.JSONDecodeError as exc:
-                fail(f"patch_json is invalid JSON: {exc}")
+        return _submit_proofread_request(token, repo, request, archive_id)
+    return _submit_single_file_request(token, repo, kind, request, archive_id, correction_id)
+
+
+def _submit_parse_request(token, repo, request, archive_id, correction_id):
+    validate_parse_request(request, archive_id)
+    tracker_token = os.environ.get("TRACKER_TOKEN", "")
+    if not tracker_token:
+        fail("TRACKER_TOKEN is required for parse review")
+    publication_id = str(request.get("publication_id", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", publication_id):
+        fail("publication_id is invalid")
+    path = f"{publication_id}.ts"
+    existing, _existing_sha = get_file(token, repo, "config", path)
+    if not existing:
+        fail(f"config file does not exist: {path}")
+    content = replace_config_articles(existing, request)
+    title = request.get("title") or f"解析 {publication_id}"
+    crop_assets = build_review_crops(request)
+    description = parse_review_body(request, repo, publication_id, correction_id, crop_assets)
+    config_pull = submit_file(token, repo, "config", path, content, title, description, correction_id)
+    patch_contents = {}
+    for article in payload_field(request, "articles"):
+        article_id = parse_article_id(article)
+        target_path = patch_path(archive_id, article_id, publication_id)
+        existing_patch, _existing_patch_sha = get_file(token, repo, "ocr_patch", target_path)
+        patch_contents[target_path] = append_patch(existing_patch, manual_content_patch(article))
+    patch_pull = submit_files(
+        token, repo, "ocr_patch", patch_contents, title, description, correction_id,
+    )
+    if "<!-- parse-fulltext:embedded -->" not in description:
+        for pull in (config_pull, patch_pull):
+            post_parse_pull_comments(token, repo, pull["number"], request, correction_id, crop_assets)
+    tracker_issue = upsert_parse_tracker_issue(
+        tracker_token, correction_id, request, repo, publication_id, [config_pull, patch_pull], crop_assets,
+    )
+    print(json.dumps({
+        "repository": repo,
+        "path": path,
+        "pull_requests": [config_pull["url"], patch_pull["url"]],
+        "tracker_issue": tracker_issue,
+    }, ensure_ascii=False))
+
+
+def _decode_payload_json(value, field):
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as exc:
+        fail(f"{field}_json is invalid JSON: {exc}")
+
+
+def _decode_proofread_field(request, field, value):
+    if not isinstance(value, str):
+        return value
+    if not value.strip():
+        return None
+    parsed = _decode_payload_json(value, field)
+    set_payload_field(request, field, parsed)
+    return parsed
+
+
+def _submit_proofread_metadata(token, repo, publication_id, request, title, correction_id, pulls):
+    metadata_files, article_id = update_metadata_files(token, repo, publication_id, request)
+    description = proofread_pr_body(request, repo, article_id, correction_id)
+    grouped = {}
+    for base, config_path, updated_config in metadata_files:
+        grouped.setdefault(base, {})[config_path] = updated_config
+    for base, contents in grouped.items():
+        if len(contents) == 1:
+            config_path, updated_config = next(iter(contents.items()))
+            pulls.append(submit_file(token, repo, base, config_path, updated_config, title, description, correction_id))
         else:
-            patch = patch_json
+            pulls.append(submit_files(token, repo, base, contents, title, description, correction_id))
+    return article_id
+
+
+def _proofread_patch_update(token, repo, archive_id, publication_id, article_id, new_article_id, patch):
+    if patch is None and new_article_id == article_id:
+        return None
+    target_path = patch_path(archive_id, new_article_id, publication_id)
+    target_content, _sha = get_file(token, repo, "ocr_patch", target_path)
+    if not target_content and new_article_id != article_id:
+        old_path = patch_path(archive_id, article_id, publication_id)
+        target_content, _sha = get_file(token, repo, "ocr_patch", old_path)
+    elif patch is None:
+        return None
+    if patch is not None:
+        return target_path, append_patch(target_content, patch)
+    if target_content:
+        return target_path, target_content
+    return None
+
+
+def _auto_merge_pulls(token, repo, request, pulls, patch, metadata):
+    auto_merged = []
+    if (request.get("auto_merge") is True and request.get("auto_merge_policy") == AUTO_MERGE_POLICY
+            and auto_merge_allowed("proofread", patch, metadata)):
+        for pull in pulls:
+            if merge_pull(token, repo, pull):
+                auto_merged.append(pull["url"])
+                delete_pull_branch(token, repo, pull)
+    return auto_merged
+
+
+def _report_proofread_review(repo, article_id, correction_id, request, pulls, auto_merged):
+    auto_merged_urls = set(auto_merged)
+    pending_pulls = [pull for pull in pulls if pull["url"] not in auto_merged_urls]
+    tracker_issue = None
+    auto_merge_log = None
+    tracker_token = os.environ.get("TRACKER_TOKEN", "")
+    if pending_pulls and tracker_token:
+        tracker_issue = upsert_tracker_issue(tracker_token, correction_id, request, repo, article_id, pending_pulls)
+    merged_pulls = [pull for pull in pulls if pull["url"] in auto_merged_urls]
+    if merged_pulls and tracker_token:
+        auto_merge_log = notify_auto_merged(tracker_token, correction_id, request, repo, article_id, merged_pulls)
+    print(json.dumps({
+        "repository": repo,
+        "article_id": article_id,
+        "pull_requests": [pull["url"] for pull in pulls],
+        "auto_merged": auto_merged,
+        "tracker_issue": tracker_issue,
+        "auto_merge_log": auto_merge_log,
+    }, ensure_ascii=False))
+
+
+def _submit_proofread_request(token, repo, request, archive_id):
+    article_id = str(request.get("article_id", ""))
+    publication_id = str(request.get("publication_id", ""))
+    patch = payload_field(request, "patch", payload_field(request, "patch_json"))
+    metadata = payload_field(request, "metadata", payload_field(request, "metadata_json"))
+    patch = _decode_proofread_field(request, "patch", patch)
+    metadata = _decode_proofread_field(request, "metadata", metadata)
+    if patch is None and not isinstance(metadata, dict):
+        fail("proofread requires patch or metadata")
+    if patch is not None:
+        validate_patch(patch)
+    fetch_bha_changes(request)
+    metadata = payload_field(request, "metadata")
+    if patch is None and not metadata:
+        fail("proofread metadata does not change the BHA preview")
+    correction_id = hashlib.sha256(json.dumps({
+        "archive_id": archive_id, "kind": "proofread", "article_id": article_id,
+        "publication_id": publication_id, "patch": patch, "metadata": metadata,
+        "request_id": request.get("request_id"),
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    patch_path(archive_id, article_id, publication_id)
+    title = request.get("title") or f"校订 {article_id}"
+    pulls = []
+    new_article_id = article_id
+    if isinstance(metadata, dict) and metadata:
+        new_article_id = _submit_proofread_metadata(token, repo, publication_id, request, title, correction_id, pulls)
+    patch_update = _proofread_patch_update(token, repo, archive_id, publication_id, article_id, new_article_id, patch)
+    if patch_update is not None:
+        target_path, target_content = patch_update
+        pulls.append(submit_file(
+            token, repo, "ocr_patch", target_path, target_content,
+            title, proofread_pr_body(request, repo, new_article_id, correction_id), correction_id,
+        ))
+    auto_merged = _auto_merge_pulls(token, repo, request, pulls, patch, metadata)
+    _report_proofread_review(repo, new_article_id, correction_id, request, pulls, auto_merged)
+
+
+def _config_request_path(request):
+    publication_id = str(request.get("publication_id", ""))
+    metadata = payload_field(request, "metadata", payload_field(request, "metadata_json"))
+    if isinstance(metadata, str):
+        metadata = _decode_payload_json(metadata, "metadata")
+        set_payload_field(request, "metadata", metadata)
+    if publication_id and isinstance(metadata, dict):
+        if not all(char.isalnum() or char in "._-" for char in publication_id):
+            fail("publication_id contains invalid characters")
+        return f"{publication_id}.ts"
+    path = str(request.get("path", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ts", path):
+        fail("config path is invalid")
+    if not isinstance(request.get("content"), str):
+        fail("config content is required")
+    return path
+
+
+def _submit_single_file_request(token, repo, base, request, archive_id, correction_id):
+    if base == "ocr_patch":
+        path = patch_path(archive_id, request.get("article_id"), request.get("publication_id"))
+        patch = payload_field(request, "patch_json", payload_field(request, "patch"))
+        if isinstance(patch, str):
+            patch = _decode_payload_json(patch, "patch")
         if patch is None:
             fail("patch_json is required")
     else:
-        publication_id = str(request.get("publication_id", ""))
-        metadata = payload_field(request, "metadata", payload_field(request, "metadata_json"))
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except json.JSONDecodeError as exc:
-                fail(f"metadata_json is invalid JSON: {exc}")
-            set_payload_field(request, "metadata", metadata)
-        if publication_id and isinstance(metadata, dict):
-            if not all(char.isalnum() or char in "._-" for char in publication_id):
-                fail("publication_id contains invalid characters")
-            path = f"{publication_id}.ts"
-        else:
-            path = str(request.get("path", ""))
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ts", path):
-                fail("config path is invalid")
-            if not isinstance(request.get("content"), str):
-                fail("config content is required")
+        path = _config_request_path(request)
 
     existing, _existing_sha = get_file(token, repo, base, path)
-    if kind == "ocr_patch":
+    if base == "ocr_patch":
         content = append_patch(existing, patch)
     elif isinstance(payload_field(request, "metadata"), dict):
         content, _new_article_id = update_config(existing, request)
