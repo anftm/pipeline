@@ -317,6 +317,54 @@ class DailyPublishTests(unittest.TestCase):
         self.assertEqual(self.remote.calls, ['space-write'])
         return current
 
+    def test_follow_space_code_resume_accepts_advanced_backend_revision(self):
+        interrupted = self.interrupt_space_starting()
+        self.remote.stages = []
+        self.remote.space_sha = self.remote.runtime_sha = 'f' * 40
+        result = self.run_publish(resume_transaction=interrupted.record['transition'],
+                                  space_revision=SPACE_SHA, follow_space_code=True)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(result['transaction'], interrupted.record['transition'])
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        receipts = [json.loads(raw) for raw in self.store.receipts.values()]
+        observed = [item['details']['space_runtime_sha'] for item in receipts
+                    if item.get('kind') == 'search-consumer-observation' and item.get('site') == 'space'
+                    and 'space_runtime_sha' in item.get('details', {})]
+        self.assertIn('f' * 40, observed)
+        self.assertEqual(tx.load(self.store).record['state'], 'complete')
+
+    def test_follow_space_code_waits_for_code_restart_during_publication(self):
+        original = self.remote.add_space_variable
+        def write(*args, **kwargs):
+            original(*args, **kwargs)
+            self.remote.space_sha = self.remote.runtime_sha = 'f' * 40
+            self.remote.stages = ['RUNNING_APP_STARTING']
+        self.remote.add_space_variable = write
+        result = self.run_publish(follow_space_code=True)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.elapsed, 5)
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        self.assertEqual(tx.load(self.store).record['state'], 'complete')
+
+    def test_follow_space_code_binds_pages_only_at_pages_deployment_boundary(self):
+        original = self.remote.add_space_variable
+        def write(*args, **kwargs):
+            original(*args, **kwargs)
+            self.remote.pages_sha = 'f' * 40
+        self.remote.add_space_variable = write
+        result = self.run_publish(follow_space_code=True)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        records = [json.loads(raw) for raw in self.store.records.values()]
+        page_claims = [r['pending'] for r in records if r['transition'] == result['transaction']
+                       and r['pending'] and r['pending']['site'] == 'pages' and r['pending'].get('write_claim')]
+        self.assertEqual(page_claims[0]['expected_revision'], 'f' * 40)
+
+    def test_follow_space_code_rejects_reviewed_successor_combination(self):
+        with self.assertRaisesRegex(ValueError, 'cannot be combined'):
+            self.run_publish(follow_space_code=True, reviewed_space_successor='f' * 40,
+                             reviewed_space_test_path='tests/reader/browser/test_reader_refactor.py')
+
     def test_running_app_starting_waits_on_normal_path(self):
         original = self.remote.add_space_variable
         def write(*args, **kwargs):

@@ -100,5 +100,6 @@ jobs:
             while IFS= read -r path; do args+=(--reviewed-space-path "$path"); done < "$RUNNER_TEMP/reviewed-space-paths"
           else
             [[ "$REVIEWED_SPACE_PATHS" == '[]' ]]
+            args+=(--follow-space-code)
           fi
           python -B scripts/search_daily_publish.py "${args[@]}"

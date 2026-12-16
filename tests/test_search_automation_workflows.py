@@ -108,7 +108,7 @@ class AutomationWorkflowTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), ['-B', 'scripts/search_daily_publish.py',
                          '--generation', 'candidate', '--expected-parent', 'parent',
                          '--pages-revision', SHA, '--space-revision', OTHER,
-                         '--known-writers-coordinated', '--timeout-seconds', '3600'])
+                         '--known-writers-coordinated', '--follow-space-code', '--timeout-seconds', '3600'])
         self.assertIn('requests==2.32.5', self.steps['Install dependencies']['run'])
         for name in ('Verify journal did not change during the run',
                      'Verify publication did not change during the run',
@@ -116,25 +116,19 @@ class AutomationWorkflowTests(unittest.TestCase):
             self.assertEqual(self.steps[name]['if'], UNCHANGED)
             self.assertTrue(self.steps[name]['run'])
 
-    def test_exact_revision_lookup_rejects_building_wrong_runtime_and_invalid_sha(self):
+    def test_revision_lookup_tracks_space_repo_without_binding_runtime_stage(self):
         step = self.steps['Resolve exact Pages main and running Space revisions']
         self.assertEqual(step['if'], CHANGED)
         code = inline_python(step)
-        for stage, runtime_sha, repo_sha, pages_sha, okay in (
-                ('RUNNING', OTHER, OTHER, SHA, True),
-                ('BUILDING', OTHER, OTHER, SHA, False),
-                ('RUNNING', SHA, OTHER, SHA, False),
-                ('RUNNING', None, OTHER, SHA, False),
-                ('RUNNING', OTHER, OTHER, 'main', False),
-                ('RUNNING', 'main', 'main', SHA, False)):
-            with self.subTest(stage=stage, runtime_sha=runtime_sha, pages_sha=pages_sha), tempfile.TemporaryDirectory() as tmp:
+        for repo_sha, pages_sha, okay in ((OTHER, SHA, True), ('main', SHA, False),
+                                          (OTHER, 'main', False), ('', SHA, False)):
+            with self.subTest(repo_sha=repo_sha, pages_sha=pages_sha), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / 'output'
                 response = Mock()
                 response.json.return_value = {'object': {'sha': pages_sha}}
                 get = Mock(return_value=response)
                 api = Mock()
                 api.space_info.return_value.sha = repo_sha
-                api.get_space_runtime.return_value = SimpleNamespace(stage=stage, raw={'sha': runtime_sha})
                 factory = Mock(return_value=api)
                 with patch.dict(sys.modules, {'requests': SimpleNamespace(get=get),
                                               'huggingface_hub': SimpleNamespace(HfApi=factory)}), \
@@ -149,6 +143,7 @@ class AutomationWorkflowTests(unittest.TestCase):
                 response.raise_for_status.assert_called_once()
                 self.assertTrue(get.call_args.args[0].endswith('/repos/vomebook/search/git/ref/heads/main'))
                 api.space_info.assert_called_once_with('VoiceOfML/Search', timeout=30)
+                api.get_space_runtime.assert_not_called()
 
     def test_fresh_receipt_requires_complete_matching_journal_and_source_snapshot(self):
         step = self.steps['Verify fresh publication receipt and terminal journal']

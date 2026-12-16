@@ -43,8 +43,15 @@ def _runtime_sha(state):
     return raw.get('sha') if isinstance(raw, dict) else None
 
 
-def runtime_stage(api, *, expected_sha: str) -> str:
-    """Use one runtime sample for both stage and SHA; RUNNING requires an exact SHA."""
+def runtime_stage(api, *, expected_sha: str | None = None) -> str:
+    """Observe a runtime stage; exact SHA binding remains available for legacy callers.
+
+    With no expected SHA the current repository/runtime pair is observed and a
+    restart is a wait condition rather than a transaction failure. This keeps
+    Space code deployments independent from Search data publication.
+    """
+    if expected_sha is None:
+        return deploy.runtime_observation(api)['stage']
     if api.space_info(deploy.SPACE, timeout=20).sha != expected_sha:
         raise ValueError('Space repository differs from bound revision')
     state = api.get_space_runtime(deploy.SPACE)
@@ -55,7 +62,7 @@ def runtime_stage(api, *, expected_sha: str) -> str:
 
 
 def prepare(store, *, api, expected_revision: str, operation_id: str, created_at: str,
-            rollback: bool = False, hub=None, get=None) -> tx.Current:
+            rollback: bool = False, hub=None, get=None, follow_space_code: bool = False) -> tx.Current:
     current = tx.load(store)
     allowed = {'applying', 'verified', 'rolling-back'} if rollback else {'prepared', 'applying'}
     if current is None or current.record['state'] not in allowed or current.record['pending'] is not None:
@@ -64,7 +71,13 @@ def prepare(store, *, api, expected_revision: str, operation_id: str, created_at
     expected = current.record['candidate'] if rollback else current.record['parent_pointer']['desired']
     if current.record['observed']['space']['generation'] != expected:
         raise ValueError('Space does not have the expected source observation')
-    deploy.runtime(api, expected_sha=expected_revision)
+    bound_revision = expected_revision
+    if follow_space_code:
+        if not isinstance(expected_revision, str) or not SHA.fullmatch(expected_revision):
+            raise ValueError('invalid expected Space commit')
+        bound_revision = deploy.runtime(api)['sha']
+    else:
+        deploy.runtime(api, expected_sha=expected_revision)
     configured, updated = deploy.variable(api)
     if configured != expected:
         raise ValueError('Space configured generation differs from expected source')
@@ -76,8 +89,12 @@ def prepare(store, *, api, expected_revision: str, operation_id: str, created_at
         adoption.validate_generation(hub, current.record['parent_pointer']['desired'])
         if deploy.variable(api) != (configured, updated):
             raise ValueError('Space configuration changed during rollback preparation')
-        deploy.runtime(api, expected_sha=expected_revision)
-    return tx.start_site(store, current, site='space', operation_id=operation_id, expected_revision=expected_revision,
+        if follow_space_code:
+            if deploy.runtime(api)['sha'] != bound_revision:
+                raise ValueError('Space running revision changed during rollback preparation')
+        else:
+            deploy.runtime(api, expected_sha=expected_revision)
+    return tx.start_site(store, current, site='space', operation_id=operation_id, expected_revision=bound_revision,
                          created_at=created_at, config_before={'generation': configured, 'updated_at': updated},
                          rollback=rollback)
 
@@ -120,7 +137,7 @@ def _operation_target(current, pending):
     return current.record['candidate']
 
 
-def apply_once(store, *, api, operation_id: str, hub=None) -> dict:
+def apply_once(store, *, api, operation_id: str, hub=None, follow_space_code: bool = False) -> dict:
     current, pending = _pending_space_operation(store, operation_id)
     if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('search desired pointer changed before Space update')
@@ -137,11 +154,14 @@ def apply_once(store, *, api, operation_id: str, hub=None) -> dict:
         raise ValueError('search desired pointer changed during Space preflight')
     # Consume a single durable write opportunity, even if the process crashes
     # before the API call. Unknown outcomes are reconciled, never replayed.
+    live_revision = pending['expected_revision']
+    if follow_space_code:
+        live_revision = deploy.runtime(api)['sha']
     current = tx.claim_write(store, current, site='space', operation=pending['operation'], operation_id=operation_id)
     tx.check_write_claim(store, current)
     before = pending['config_before']
     deploy.set_generation(api, expected=before['generation'], expected_updated_at=before['updated_at'],
-                          target=target, expected_sha=pending['expected_revision'])
+                          target=target, expected_sha=live_revision)
     return {'kind': 'search-space-update-request', 'operation': operation_id, 'variable_written': True,
             'loaded_verified': False, 'journal_advanced': False, 'external_writers_verified': False}
 
@@ -311,7 +331,18 @@ def _rollback_test_revision(api, current, pending, operation_id, reviewed_succes
 
 
 def _reconciliation_revision(api, current, pending, operation_id, reviewed_successor,
-                             reviewed_test_path, reviewed_paths, poll_runtime, rollback_test_successor):
+                             reviewed_test_path, reviewed_paths, poll_runtime, rollback_test_successor,
+                             follow_space_code=False):
+    if follow_space_code:
+        if (reviewed_successor is not None or reviewed_test_path is not None
+                or reviewed_paths is not None or rollback_test_successor):
+            raise ValueError('follow-space-code cannot be combined with reviewed successor mode')
+        observed = deploy.runtime_observation(api)
+        if observed['stage'] == 'RUNNING':
+            return observed['sha'], None
+        if poll_runtime and observed['stage'] in WAIT_STAGES:
+            return None, None
+        raise ValueError('Space runtime is unavailable: ' + str(observed['stage']))
     if rollback_test_successor:
         return _rollback_test_revision(api, current, pending, operation_id, reviewed_successor,
                                        reviewed_test_path, reviewed_paths)
@@ -338,6 +369,19 @@ def _runtime_is_running(api, expected_revision, poll_runtime):
     if stage != 'RUNNING':
         raise ValueError('Space runtime is unavailable: ' + str(stage))
     return True
+
+
+def _runtime_is_running_follow(api, expected_revision, poll_runtime):
+    observed = deploy.runtime_observation(api)
+    if observed['stage'] == 'RUNNING' and observed['sha'] == expected_revision:
+        return True
+    if observed['stage'] in WAIT_STAGES:
+        return False
+    if observed['stage'] == 'RUNNING':
+        # The code advanced after initial observation; do not mix two revisions
+        # in one readback. Poll from scratch with the new exact running SHA.
+        return False
+    raise ValueError('Space runtime is unavailable: ' + str(observed['stage']))
 
 
 def _target_runtime_ready(api, expected_revision):
@@ -394,31 +438,44 @@ def _ensure_rollback_journal_unchanged(store, current):
 
 def reconcile(store, *, api, hub, get, operation_id: str,
               reviewed_successor=None, reviewed_test_path=None, reviewed_paths=None, poll_runtime=False,
-              rollback_test_successor=False) -> dict:
-    """Observe one operation; the daily poller may defer on an exact-revision restart."""
+              rollback_test_successor=False, follow_space_code=False) -> dict:
+    """Observe one operation; the daily poller may defer on a running-code change."""
     current, pending = _pending_space_operation(store, operation_id)
     tx.audit_history(store, current)
     if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('search desired pointer changed before Space reconciliation')
     expected_revision, witness = _reconciliation_revision(
         api, current, pending, operation_id, reviewed_successor, reviewed_test_path, reviewed_paths,
-        poll_runtime, rollback_test_successor,
+        poll_runtime, rollback_test_successor, follow_space_code=follow_space_code,
     )
+    if expected_revision is None:
+        return _space_observation(operation_id, 'building')
     configured, updated, source, target = _reconciliation_config(api, current, pending, poll_runtime)
-    if poll_runtime and not _runtime_is_running(api, expected_revision, poll_runtime):
+    if follow_space_code:
+        if not _runtime_is_running_follow(api, expected_revision, poll_runtime):
+            return _space_observation(operation_id, 'building')
+    elif poll_runtime and not _runtime_is_running(api, expected_revision, poll_runtime):
         return _space_observation(operation_id, 'building')
     if configured == source:
         return _configured_source_observation(operation_id, pending, rollback_test_successor)
-    if not poll_runtime and not _target_runtime_ready(api, expected_revision):
+    if not poll_runtime and not follow_space_code and not _target_runtime_ready(api, expected_revision):
         return _space_observation(operation_id, 'building')
     actual = _read_loaded_receipt(store, current, api=api, hub=hub, get=get, target=target,
                                   config=(configured, updated))
-    if not _runtime_is_running(api, expected_revision, poll_runtime):
+    if follow_space_code:
+        if not _runtime_is_running_follow(api, expected_revision, poll_runtime):
+            # A code restart during readback invalidates this receipt; poll again.
+            return _space_observation(operation_id, 'building')
+    elif not _runtime_is_running(api, expected_revision, poll_runtime):
         # A rebuild during readback invalidates this receipt. Poll from scratch.
         return _space_observation(operation_id, 'building')
     if witness is not None:
         evidence = json.loads(actual)
         evidence['details']['reviewed_space_successor'] = witness
+        actual = search_snapshot.canonical(evidence)
+    elif follow_space_code:
+        evidence = json.loads(actual)
+        evidence['details']['space_runtime_sha'] = expected_revision
         actual = search_snapshot.canonical(evidence)
     if rollback_test_successor:
         _ensure_rollback_journal_unchanged(store, current)

@@ -45,7 +45,34 @@ def variable(api) -> tuple[str, str]:
     return value, timestamp
 
 
-def runtime(api, *, expected_sha: str) -> dict:
+def runtime_observation(api) -> dict:
+    """Observe one repository/runtime sample without binding a data transaction to code.
+
+    Space code deployments are independent of search-data publication. A
+    publication may follow whatever exact revision is currently serving, but it
+    must never treat the repository head as running until the runtime reports
+    the same SHA in RUNNING. A running old SHA while main moved is reported as a
+    restart stage so callers keep polling instead of failing on code commits.
+    """
+    info = api.space_info(SPACE, timeout=20)
+    state = api.get_space_runtime(SPACE)
+    repo = getattr(info, "sha", None)
+    if not isinstance(repo, str) or not SHA.fullmatch(repo):
+        raise ValueError("Space repository revision is unavailable")
+    raw = getattr(state, "raw", {})
+    running = raw.get("sha") if isinstance(raw, dict) else None
+    stage = state.stage
+    if stage == "RUNNING" and running != repo:
+        stage = "RUNNING_APP_STARTING"
+    return {"stage": stage, "sha": repo, "runtime_sha": running if isinstance(running, str) else None}
+
+
+def runtime(api, *, expected_sha: str | None = None) -> dict:
+    if expected_sha is None:
+        observed = runtime_observation(api)
+        if observed["stage"] != "RUNNING":
+            raise ValueError("Space is not running")
+        return {"sha": observed["sha"], "stage": "RUNNING"}
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise ValueError("invalid expected Space commit")
     info = api.space_info(SPACE, timeout=20)
@@ -58,7 +85,8 @@ def runtime(api, *, expected_sha: str) -> dict:
     return {"sha": expected_sha, "stage": state.stage}
 
 
-def set_generation(api, *, expected: str, expected_updated_at: str, target: str, expected_sha: str) -> None:
+def set_generation(api, *, expected: str, expected_updated_at: str, target: str,
+                   expected_sha: str | None = None) -> None:
     """Single Space configuration write; uncertain responses are never replayed."""
     _generation(expected)
     _generation(target)

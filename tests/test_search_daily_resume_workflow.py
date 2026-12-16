@@ -25,6 +25,7 @@ class ResumeWorkflowTests(unittest.TestCase):
         self.assertLess(steps.index(safety), steps.index(apply))
         self.assertIn('--resume-transaction "$TRANSACTION"', apply['run'])
         self.assertIn('--known-writers-coordinated', apply['run'])
+        self.assertIn('args+=(--follow-space-code)', apply['run'])
         for field in ('generation', 'expected-parent', 'pages-revision', 'space-revision'):
             self.assertIn('--' + field, apply['run'])
         self.assertNotIn('continue-on-error', apply)

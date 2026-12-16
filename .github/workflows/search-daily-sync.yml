@@ -201,11 +201,8 @@ jobs:
           pages = response.json()['object']['sha']
           api = HfApi(token=os.environ['HF_TOKEN'])
           space = api.space_info('VoiceOfML/Search', timeout=30).sha
-          runtime = api.get_space_runtime('VoiceOfML/Search')
           if not all(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha) for sha in (pages, space)):
               raise SystemExit('Expected exact Pages main and Space repository revisions')
-          if runtime.stage != 'RUNNING' or runtime.raw.get('sha') != space:
-              raise SystemExit('Space must be RUNNING at its exact repository revision')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'pages_revision={pages}\nspace_revision={space}\n')
           PY
@@ -229,7 +226,7 @@ jobs:
           python -B scripts/search_daily_publish.py \
             --generation "$GENERATION" --expected-parent "$EXPECTED_PARENT" \
             --pages-revision "$PAGES_REVISION" --space-revision "$SPACE_REVISION" \
-            --known-writers-coordinated --timeout-seconds 3600
+            --known-writers-coordinated --follow-space-code --timeout-seconds 3600
 
       - name: Verify fresh publication receipt and terminal journal
         if: steps.fetch.outputs.data_changed == 'true' && steps.stage.outputs.generation != steps.published.outputs.generation

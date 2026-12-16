@@ -127,17 +127,22 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             known_writers_coordinated, timeout_seconds, store, pointer_store, hub,
             session, api, get=daily.bounded_get, revision=None, resume_transaction=None,
             reviewed_space_successor=None, reviewed_space_test_path=None, reviewed_space_path=None,
-            clock=time.monotonic, sleep=time.sleep, emit=_emit):
+            follow_space_code=False, clock=time.monotonic, sleep=time.sleep, emit=_emit):
     """Run the normal path once; injected adapters/clocks support offline tests."""
     _validate_publication_inputs(generation, expected_parent, pages_revision, space_revision,
                                  known_writers_coordinated, timeout_seconds)
+    if follow_space_code and (reviewed_space_successor is not None or reviewed_space_test_path is not None
+                              or reviewed_space_path is not None):
+        raise ValueError('follow-space-code cannot be combined with reviewed successor options')
     _validate_resume_options(resume_transaction, reviewed_space_successor, reviewed_space_test_path, reviewed_space_path)
     runtime_revision = reviewed_space_successor or space_revision
+    space_follow = {'follow_space_code': True} if follow_space_code else {}
     source_lookup = promotion_intent.preflight.fetch.get_repo_sha
     revision = source_lookup if revision is None else revision
     deadline = clock() + timeout_seconds
     transaction = None
     parent_raw = None
+    pages_started = False
     active_phase = None
     wait_status = None
     backing_store = store
@@ -175,8 +180,11 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         tx.audit_history(store, value)
         pending = value.record['pending']
         bound_space = runtime_revision if pending and pending['operation'] in {'rollback', 'set-default'} else space_revision
-        if pending and pending['expected_revision'] != {'pages': pages_revision, 'space': bound_space}[pending['site']]:
-            raise ValueError('pending operation differs from bound site revision')
+        if pending:
+            if pending['site'] == 'space' and follow_space_code:
+                pass
+            elif pending['expected_revision'] != {'pages': pages_revision, 'space': bound_space}[pending['site']]:
+                raise ValueError('pending operation differs from bound site revision')
         intended = make_pointer(generation, expected_parent, transaction)
         allowed = {parent_raw}
         if value.record['state'] == 'publishing':
@@ -203,9 +211,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         while True:
             budget()
             value = current() if transaction is not None else None
-            if pages._main(session) != pages_revision:
+            if (pages_started or not follow_space_code) and pages._main(session) != pages_revision:
                 raise ValueError('Pages revision differs from bound revision')
-            stage = space.runtime_stage(api, expected_sha=runtime_revision)
+            stage = (space.runtime_stage(api) if follow_space_code
+                     else space.runtime_stage(api, expected_sha=runtime_revision))
             if stage == 'RUNNING':
                 budget()
                 return
@@ -288,7 +297,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             # These adapters check the live Space SHA around their consumer
             # read but do not know the revision bound by this publication.
             if url == space.adoption.SPACE + '/api/search-data-generation':
-                space.deploy.runtime(api, expected_sha=runtime_revision)
+                if follow_space_code:
+                    space.deploy.runtime(api)
+                else:
+                    space.deploy.runtime(api, expected_sha=runtime_revision)
             return get(url, limit)
 
         rollback_common = dict(site_common, get=bound_get)
@@ -302,10 +314,11 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
 
         rollback = secrets.token_hex(16)
         step('space-rollback-prepare', space.prepare, api=api, hub=hub, get=get, expected_revision=runtime_revision,
-             operation_id=rollback, created_at=_now(), rollback=True)
+             operation_id=rollback, created_at=_now(), rollback=True, **space_follow)
         write_once('space-rollback-write', space.apply_once, claim_operation=rollback,
-                   api=api, hub=hub, operation_id=rollback)
-        await_site('space', rollback, space.reconcile, rollback=True, api=api, hub=hub, get=get, poll_runtime=True)
+                   api=api, hub=hub, operation_id=rollback, **space_follow)
+        await_site('space', rollback, space.reconcile, rollback=True, api=api, hub=hub, get=get, poll_runtime=True,
+                   **space_follow)
         finished = step('rollback-finish', finalize.finish_rollback, **rollback_common)
         phase('rollback-final-audit')
         store = tx.CachedTransitionStore(backing_store)
@@ -336,12 +349,14 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         budget()
         emit({'kind': 'search-daily-publish-start', 'transaction': transaction, 'candidate': generation,
               'expected_parent': expected_parent, 'pages_revision': pages_revision, 'space_revision': space_revision,
+              'follow_space_code': follow_space_code,
               'resume_scope': RESUME_SCOPE, 'external_writers_verified': False})
 
         operation = secrets.token_hex(16)
         step('space-prepare', space.prepare, api=api, expected_revision=space_revision,
-             operation_id=operation, created_at=_now())
-        write_once('space-apply', space.apply_once, claim_operation=operation, api=api, hub=hub, operation_id=operation)
+             operation_id=operation, created_at=_now(), **space_follow)
+        write_once('space-apply', space.apply_once, claim_operation=operation, api=api, hub=hub, operation_id=operation,
+                   **space_follow)
         return operation
 
     def resume_space_apply():
@@ -410,7 +425,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
 
     def observe_defaults():
         step('space-default-observe', finalize.observe_space_default, **common, expected_revision=runtime_revision,
-             operation=secrets.token_hex(16), created_at=_now())
+             operation=secrets.token_hex(16), created_at=_now(), **space_follow)
         operation = secrets.token_hex(16)
         step('pages-default-prepare', finalize.start_pages_default, session=session, expected_revision=pages_revision,
              operation=operation, created_at=_now())
@@ -467,11 +482,32 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
                           'reviewed_test_path': reviewed_space_test_path,
                           'reviewed_paths': reviewed_space_path} if reviewed_space_successor else {})
     space_accepted = await_site('space', operation, space.reconcile, api=api, hub=hub, get=get,
-                               poll_runtime=True, **successor_options)
+                               poll_runtime=True, **successor_options, **space_follow)
 
+    if follow_space_code:
+        # Bind Pages only when its own deployment is about to start. Source
+        # commits during Space observation must not pin an obsolete Pages SHA.
+        pages_revision = pages._main(session)
+        if not pages.REV.fullmatch(pages_revision):
+            raise ValueError('Pages main revision is unavailable')
+    pages_started = True
     operation = secrets.token_hex(16)
-    intent = step('pages-prepare', pages.prepare, **site_common, expected_revision=pages_revision,
-                  operation_id=operation, created_at=_now())
+    intent = None
+    for attempt in range(5):
+        try:
+            intent = step('pages-prepare', pages.prepare, **site_common, expected_revision=pages_revision,
+                          operation_id=operation, created_at=_now())
+            break
+        except ValueError as error:
+            raced = any(marker in str(error) for marker in (
+                'Pages main differs', 'Pages main changed', 'Pages revision differs'))
+            if not follow_space_code or attempt == 4 or not raced:
+                raise
+            pages_revision = pages._main(session)
+            if not pages.REV.fullmatch(pages_revision):
+                raise ValueError('Pages main revision is unavailable')
+    if intent is None:
+        raise ValueError('Pages preparation did not produce an intent')
     try:
         # When supplied, the caller's source lookup must also agree at the
         # write boundary. The deployed adapter independently checks its own.
@@ -501,6 +537,8 @@ def main(argv=None):
     parser.add_argument('--reviewed-space-test-path', help='legacy exact reviewed tests Python path; no wildcard')
     parser.add_argument('--reviewed-space-path', action='append',
                         help='repeat for each manually reviewed tests Python or static/reader mjs path; exact diff required')
+    parser.add_argument('--follow-space-code', action='store_true',
+                        help='track the stable live Space code revision instead of binding one source SHA')
     args = parser.parse_args(argv)
     token = os.environ.get('PAGES_TOKEN', '')
     if not token:
