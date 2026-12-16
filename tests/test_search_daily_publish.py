@@ -360,6 +360,26 @@ class DailyPublishTests(unittest.TestCase):
                        and r['pending'] and r['pending']['site'] == 'pages' and r['pending'].get('write_claim')]
         self.assertEqual(page_claims[0]['expected_revision'], 'f' * 40)
 
+    def test_resume_after_observed_space_continues_without_replaying_space_write(self):
+        class Interrupted(Exception):
+            pass
+        original = subject.pages.prepare
+        def interrupt(*args, **kwargs):
+            raise Interrupted()
+        with patch.object(subject.pages, 'prepare', side_effect=interrupt), self.assertRaises(Interrupted):
+            self.run_publish(follow_space_code=True)
+        interrupted = tx.load(self.store)
+        self.assertEqual(interrupted.record['state'], 'applying')
+        self.assertIsNone(interrupted.record['pending'])
+        self.assertEqual(interrupted.record['observed']['space']['generation'], self.candidate)
+        self.assertEqual(interrupted.record['observed']['pages']['generation'], self.parent)
+        self.assertEqual(self.remote.calls, ['space-write'])
+        result = self.run_publish(resume_transaction=interrupted.record['transition'],
+                                  follow_space_code=True)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        self.assertEqual(result['transaction'], interrupted.record['transition'])
+
     def test_follow_space_code_rejects_reviewed_successor_combination(self):
         with self.assertRaisesRegex(ValueError, 'cannot be combined'):
             self.run_publish(follow_space_code=True, reviewed_space_successor='f' * 40,

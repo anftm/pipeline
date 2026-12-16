@@ -57,7 +57,7 @@ def _emit(event):
 # huggingface_hub 1.x uses httpx; its transport failures are not OSError.
 UNKNOWN_WRITE = (OSError, requests.RequestException, httpx.TransportError, RuntimeError)
 WAIT_STAGES = space.WAIT_STAGES
-RESUME_SCOPE = 'claimed-space-apply-before-pages'
+RESUME_SCOPE = 'space-apply-or-observed-before-pages'
 
 
 def _validate_resume_options(transaction, successor, test_path, paths):
@@ -68,15 +68,21 @@ def _validate_resume_options(transaction, successor, test_path, paths):
             raise ValueError('reviewed Space successor and exact paths require explicit resume')
 
 
-def _claimed_resume_operation(record, expected_parent):
+def _resume_disposition(record, generation, expected_parent):
     pending = record['pending']
-    if (record['state'] != 'applying' or not pending
-            or pending['site'] != 'space' or pending['operation'] != 'apply'
-            or not pending.get('write_claim')
-            or any(record[k][site]['generation'] != expected_parent
-                   for k in ('observed', 'defaults') for site in ('space', 'pages'))):
-        raise ValueError('resume supports only a claimed Space apply before Pages')
-    return pending['operation_id']
+    if (record['state'] == 'applying' and pending
+            and pending['site'] == 'space' and pending['operation'] == 'apply'
+            and pending.get('write_claim')
+            and all(record[k][site]['generation'] == expected_parent
+                    for k in ('observed', 'defaults') for site in ('space', 'pages'))):
+        return 'space-apply', pending['operation_id']
+    if (record['state'] == 'applying' and pending is None
+            and record['observed']['space']['generation'] == generation
+            and record['observed']['pages']['generation'] == expected_parent
+            and record['defaults']['space']['generation'] == expected_parent
+            and record['defaults']['pages']['generation'] == expected_parent):
+        return 'space-observed', None
+    raise ValueError('resume supports only a claimed Space apply before Pages or an observed Space candidate before Pages')
 
 
 def _require_space_claim(before, operation, expected_operation):
@@ -373,7 +379,9 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         if active != existing:
             raise ValueError('resume journal changed during preflight')
         record = active.record
-        operation = _claimed_resume_operation(record, expected_parent)
+        mode, operation = _resume_disposition(record, generation, expected_parent)
+        if mode == 'space-observed' and reviewed_space_successor is not None:
+            raise ValueError('reviewed successor requires a claimed Space apply')
         # Revalidate immutable objects and live source heads against the durable
         # digest before any reconciliation can advance this interrupted run.
         manifest = space.adoption.validate_generation(hub, generation)
@@ -390,10 +398,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         budget()
         emit({'kind': 'search-daily-publish-resume', 'transaction': transaction, 'candidate': generation,
               'operation': operation, 'expected_parent': expected_parent, 'pages_revision': pages_revision,
-              'space_revision': space_revision, 'resume_scope': RESUME_SCOPE,
+              'space_revision': space_revision, 'resume_scope': RESUME_SCOPE, 'resume_mode': mode,
               'external_writers_verified': False})
         # Never prepare or apply this operation again, regardless of visibility.
-        return operation
+        return operation, mode == 'space-observed'
 
     def publish_pointer():
         step('mark-publishing', finalize.mark_publishing, **common)
@@ -477,12 +485,18 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
                 'state': 'complete', 'published': published, 'journal': journal,
                 'resume_supported': True, 'resume_scope': RESUME_SCOPE, 'external_writers_verified': False}
 
-    operation = begin_publication() if resume_transaction is None else resume_space_apply()
+    if resume_transaction is None:
+        operation, resume_after_space = begin_publication(), False
+    else:
+        operation, resume_after_space = resume_space_apply()
     successor_options = ({'reviewed_successor': reviewed_space_successor,
                           'reviewed_test_path': reviewed_space_test_path,
                           'reviewed_paths': reviewed_space_path} if reviewed_space_successor else {})
-    space_accepted = await_site('space', operation, space.reconcile, api=api, hub=hub, get=get,
-                               poll_runtime=True, **successor_options, **space_follow)
+    if resume_after_space:
+        space_accepted = current()
+    else:
+        space_accepted = await_site('space', operation, space.reconcile, api=api, hub=hub, get=get,
+                                   poll_runtime=True, **successor_options, **space_follow)
 
     if follow_space_code:
         # Bind Pages only when its own deployment is about to start. Source
