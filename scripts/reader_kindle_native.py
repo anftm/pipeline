@@ -9,8 +9,12 @@ import subprocess
 import sys
 import zipfile
 
-from scripts import epub_chapters as epub
-from scripts.reader_chapter_profiles import KINDLE_PROFILE as CANDIDATE_PROFILE
+try:
+    from . import epub_chapters as epub
+    from .reader_chapter_profiles import KINDLE_PROFILE as CANDIDATE_PROFILE
+except ImportError:
+    import epub_chapters as epub
+    from reader_chapter_profiles import KINDLE_PROFILE as CANDIDATE_PROFILE
 
 
 def _navigation(archive):

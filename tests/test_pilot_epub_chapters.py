@@ -116,6 +116,16 @@ class ChmChapterPilotTests(unittest.TestCase):
         self.assertEqual(pilot_epub_chapters.chapter_profile('fb2', True), FB2_PROFILE)
         self.assertEqual(pilot_epub_chapters.chapter_profile('epub'), LEGACY_EBOOK_PROFILE)
 
+    def test_profile_validation_imports_when_worker_runs_from_scripts_dir(self):
+        import subprocess, sys
+        from pathlib import Path
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        result = subprocess.run(
+            [sys.executable, "-c",
+             "import pilot_epub_chapters, report_office_chapter_coverage, reader_kindle_native"],
+            cwd=scripts, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_profile_upgrade_binds_the_proof_pinned_source_digest(self):
         item = {"repo": "VoiceOfML/Test", "path": "book.epub", "revision": "same-revision"}
         key = "VoiceOfML/Test\0book.epub"
