@@ -471,6 +471,8 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          HF_XET_HIGH_PERFORMANCE: "1"
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
           EXTENSION: ${{ matrix.extension }}
           SHARD: ${{ matrix.shard }}
           LIMIT: ${{ inputs.limit || '1' }}

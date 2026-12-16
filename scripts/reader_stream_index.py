@@ -7,7 +7,9 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -311,23 +313,56 @@ def _stage_entries(bucket, entries, kind, work):
     return roots
 
 
+UPLOAD_VERIFY_WORKERS = 16
+
+
+def _parallel_remote_identities(bucket, paths, token):
+    """Verify immutable objects concurrently; large EPUB bundles can have >10k files."""
+    if not paths:
+        return {}
+    local = threading.local()
+
+    def fs_for_thread():
+        fs = getattr(local, "fs", None)
+        if fs is None:
+            fs = HfFileSystem(token=token)
+            local.fs = fs
+        return fs
+
+    def verify(remote):
+        return remote, remote_identity(fs_for_thread(), bucket, remote)
+
+    workers = min(UPLOAD_VERIFY_WORKERS, len(paths))
+    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="reader-ole-check") as pool:
+        return dict(pool.map(verify, paths))
+
+
 def _upload_content(bucket, uploads, token):
-    fs = HfFileSystem(token=token)
-    identities = {remote: hash_file(Path(local)) for remote, local in uploads.items()}
+    def local_identity(item):
+        remote, local = item
+        return remote, hash_file(Path(local))
+
+    if uploads:
+        with ThreadPoolExecutor(max_workers=min(UPLOAD_VERIFY_WORKERS, len(uploads)),
+                                 thread_name_prefix="reader-ole-hash") as pool:
+            identities = dict(pool.map(local_identity, uploads.items()))
+    else:
+        identities = {}
+    current = _parallel_remote_identities(bucket, sorted(uploads), token)
     additions = []
     for remote, local in sorted(uploads.items()):
-        current = remote_identity(fs, bucket, remote)
-        if current is None:
+        existing = current[remote]
+        if existing is None:
             additions.append((local, remote))
-        elif current != identities[remote]:
+        elif existing != identities[remote]:
             raise ValueError(f"immutable Reader stream object has different bytes: {remote}")
     if additions:
         batch_bucket_files_with_retry(bucket, additions, token, reset_xet_on_retry=True)
     if uploads:
         # Reopen after upload, never infer completeness from upload success.
-        fs = HfFileSystem(token=token)
+        readback = _parallel_remote_identities(bucket, list(uploads), token)
         for remote in uploads:
-            if remote_identity(fs, bucket, remote) != identities[remote]:
+            if readback[remote] != identities[remote]:
                 raise ValueError(f"Reader stream object readback failed: {remote}")
 
 

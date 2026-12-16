@@ -192,6 +192,13 @@ gh() {
                             with self.subTest(env=env):
                                 self.assertNotEqual(self.shell(step['run'], name, **env).returncode, 0)
 
+    def test_ebook_worker_enables_high_performance_xet_and_disables_progress_bars(self):
+        config = workflow('ebook-stream')
+        build = next(step for job in config['jobs'].values() for step in job.get('steps', [])
+                     if 'pilot_epub_chapters.py' in step.get('run', ''))
+        self.assertEqual(build['env']['HF_XET_HIGH_PERFORMANCE'], '1')
+        self.assertEqual(build['env']['HF_HUB_DISABLE_PROGRESS_BARS'], '1')
+
     def test_ebook_profile_gate_requires_rebuild_flag_and_single_ebook_extension(self):
         gate = next(step for job in workflow('ebook-stream')['jobs'].values()
                     for step in job['steps'] if step.get('name') == GATE)
