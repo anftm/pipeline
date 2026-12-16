@@ -625,15 +625,19 @@ def _build_chm_bundle(item, extension, source, source_digest, source_size, work,
 
 def _download_build_source(item, source, token):
     pinned_digest = item.get('source_sha256')
+    expected_bytes = item.get('source_bytes')
+    if not (isinstance(expected_bytes, int) and expected_bytes > 0):
+        expected_bytes = None
     location = source_url(item["repo"], item["revision"], item["path"])
-    if pinned_digest is None:
+    if pinned_digest is None or expected_bytes is None:
         download(location, source, token)
         with source.open('rb') as stream:
             source_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     else:
-        source_digest = download(location, source, token, expected_bytes=item['source_bytes'])
+        source_digest = download(location, source, token, expected_bytes=expected_bytes)
     source_size = source.stat().st_size
-    if pinned_digest is not None and (pinned_digest != source_digest or item['source_bytes'] != source_size):
+    if pinned_digest is not None and (pinned_digest != source_digest
+            or (expected_bytes is not None and expected_bytes != source_size)):
         raise ValueError('downloaded ebook differs from the exact rebuild source')
     return source_digest, source_size
 

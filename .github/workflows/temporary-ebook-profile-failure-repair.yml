@@ -10,7 +10,12 @@ on:
       artifact_run_id:
         description: Run holding the reviewed plan artifact
         required: true
-        default: "49766989426"
+        default: "49776772390"
+        type: string
+      error:
+        description: Exact pre-conversion failure error text to reconcile
+        required: true
+        default: "ValueError: invalid exact source length"
         type: string
 
 permissions:
@@ -51,7 +56,8 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           APPLY: ${{ inputs.apply }}
+          ERROR: ${{ inputs.error }}
         run: |
           set -euo pipefail
           python scripts/reconcile_ebook_profile_failures.py --extension epub \
-            --proof output/ebook-profile-proof.json --expect 200 --apply "$APPLY"
+            --proof output/ebook-profile-proof.json --expect 200 --error "$ERROR" --apply "$APPLY"

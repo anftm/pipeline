@@ -129,6 +129,24 @@ class ChmChapterPilotTests(unittest.TestCase):
             pilot_epub_chapters._bind_profile_sources(
                 [{**item, "source_sha256": "b" * 64}], {key: digest})
 
+    def test_download_build_source_accepts_pinned_digest_with_unknown_size(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            origin = work / "origin.epub"
+            origin.write_bytes(b"exact source bytes")
+            digest = hashlib.sha256(origin.read_bytes()).hexdigest()
+            source = work / "downloaded.epub"
+            item = {"repo": "VoiceOfML/Test", "path": "book.epub", "revision": "rev",
+                    "source_sha256": digest, "source_bytes": 0}
+            with patch.object(pilot_epub_chapters, "source_url", return_value=origin.as_uri()):
+                result = pilot_epub_chapters._download_build_source(item, source, None)
+            self.assertEqual(result, (digest, len(origin.read_bytes())))
+            bad = {**item, "source_sha256": "b" * 64}
+            with patch.object(pilot_epub_chapters, "source_url", return_value=origin.as_uri()), \
+                    self.assertRaisesRegex(ValueError, "differs from the exact rebuild source"):
+                pilot_epub_chapters._download_build_source(bad, work / "bad.epub", None)
+
     def test_chm_source_text_profile_requeues_existing_chapter_streams_once(self):
         key = "VoiceOfML/Test\0legacy.chm"
         previous = {"files": [{"key": key, "source_revision": "same-revision",
