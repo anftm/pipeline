@@ -196,11 +196,11 @@ gh() {
         gate = next(step for job in workflow('ebook-stream')['jobs'].values()
                     for step in job['steps'] if step.get('name') == GATE)
         self.assertEqual(self.shell(gate['run'], 'ebook-stream', PROFILE_UPGRADE='true',
-                                    EBOOK_PROFILE_REBUILD_ENABLED='true', EXTENSION='epub').returncode, 0)
-        for changes in ({'EBOOK_PROFILE_REBUILD_ENABLED': ''},
+                                    READER_EBOOK_PROFILE_REBUILD_ENABLED='true', EXTENSION='epub').returncode, 0)
+        for changes in ({'READER_EBOOK_PROFILE_REBUILD_ENABLED': ''},
                         {'EXTENSION': 'all'}, {'EXTENSION': 'chm'}):
             with self.subTest(changes=changes):
-                env = {'PROFILE_UPGRADE': 'true', 'EBOOK_PROFILE_REBUILD_ENABLED': 'true',
+                env = {'PROFILE_UPGRADE': 'true', 'READER_EBOOK_PROFILE_REBUILD_ENABLED': 'true',
                        'EXTENSION': 'epub', **changes}
                 self.assertNotEqual(self.shell(gate['run'], 'ebook-stream', **env).returncode, 0)
 
@@ -283,7 +283,7 @@ gh() {
                 expected_env['READER_CHM_PROFILE_REBUILD_ENABLED'] = '${{ vars.READER_CHM_PROFILE_REBUILD_ENABLED }}'
             if name == 'ebook-stream':
                 expected_env.update(PROFILE_UPGRADE='${{ inputs.profile_upgrade }}',
-                                    EBOOK_PROFILE_REBUILD_ENABLED='${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}')
+                                    READER_EBOOK_PROFILE_REBUILD_ENABLED='${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}')
             if name in {'image-stream', 'media-stream'}:
                 expected_env.update(BOOST_CANARY='${{ inputs.boost_canary }}', LIMIT="${{ inputs.limit || '1' }}")
             self.assertEqual(filtering['env'], expected_env)

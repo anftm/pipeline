@@ -119,7 +119,7 @@ jobs:
           APPLY: ${{ inputs.apply }}
           EXTENSION: ${{ inputs.extension }}
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
-          EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
+          READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           STAGE_REPO: ${{ inputs.preview_stage_repo }}
@@ -155,7 +155,7 @@ jobs:
             [[ "$AUTOMATION_ID" =~ ^[0-9a-f]{32}$ ]] || { echo 'automation_id must be 32 lowercase hex characters' >&2; exit 1; }
             [[ "$AUTOMATION_ENABLED" == 'true' ]]
             if [[ "${PROFILE_UPGRADE:-}" == 'true' ]]; then
-              [[ "${EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' && "$EXTENSION" =~ ^(epub|mobi|azw3|fb2)$ ]]
+              [[ "${READER_EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' && "$EXTENSION" =~ ^(epub|mobi|azw3|fb2)$ ]]
             fi
           fi
           [[ "$GITHUB_REF" == 'refs/heads/main' ]]
@@ -191,7 +191,7 @@ jobs:
           EXTENSION: ${{ inputs.extension }}
           SEARCH_GENERATION: ${{ inputs.search_generation }}
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
-          EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
+          READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
         run: |
           set -euo pipefail
           [[ -n "$EXTENSION" && "$EXTENSION" != 'all' ]]
@@ -199,7 +199,7 @@ jobs:
                 --search-data output/search_data.json --revisions state/commits.json
                 --output output/reader-actionable.json)
           if [[ "${PROFILE_UPGRADE:-}" == 'true' ]]; then
-            [[ "${EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' ]]
+            [[ "${READER_EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' ]]
             args+=(--profile-upgrade --profile-proof output/ebook-profile-proof.json)
           fi
           python scripts/reader_format_sources.py "${args[@]}"
