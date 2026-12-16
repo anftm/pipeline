@@ -2459,11 +2459,36 @@ def _run_ffmpeg(args: list[str], target: Path) -> None:
     ], timeout_seconds=MEDIA_COMMAND_TIMEOUT_SECONDS)
 
 
+def _audio_opus_settings(source: Path) -> tuple[int, int]:
+    """Match Opus to source channels and cap bitrate to avoid inflating speech."""
+    channels, source_bps = 2, 0
+    try:
+        probe = media_probe(source)
+        streams = probe.get("streams") if isinstance(probe, dict) else None
+        media_format = probe.get("format") if isinstance(probe, dict) else None
+        audio = [stream for stream in streams if stream.get("codec_type") == "audio"] if isinstance(streams, list) else []
+        if len(audio) == 1:
+            channels = 1 if int(audio[0].get("channels") or 2) == 1 else 2
+            source_bps = int(audio[0].get("bit_rate") or 0)
+        if source_bps <= 0 and isinstance(media_format, dict):
+            source_bps = int(media_format.get("bit_rate") or 0)
+            duration = float(media_format.get("duration") or 0)
+            if source_bps <= 0 and duration > 0:
+                source_bps = int(source.stat().st_size * 8 / duration)
+    except Exception:
+        return 2, 64
+    ceiling, floor = (32, 24) if channels == 1 else (64, 32)
+    if source_bps <= 0:
+        return channels, ceiling
+    return channels, max(floor, min(ceiling, round(source_bps * 0.6 / 1000)))
+
+
 def _transcode_audio(source: Path, target: Path) -> None:
+    channels, bitrate_kbps = _audio_opus_settings(source)
     _run_ffmpeg([
         "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
-        "-map_metadata", "-1", "-c:a", "libopus", "-b:a", "96k", "-vbr", "on",
-        "-compression_level", "10", "-application", "audio", "-ar", "48000", "-ac", "2",
+        "-map_metadata", "-1", "-c:a", "libopus", "-b:a", f"{bitrate_kbps}k", "-vbr", "constrained",
+        "-compression_level", "10", "-application", "audio", "-ar", "48000", "-ac", str(channels),
     ], target)
 
 

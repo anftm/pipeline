@@ -24,7 +24,7 @@ SPREADSHEET_HTML_PROFILE = "libreoffice-native-html-spreadsheet-v1"
 SPREADSHEET_PAGE_PROFILE = "libreoffice-html-pages-spreadsheet-v6"
 SPREADSHEET_EXTENSIONS = frozenset({"xls", "xlsx", "csv", "ods"})
 NATIVE_MEDIA_PROFILE = "native-media-cdn-v1"
-AUDIO_OPUS_PROFILE = "ffmpeg-audio-opus-webm-v2"
+AUDIO_OPUS_PROFILE = "ffmpeg-audio-opus-webm-v3"
 VIDEO_AV1_PROFILE = "ffmpeg-video-mp4-av1-aac-v2"
 BUCKET_NATIVE_MEDIA_EXTENSIONS = {
     **{extension: (NATIVE_MEDIA_PROFILE, "audio", f"audio.{extension}") for extension in (

@@ -72,10 +72,10 @@ class ReaderAssetContractTests(unittest.TestCase):
             "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
             "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
             "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
-            "ape": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
-            "wma": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
-            "amr": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
-            "aac": ("ffmpeg-audio-opus-webm-v2", "audio", "audio.webm"),
+            "ape": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
+            "wma": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
+            "amr": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
+            "aac": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "asx": ("ffmpeg-media-auto-v1", "video", "video.mp4"),
             "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
             **{extension: ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4") for extension in (
@@ -949,6 +949,22 @@ class ConverterTests(unittest.TestCase):
             self.assertIn("libopus", command)
             self.assertEqual(command[-1], str(target))
             self.assertEqual(run.call_args.kwargs["timeout_seconds"], convert_reader_assets.MEDIA_COMMAND_TIMEOUT_SECONDS)
+
+    def test_audio_opus_settings_preserve_mono_and_cap_stereo_bitrate(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source.mp3"
+            source.write_bytes(b"x" * 1000)
+            for channels, bps, expected in ((1, 32000, (1, 24)),
+                                             (2, 128000, (2, 64)),
+                                             (2, 48000, (2, 32))):
+                probe = {"streams": [{"codec_type": "audio", "channels": channels,
+                                       "bit_rate": bps}], "format": {}}
+                with patch.object(convert_reader_assets, "media_probe", return_value=probe), \
+                        patch.object(convert_reader_assets, "run_checked") as run:
+                    convert_reader_assets._transcode_audio(source, Path(root) / "audio.webm")
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("-b:a") + 1], f"{expected[1]}k")
+                self.assertEqual(command[command.index("-ac") + 1], str(expected[0]))
 
     def test_native_audio_keeps_compatible_source_bytes(self):
         with tempfile.TemporaryDirectory() as root:
