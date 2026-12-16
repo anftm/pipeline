@@ -832,6 +832,20 @@ def _chm_profile_keys(args, extension, previous):
     return profile_keys
 
 
+def _bind_profile_sources(selected, profile_keys):
+    """Bind each selected profile source to its proof-pinned byte digest."""
+    bound = []
+    for item in selected:
+        key = f"{item['repo']}\0{item['path']}"
+        if key not in profile_keys:
+            raise ValueError('profile upgrade selected a source outside the reviewed proof')
+        digest = profile_keys[key]
+        if item.get('source_sha256') not in (None, digest):
+            raise ValueError('profile upgrade source checksum differs from the pinned proof')
+        bound.append({**item, 'source_sha256': digest})
+    return bound
+
+
 def _publish_selected(args, selected, previous, extension, expected_profile, profile_keys, token, index_path):
     converted, failed, hard_failed = 0, 0, 0
     with tempfile.TemporaryDirectory(prefix="reader-epub-") as directory:
@@ -935,10 +949,7 @@ def main() -> int:
         raise ValueError('guarded ebook profile apply requires --profile-proof')
     selected, plan = _plan_selected_sources(args, revisions, extension, previous, token)
     if profile_upgrade and args.chm_profile_proof is not None:
-        missing = [f"{item['repo']}\0{item['path']}" for item in selected
-                   if f"{item['repo']}\0{item['path']}" not in profile_keys]
-        if missing:
-            raise ValueError('profile upgrade selected a source outside the reviewed proof')
+        selected = _bind_profile_sources(selected, profile_keys)
     if args.plan_only:
         print(json.dumps({"kind": "epub-chapter-plan", "extension": extension,
                           "profile": expected_profile, **plan, "selected": len(selected)}, ensure_ascii=False), flush=True)

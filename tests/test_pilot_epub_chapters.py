@@ -116,6 +116,19 @@ class ChmChapterPilotTests(unittest.TestCase):
         self.assertEqual(pilot_epub_chapters.chapter_profile('fb2', True), FB2_PROFILE)
         self.assertEqual(pilot_epub_chapters.chapter_profile('epub'), LEGACY_EBOOK_PROFILE)
 
+    def test_profile_upgrade_binds_the_proof_pinned_source_digest(self):
+        item = {"repo": "VoiceOfML/Test", "path": "book.epub", "revision": "same-revision"}
+        key = "VoiceOfML/Test\0book.epub"
+        digest = "a" * 64
+        bound = pilot_epub_chapters._bind_profile_sources([item], {key: digest})
+        self.assertEqual(bound[0]["source_sha256"], digest)
+        self.assertNotIn("source_sha256", item)
+        with self.assertRaisesRegex(ValueError, "outside the reviewed proof"):
+            pilot_epub_chapters._bind_profile_sources([item], {})
+        with self.assertRaisesRegex(ValueError, "checksum differs"):
+            pilot_epub_chapters._bind_profile_sources(
+                [{**item, "source_sha256": "b" * 64}], {key: digest})
+
     def test_chm_source_text_profile_requeues_existing_chapter_streams_once(self):
         key = "VoiceOfML/Test\0legacy.chm"
         previous = {"files": [{"key": key, "source_revision": "same-revision",
