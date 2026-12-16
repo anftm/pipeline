@@ -13,9 +13,14 @@ on:
         default: "49776772390"
         type: string
       error:
-        description: Exact pre-conversion failure error text to reconcile
+        description: Exact first pre-conversion failure error text to reconcile
         required: true
-        default: "ValueError: invalid exact source length"
+        default: "ModuleNotFoundError: No module named 'scripts'"
+        type: string
+      error2:
+        description: Exact second pre-conversion failure error text to reconcile
+        required: true
+        default: "ImportError: cannot import name '_document_anchors' from 'reader_kindle_native'"
         type: string
 
 permissions:
@@ -57,7 +62,9 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           APPLY: ${{ inputs.apply }}
           ERROR: ${{ inputs.error }}
+          ERROR2: ${{ inputs.error2 }}
         run: |
           set -euo pipefail
           python scripts/reconcile_ebook_profile_failures.py --extension epub \
-            --proof output/ebook-profile-proof.json --expect 200 --error "$ERROR" --apply "$APPLY"
+            --proof output/ebook-profile-proof.json --expect 200 \
+            --error "$ERROR" --error "$ERROR2" --apply "$APPLY"

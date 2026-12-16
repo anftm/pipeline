@@ -26,7 +26,7 @@ def _digest(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _validate_and_rewrite(extension: str, proof_path: Path, expected: int, error: str):
+def _validate_and_rewrite(extension: str, proof_path: Path, expected: int, errors: set[str]):
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
     keys = proof.get("profile_keys")
     if not isinstance(keys, dict) or not keys:
@@ -53,7 +53,7 @@ def _validate_and_rewrite(extension: str, proof_path: Path, expected: int, error
         exact = (
             failure.get("source_extension") == extension
             and failure.get("profile") == target
-            and failure.get("error") == error
+            and failure.get("error") in errors
             and isinstance(digest, str)
             and failure.get("source_sha256") == digest
             and isinstance(prior.get("source_sha256"), str)
@@ -83,11 +83,12 @@ def main() -> int:
     parser.add_argument("--extension", required=True, choices=("epub", "mobi", "azw3", "fb2"))
     parser.add_argument("--proof", type=Path, required=True)
     parser.add_argument("--expect", type=int, default=200)
-    parser.add_argument("--error", default=EXPECTED_ERROR)
+    parser.add_argument("--error", action="append", dest="errors")
     parser.add_argument("--apply", choices=("true", "false"), default="false")
     args = parser.parse_args()
+    errors = set(args.errors or [EXPECTED_ERROR])
     store, path, before_raw, before, updated, updated_raw, removed = _validate_and_rewrite(
-        args.extension, args.proof, args.expect, args.error)
+        args.extension, args.proof, args.expect, errors)
     result = {
         "kind": "reconcile-ebook-profile-failures",
         "extension": args.extension,
@@ -95,6 +96,7 @@ def main() -> int:
         "before_files": len(before.get("files", [])),
         "before_failures": len(before.get("failures", [])),
         "removed_failures": len(removed),
+        "errors": sorted(errors),
         "after_files": len(updated.get("files", [])),
         "after_failures": len(updated.get("failures", [])),
         "before_sha256": _digest(before_raw),
