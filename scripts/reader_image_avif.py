@@ -9,7 +9,7 @@ import re
 PROFILE = 'reader-image-avif-q70-444-v1'
 BUCKET = 'vomebook/reader-assets-v2'
 FORMATS = {'jpg': 'JPEG', 'jpeg': 'JPEG', 'png': 'PNG', 'bmp': 'BMP',
-           'webp': 'WEBP', 'tif': 'TIFF', 'tiff': 'TIFF'}
+           'webp': 'WEBP', 'gif': 'GIF', 'tif': 'TIFF', 'tiff': 'TIFF'}
 TIFF = {'tif', 'tiff'}
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
@@ -17,7 +17,7 @@ MAX_BUNDLE_BYTES = 256 * 1024 * 1024
 MAX_PAGES = 100_000
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 PAGE_MANIFEST = re.compile(r'pages/image/(tiff?)/[0-9a-f]{64}/page-manifest\.json\Z')
-OBJECT = re.compile(r'pages/image/(?:(?:jpg|jpeg|png|bmp|webp|tiff?)/[0-9a-f]{64}/document'
+OBJECT = re.compile(r'pages/image/(?:(?:jpg|jpeg|png|bmp|webp|gif|tiff?)/[0-9a-f]{64}/document'
                     r'|tiff?/[0-9a-f]{64}/pages/page-(?!000000)[0-9]{6})\.avif\Z')
 
 

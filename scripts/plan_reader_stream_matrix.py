@@ -516,7 +516,7 @@ def main() -> int:
                     if chapter_profile else None)
         if getattr(a, 'profile_upgrade', False) and chapter_profile is None:
             if a.kind == 'image':
-                expected = None if extension == 'gif' else avif.PROFILE
+                expected = avif.PROFILE
             elif a.kind == 'media':
                 expected = {'audio': AUDIO_OPUS_PROFILE, 'video': VIDEO_AV1_PROFILE}.get(extension)
         if config["sharded"]:

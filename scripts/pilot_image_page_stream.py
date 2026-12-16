@@ -260,9 +260,11 @@ def _prepare_source(item, source, token, *, codec, boost_canary, previous_source
     return source_digest
 
 
-def _validate_codec(extension, codec, legacy_source_addressed):
-    if codec != 'webp' and (codec != 'avif' or extension not in avif.FORMATS or legacy_source_addressed):
-        raise ValueError('AVIF requires a supported non-GIF image and an immutable root')
+def _validate_codec(extension, codec, legacy_source_addressed, *, allow_animated_first_frame=False):
+    if codec != 'webp' and (codec != 'avif' or extension not in avif.FORMATS
+                            or legacy_source_addressed
+                            or (extension == 'gif' and not allow_animated_first_frame)):
+        raise ValueError('AVIF canary excludes non-GIF unsupported inputs and animated first frames')
 
 
 def _validate_frame_format(image, extension, codec):
@@ -292,7 +294,8 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
               max_tiff_pages: int = avif.MAX_PAGES,
               allow_animated_first_frame: bool = False) -> tuple[dict, dict[str, str]]:
     extension = item['extension']
-    _validate_codec(extension, codec, legacy_source_addressed)
+    _validate_codec(extension, codec, legacy_source_addressed,
+                    allow_animated_first_frame=allow_animated_first_frame)
     work.mkdir(parents=True, exist_ok=True)
     source = work / 'source'
     source_digest = _prepare_source(item, source, token, codec=codec,
@@ -486,7 +489,7 @@ def _pending_for_shard(selected, completed, shard_count, shard_index):
 def _target_entry(entry, *, upgrade_profiles, codec):
     if not upgrade_profiles:
         return True
-    if codec == 'avif' and entry.get('extension') != 'gif':
+    if codec == 'avif':
         return avif.is_avif_entry(entry)
     return not avif.is_avif_entry(entry)
 
@@ -506,8 +509,6 @@ def _filter_reusable(selected, previous, token, *, upgrade_profiles=False, codec
 
 def _build_item_entries(item, folder, token, bucket, **options):
     item_options = dict(options)
-    if item_options.get('codec') == 'avif' and item.get('extension') == 'gif':
-        item_options['codec'] = 'webp'
     try:
         result, files = build_one(item, folder / 'bundle', token, bucket, **item_options)
         return [result], [], files, True

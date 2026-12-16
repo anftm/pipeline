@@ -108,7 +108,7 @@ class ModernImageWorkflowTests(unittest.TestCase):
             args = image.parse_args()
         self.assertEqual((args.codec, args.upgrade_profiles), ("avif", False))
 
-    def test_image_profile_upgrade_keeps_avif_and_gif_entries(self):
+    def test_image_profile_upgrade_targets_avif_and_includes_gif(self):
         webp = {"key": "repo\0a.jpg", "extension": "jpg", "source_revision": "rev",
                 "path": "pages/image/jpg/" + "a" * 64 + "/document.webp"}
         avif_row = {"key": "repo\0b.png", "extension": "png", "source_revision": "rev",
@@ -118,14 +118,38 @@ class ModernImageWorkflowTests(unittest.TestCase):
         previous = {"files": [webp, avif_row, gif], "failures": []}
         self.assertEqual(set(image._completed_map(previous, False)), {webp["key"], avif_row["key"], gif["key"]})
         self.assertEqual(set(image._completed_map(previous, False, upgrade_profiles=True)),
-                         {avif_row["key"], gif["key"]})
+                         {avif_row["key"]})
         candidates = [{"repo": "repo", "path": "a.jpg", "extension": "jpg", "revision": "rev", "bytes": 1},
                       {"repo": "repo", "path": "b.png", "extension": "png", "revision": "rev", "bytes": 1},
                       {"repo": "repo", "path": "c.gif", "extension": "gif", "revision": "rev", "bytes": 1}]
         with patch.object(image, "unchanged_sources", return_value=set()) as unchanged:
             image._filter_reusable(candidates, previous, None, upgrade_profiles=True)
         reuse = unchanged.call_args.args[1]
-        self.assertEqual([entry["key"] for entry in reuse["files"]], [avif_row["key"], gif["key"]])
+        self.assertEqual([entry["key"] for entry in reuse["files"]], [avif_row["key"]])
+
+    def test_production_gif_uses_first_frame_avif(self):
+        import io
+        from PIL import Image
+        first = Image.new("RGB", (20, 16), "red")
+        second = Image.new("RGB", (20, 16), "blue")
+        buffer = io.BytesIO()
+        first.save(buffer, format='GIF', save_all=True, append_images=[second], duration=50, loop=0)
+        raw = buffer.getvalue()
+        item = {"repo": "repo", "path": "anim.gif", "extension": "gif",
+                "bytes": len(raw), "revision": "rev"}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(image, "download", side_effect=lambda _u, target, _t, **_: target.write_bytes(raw)):
+            row, uploads = image.build_one(
+                item, Path(directory), None, avif.BUCKET,
+                codec="avif", allow_animated_first_frame=True,
+            )
+            self.assertEqual(row["profile"], avif.PROFILE)
+            self.assertTrue(row["path"].endswith("/document.avif"))
+            self.assertEqual(avif.avif_route(row, avif.BUCKET),
+                             {"s": 2, "m": "i", "p": row["path"], "b": avif.BUCKET})
+            with Image.open(next(iter(uploads.values()))) as decoded:
+                self.assertEqual((decoded.format, decoded.size, getattr(decoded, "n_frames", 1)),
+                                 ("AVIF", (20, 16), 1))
 
 
 if __name__ == "__main__":

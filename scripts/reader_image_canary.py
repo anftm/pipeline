@@ -51,7 +51,8 @@ def require_context(env, head):
 def source_record(corpus, revisions, *, repo, path, api):
     key = reader_route_plan.source_key(repo, path)
     item = backlog.source_records(corpus, revisions).get(key)
-    if not item or item['extension'] not in avif.FORMATS or Path(path).suffix.lower()[1:] != item['extension']:
+    if (not item or item['extension'] not in avif.FORMATS or item['extension'] == 'gif'
+            or Path(path).suffix.lower()[1:] != item['extension']):
         raise ValueError('canary source is not an exact supported image in pinned Search')
     request = (repo, item['revision'], path)
     metadata = backlog._metadata(api, {request}).get(request)
@@ -137,7 +138,7 @@ def run(*, repo, path, revision, operation, search_generation, reader_parent, to
     if not avif.digest(search_generation) or not avif.digest(reader_parent):
         raise ValueError('canary requires exact Search and Reader generations')
     key = reader_route_plan.source_key(repo, path)
-    if Path(path).suffix.lower()[1:] not in avif.FORMATS:
+    if Path(path).suffix.lower()[1:] not in avif.FORMATS or Path(path).suffix.lower()[1:] == 'gif':
         raise ValueError('canary requires one supported non-GIF source path')
     github.check_main(revision)
     pointer, catalog = reader.current(hub)
