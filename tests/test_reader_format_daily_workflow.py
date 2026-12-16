@@ -20,8 +20,14 @@ class DailyFormatWorkflowTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.conclusion == 'success'", w['jobs']['formats']['if'])
         steps = w['jobs']['formats']['steps']
         guard = next(s for s in steps if s.get('name') == 'Verify current code and successful source sync')
-        for text in ['attempts/$SOURCE_ATTEMPT/jobs', "job.get('name') == expected_job", "sync[0].get('conclusion') != 'success'", 'git/ref/heads/main']:
+        for text in ['attempts/$SOURCE_ATTEMPT/jobs', "job.get('name') == expected_job", "sync[0].get('conclusion') != 'success'", 'git/ref/heads/main',
+                     "'.github/workflows/search-daily-sync.yml': 'sync'",
+                     "'.github/workflows/search-daily-resume.yml': 'resume'"]:
             self.assertIn(text, guard['run'])
+        self.assertEqual(guard['env']['SOURCE_PATH'], '${{ github.event.workflow_run.path }}')
+        ebook_env = w['jobs']['formats']['env']['EBOOK_PROFILE_ONLY']
+        self.assertIn("github.event.workflow_run.path == '.github/workflows/search-daily-resume.yml'", ebook_env)
+        self.assertIn("github.event.workflow_run.path == '.github/workflows/search-daily-sync.yml'", ebook_env)
         inspect = next(s for s in steps if s.get('name') == 'Observe exact published format backlog')
         self.assertIn('from scripts.reader_format_daily import THRESHOLD', inspect['run'])
         self.assertIn('--threshold "$threshold"', inspect['run'])

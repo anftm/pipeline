@@ -85,7 +85,7 @@ jobs:
       READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
       REQUESTED_APPLY: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.search_source_run != '') || inputs.apply }}
       WEB_PROFILE_ONLY: ${{ github.event_name == 'push' || inputs.web_profile_only }}
-      EBOOK_PROFILE_ONLY: ${{ inputs.ebook_profile_only || (github.event_name == 'schedule' && github.event.schedule == '17 */6 * * *') || (github.event_name == 'workflow_run' && github.event.workflow_run.name == '搜索 · Daily Sync' && vars.READER_V3_AUTO_PAUSED == 'true' && vars.READER_EBOOK_PROFILE_REBUILD_ENABLED == 'true') }}
+      EBOOK_PROFILE_ONLY: ${{ inputs.ebook_profile_only || (github.event_name == 'schedule' && github.event.schedule == '17 */6 * * *') || (github.event_name == 'workflow_run' && (github.event.workflow_run.path == '.github/workflows/search-daily-sync.yml' || github.event.workflow_run.path == '.github/workflows/search-daily-resume.yml') && vars.READER_V3_AUTO_PAUSED == 'true' && vars.READER_EBOOK_PROFILE_REBUILD_ENABLED == 'true') }}
       WRITERS: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.search_source_run != '') || inputs.known_writers_coordinated }}
       EXPLICIT_SEARCH_HANDOFF: ${{ github.event_name == 'workflow_dispatch' && inputs.search_source_run != '' }}
     steps:
@@ -99,6 +99,7 @@ jobs:
           SOURCE_RUN: ${{ github.event.workflow_run.id }}
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           SOURCE_WORKFLOW: ${{ github.event.workflow_run.name }}
+          SOURCE_PATH: ${{ github.event.workflow_run.path }}
           BOOST_CANARY: ${{ inputs.boost_canary }}
           MANUAL_APPLY: ${{ inputs.apply }}
           MANUAL_WRITERS: ${{ inputs.known_writers_coordinated }}
@@ -120,7 +121,9 @@ jobs:
           jobs = data.get('jobs')
           if not isinstance(jobs, list) or data.get('total_count') != len(jobs):
               raise SystemExit('Incomplete source job observation')
-          expected_job = {'搜索 · Daily Sync': 'sync', '搜索 · Resume Daily Publication': 'resume'}.get(os.environ['SOURCE_WORKFLOW'])
+          source_path = os.environ.get('SOURCE_PATH', '').split('@', 1)[0]
+          expected_job = {'.github/workflows/search-daily-sync.yml': 'sync',
+                          '.github/workflows/search-daily-resume.yml': 'resume'}.get(source_path)
           sync = [job for job in jobs if job.get('name') == expected_job]
           if expected_job is None or len(sync) != 1 or sync[0].get('conclusion') != 'success':
               raise SystemExit('A successful full search sync is required; directory-only runs cannot trigger conversion')
