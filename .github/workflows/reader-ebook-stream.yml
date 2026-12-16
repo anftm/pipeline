@@ -231,7 +231,9 @@ jobs:
             args+=(--extension "$EXTENSION")
           fi
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
-          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then args+=(--profile-upgrade); fi
+          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then
+            args+=(--profile-upgrade --shard-count 1)
+          fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/ebook-matrix.json)" >> "$GITHUB_OUTPUT"
       - name: Ensure profile proof placeholder for the plan artifact
@@ -481,9 +483,11 @@ jobs:
           if [[ "$PROFILE_UPGRADE" == 'true' && "$LIMIT" == '200' ]]; then LIMIT_OK=1; fi
           if [[ "$PROFILE_UPGRADE" != 'true' && "$LIMIT" =~ ^[1-3]$ ]]; then LIMIT_OK=1; fi
           [[ "$LIMIT_OK" == 1 && "$MAX_SOURCE_BYTES" =~ ^[0-9]+$ && "$WORKERS" =~ ^[1-4]$ && "$SHARD" =~ ^[0-7]$ ]] || exit 1
+          SHARD_COUNT=8
+          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then SHARD_COUNT=1; fi
           args=(--extension "$EXTENSION" --limit "$LIMIT"
                 --max-source-bytes "$MAX_SOURCE_BYTES" --workers "$WORKERS"
-                --shard-count 8 --shard-index "$SHARD" --apply --strict)
+                --shard-count "$SHARD_COUNT" --shard-index "$SHARD" --apply --strict)
           if [[ "$PROFILE_UPGRADE" == 'true' ]]; then
             args+=(--profile-upgrade --profile-proof output/ebook-profile-proof.json)
             if [[ "$EXTENSION" == mobi || "$EXTENSION" == azw3 ]]; then

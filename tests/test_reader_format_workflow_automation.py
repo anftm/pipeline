@@ -204,6 +204,31 @@ gh() {
                        'EXTENSION': 'epub', **changes}
                 self.assertNotEqual(self.shell(gate['run'], 'ebook-stream', **env).returncode, 0)
 
+    def test_ebook_profile_upgrade_plans_and_builds_unsharded_canonical_worker(self):
+        config = workflow('ebook-stream')
+        plan = next(step for step in config['jobs']['plan']['steps']
+                    if 'plan_reader_stream_matrix.py' in step.get('run', ''))
+        build = next(step for job in config['jobs'].values() for step in job.get('steps', [])
+                     if 'pilot_epub_chapters.py' in step.get('run', ''))
+        self.assertIn('args+=(--profile-upgrade --shard-count 1)', plan['run'])
+        self.assertIn('if [[ "$PROFILE_UPGRADE" == \'true\' ]]; then SHARD_COUNT=1; fi', build['run'])
+        for profile, limit, expected in ((False, '3', '8'), (True, '200', '1')):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                stub = 'python() { printf "%s\\n" "$@"; };\n'
+                result = subprocess.run(
+                    ['bash', '-e', '-o', 'pipefail', '-c', stub + build['run']],
+                    cwd=directory, capture_output=True, text=True, timeout=5,
+                    env=dict(os.environ, EXTENSION='epub', SHARD='0', LIMIT=limit,
+                             MAX_SOURCE_BYTES='0', WORKERS='4' if profile else '1',
+                             RETRY_FAILURES='false', PROFILE_UPGRADE='true' if profile else 'false'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args[args.index('--shard-count') + 1], expected)
+                self.assertEqual(args[args.index('--shard-index') + 1], '0')
+                if profile:
+                    self.assertIn('--profile-upgrade', args)
+                    self.assertIn('--profile-proof', args)
+
     def test_canary_gate_executes_in_plan_worker_and_finalizer(self):
         for name, worker, extension, flag, maximum in (
                 ('image-stream', 'build', 'jpg', 'READER_JPG_BATCH_BOOST_ENABLED', 12),
