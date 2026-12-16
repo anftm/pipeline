@@ -82,6 +82,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: |
           pip install -r scripts/requirements.txt
           sudo apt-get update
@@ -103,6 +105,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
       - &automation-gate
         name: Validate automation and current main
@@ -213,12 +217,12 @@ jobs:
     timeout-minutes: 360
     # Sharded uploads and checkpoints must not race the canonical handoff.
     concurrency:
-      group: reader-sidecar
+      group: reader-sidecar-shard-${{ matrix.shard }}
       cancel-in-progress: false
       queue: max
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix).include }}
     steps:
@@ -226,6 +230,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: |
           pip install -r scripts/requirements.txt
           sudo apt-get update
@@ -255,8 +261,9 @@ jobs:
             [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 200 ]] || exit 1
           fi
           [[ "$SHARD" =~ ^[0-7]$ ]] || exit 1
+          workers=4; [[ "$KIND" == video ]] && workers=2
           args=(--kind "$KIND" --extension "$EXTENSION" --limit "$LIMIT"
-                --shard-count 8 --shard-index "$SHARD" --apply --strict)
+                --shard-count 8 --shard-index "$SHARD" --workers "$workers" --checkpoint-every 10 --apply --strict)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
           if [[ "$BOOST_CANARY" == 'true' ]]; then args+=(--boost-canary); fi
           if [[ "${UPGRADE_PROFILES:-false}" == "true" ]]; then args+=(--upgrade-profiles); fi
@@ -279,6 +286,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
       - *automation-gate
       - name: Merge canonical media indexes

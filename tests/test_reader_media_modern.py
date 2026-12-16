@@ -101,6 +101,45 @@ class ModernMediaContractTests(unittest.TestCase):
                     self.assertEqual(matrix.main(), 0)
                 self.assertEqual(len(json.loads(args.output.read_text())["include"]), expected)
 
+    def test_media_publish_checkpoint_batches_chunked_items(self):
+        items = [{"repo": "repo", "path": f"a{i}.aac", "extension": "aac",
+                  "revision": "rev", "source_bytes": 1} for i in range(3)]
+        args = SimpleNamespace(kind="audio", bucket="bucket", apply=True, strict=True,
+                               workers=2, checkpoint_every=2, upgrade_profiles=False,
+                               boost_canary=False)
+        calls = []
+        def fake_build(item, work, _bucket, **_options):
+            work.mkdir(parents=True, exist_ok=True)
+            local = work / "audio.webm"
+            local.write_bytes(b"x")
+            return ({"key": f"repo\0{item['path']}"},
+                    {f"media/audio/aac/{item['path']}/audio.webm": str(local)})
+        def fake_checkpoint(_bucket, _path, previous, entries, failures, uploads, _work,
+                            _token, *, apply, kind):
+            calls.append((entries, failures, uploads, apply, kind))
+            return previous
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(media, "build_one", side_effect=fake_build), \
+                patch.object(media, "publish_checkpoint", side_effect=fake_checkpoint):
+            self.assertEqual(media._publish_selected(
+                args, items, {"files": []}, "media/audio", "index-00.json", None), 0)
+        self.assertEqual([len(c[0]) for c in calls], [2, 1])
+        self.assertTrue(all(not c[1] for c in calls))
+        self.assertEqual([len(c[2]) for c in calls], [2, 1])
+        self.assertTrue(all(c[3] and c[4] == "media-stream-index" for c in calls))
+
+    def test_media_cli_exposes_bounded_parallelism_and_checkpoint_controls(self):
+        with patch.object(sys, "argv", ["pilot_media_stream.py", "--kind", "audio",
+                                        "--workers", "4", "--checkpoint-every", "10"]):
+            args = media.parse_args()
+        self.assertEqual((args.workers, args.checkpoint_every), (4, 10))
+        args.workers, args.checkpoint_every = 9, 10
+        with self.assertRaisesRegex(ValueError, "workers"):
+            media._validate_args(args)
+        args.workers, args.checkpoint_every = 1, 201
+        with self.assertRaisesRegex(ValueError, "checkpoint-every"):
+            media._validate_args(args)
+
 
 class ModernImageWorkflowTests(unittest.TestCase):
     def test_image_cli_defaults_to_avif(self):

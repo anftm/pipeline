@@ -90,6 +90,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
       - name: Convert one pinned new or changed still image as AVIF
         env:
@@ -129,6 +131,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - &automation-gate
         name: Validate automation and current main
         env:
@@ -240,12 +244,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     concurrency:
-      group: reader-sidecar
+      group: reader-sidecar-shard-${{ matrix.shard }}
       cancel-in-progress: false
       queue: max
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix).include }}
     steps:
@@ -253,6 +257,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
       - uses: actions/download-artifact@v8
         with:
@@ -278,7 +284,7 @@ jobs:
             [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 200 ]] || exit 1
           fi
           [[ "$SHARD" =~ ^[0-7]$ ]] || exit 1
-          args=(--extension "$EXTENSION" --limit "$LIMIT" --shard-count 8 --shard-index "$SHARD" --codec avif --apply --strict)
+          args=(--extension "$EXTENSION" --limit "$LIMIT" --shard-count 8 --shard-index "$SHARD" --codec avif --workers 4 --checkpoint-every 10 --apply --strict)
           if [[ "$RETRY_FAILURES" == 'true' ]]; then args+=(--retry-failures); fi
           if [[ "$BOOST_CANARY" == 'true' ]]; then args+=(--boost-canary); fi
           if [[ "${UPGRADE_PROFILES:-false}" == 'true' ]]; then args+=(--upgrade-profiles); fi
@@ -300,6 +306,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - run: pip install -r scripts/requirements.txt
       - *automation-gate
       - name: Merge v2 image indexes

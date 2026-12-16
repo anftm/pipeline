@@ -13,9 +13,11 @@ in to AVIF.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import time
 import urllib.request
@@ -74,6 +76,10 @@ def parse_args() -> argparse.Namespace:
                         help="fail the shard if any selected image fails")
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="concurrent source downloads/encodes inside one shard (1-8)")
+    parser.add_argument("--checkpoint-every", type=int, default=1,
+                        help="publish one index checkpoint per group of attempts (1-200)")
     return parser.parse_args()
 
 
@@ -449,6 +455,11 @@ def _validate_args(args):
         raise ValueError("limit and max-source-bytes must be non-negative")
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid shard")
+    workers, checkpoint_every = getattr(args, "workers", 1), getattr(args, "checkpoint_every", 1)
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("workers must be between 1 and 8")
+    if type(checkpoint_every) is not int or not 1 <= checkpoint_every <= 200:
+        raise ValueError("checkpoint-every must be between 1 and 200")
 
 
 def _load_plan_inputs(args):
@@ -521,28 +532,53 @@ def _build_item_entries(item, folder, token, bucket, **options):
 def _convert_selected(selected, args, token, index_name, previous):
     converted = failed = 0
     codec = getattr(args, "codec", "avif")
+    workers = getattr(args, "workers", 1)
+    checkpoint_every = getattr(args, "checkpoint_every", 1)
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
     options.update(codec=codec, allow_animated_first_frame=codec == 'avif')
     existing_avif = {e['key']: e.get('source_sha256') for e in previous['files'] if avif.is_avif_entry(e)}
     with tempfile.TemporaryDirectory(prefix="reader-image-v2-") as directory:
         work_root = Path(directory)
-        for number, item in enumerate(selected):
-            folder = work_root / str(number)
-            folder.mkdir()
-            entries, failures, files, success = _build_item_entries(item, folder, token, args.bucket, **options)
-            if success:
-                result = entries[0]
-                if (codec == 'avif' and result['key'] in existing_avif
-                        and result.get('source_sha256') == existing_avif[result['key']]):
-                    # The LFS fast path is not available for pinned Git blobs.
-                    # Confirmed equal bytes are not a reason to downgrade AVIF.
-                    continue
-                converted += 1
+        for start in range(0, len(selected), checkpoint_every):
+            chunk = list(enumerate(selected[start:start + checkpoint_every], start=start))
+
+            def build_pair(pair):
+                number, item = pair
+                folder = work_root / str(number)
+                folder.mkdir(parents=True, exist_ok=True)
+                return folder, _build_item_entries(item, folder, token, args.bucket, **options)
+
+            if workers > 1 and len(chunk) > 1:
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(workers, len(chunk))) as pool:
+                    built = list(pool.map(build_pair, chunk))
             else:
-                failed += 1
-            previous = publish_checkpoint(args.bucket, f'{IMAGE_ROOT}/{index_name}', previous,
-                                          entries, failures, files, folder, token,
-                                          apply=args.apply, kind='image-stream-index')
+                built = [build_pair(pair) for pair in chunk]
+            entries, failures, files = [], [], {}
+            for (number, _item), (folder, (row_entries, row_failures, row_files, success)) in zip(chunk, built):
+                if success:
+                    result = row_entries[0]
+                    if (codec == 'avif' and result['key'] in existing_avif
+                            and result.get('source_sha256') == existing_avif[result['key']]):
+                        # The LFS fast path is not available for pinned Git blobs.
+                        # Confirmed equal bytes are not a reason to downgrade AVIF.
+                        shutil.rmtree(folder, ignore_errors=True)
+                        continue
+                    converted += 1
+                    entries.extend(row_entries)
+                    files.update(row_files)
+                else:
+                    failed += 1
+                    failures.extend(row_failures)
+            if entries or failures:
+                checkpoint_work = work_root / f"checkpoint-{start}"
+                checkpoint_work.mkdir(parents=True, exist_ok=True)
+                previous = publish_checkpoint(args.bucket, f'{IMAGE_ROOT}/{index_name}', previous,
+                                              entries, failures, files, checkpoint_work, token,
+                                              apply=args.apply, kind='image-stream-index')
+                shutil.rmtree(checkpoint_work, ignore_errors=True)
+            for number, _item in chunk:
+                shutil.rmtree(work_root / str(number), ignore_errors=True)
         print(f'attempted={len(selected)} converted={converted} failures={failed} apply={args.apply}')
     return failed
 

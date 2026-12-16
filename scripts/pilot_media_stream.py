@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -52,6 +53,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--upgrade-profiles", action="store_true",
                         help="re-encode previously native or legacy media into the modern profile")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="concurrent source downloads/transcodes inside one shard (1-8)")
+    parser.add_argument("--checkpoint-every", type=int, default=1,
+                        help="publish one index checkpoint per group of attempts (1-200)")
     return parser.parse_args()
 
 
@@ -168,6 +173,11 @@ def build_one(item: dict, work: Path, bucket: str, *, boost_canary: bool = False
 def _validate_args(args: argparse.Namespace) -> None:
     if args.limit < 0 or args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid limit or shard")
+    workers, checkpoint_every = getattr(args, "workers", 1), getattr(args, "checkpoint_every", 1)
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("workers must be between 1 and 8")
+    if type(checkpoint_every) is not int or not 1 <= checkpoint_every <= 200:
+        raise ValueError("checkpoint-every must be between 1 and 200")
 
 
 def _shard_index(bucket: str, token: str | None, root: str, index_name: str,
@@ -210,6 +220,8 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
 def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: dict,
                       root: str, index_name: str, token: str | None) -> int:
     converted, failed = 0, 0
+    workers = getattr(args, "workers", 1)
+    checkpoint_every = getattr(args, "checkpoint_every", 1)
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
     if getattr(args, "upgrade_profiles", False):
         force_contract = modern_contract(args.kind)
@@ -218,23 +230,45 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
     with tempfile.TemporaryDirectory(prefix=f"reader-{args.kind}-") as directory:
         work = Path(directory)
         # A large or broken later source must not lose earlier successful work.
-        for index, item in enumerate(selected):
+        for start in range(0, len(selected), checkpoint_every):
+            chunk = list(enumerate(selected[start:start + checkpoint_every], start=start))
+
+            def build_item(pair, chunk=chunk):
+                index, item = pair
+                checkpoint_work = work / str(index)
+                checkpoint_work.mkdir(parents=True, exist_ok=True)
+                try:
+                    return checkpoint_work, item, build_one(item, checkpoint_work, args.bucket, **options), None
+                except Exception as error:
+                    return checkpoint_work, item, None, error
+
+            if workers > 1 and len(chunk) > 1:
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(workers, len(chunk))) as pool:
+                    built = list(pool.map(build_item, chunk))
+            else:
+                built = [build_item(pair) for pair in chunk]
             entries, failures, uploads = [], [], {}
-            checkpoint_work = work / str(index)
-            checkpoint_work.mkdir(parents=True, exist_ok=True)
-            try:
-                entry, uploads = build_one(item, checkpoint_work, args.bucket, **options)
-                entries.append(entry)
-                converted += 1
-            except Exception as error:
-                failures.append(source_failure(item, error))
-                failed += 1
-                print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}", flush=True)
-            previous = publish_checkpoint(args.bucket, f"{root}/{index_name}", previous,
-                                          entries, failures, uploads, checkpoint_work, token,
-                                          apply=args.apply, kind="media-stream-index")
-            print(f"checkpoint={root}/{index_name} converted={converted} failures={failed}", flush=True)
-            shutil.rmtree(checkpoint_work)
+            for checkpoint_work, item, result, error in built:
+                if error is None:
+                    entry, item_uploads = result
+                    entries.append(entry)
+                    uploads.update(item_uploads)
+                    converted += 1
+                else:
+                    failures.append(source_failure(item, error))
+                    failed += 1
+                    print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}", flush=True)
+            if entries or failures:
+                checkpoint_dir = work / f"checkpoint-{start}"
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                previous = publish_checkpoint(args.bucket, f"{root}/{index_name}", previous,
+                                              entries, failures, uploads, checkpoint_dir, token,
+                                              apply=args.apply, kind="media-stream-index")
+                print(f"checkpoint={root}/{index_name} converted={converted} failures={failed}", flush=True)
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            for index, _item in chunk:
+                shutil.rmtree(work / str(index), ignore_errors=True)
     return failed
 
 

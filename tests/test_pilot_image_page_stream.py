@@ -59,8 +59,10 @@ class ImageAssetStreamTests(unittest.TestCase):
         self.assertNotIn('rebuild', inputs)
         self.assertTrue(inputs['retry_failures'])
         self.assertEqual(inputs['shard']['options'], ['all', *map(str, range(8))])
-        for name in ('build', 'finalize'):
-            self.assertEqual(workflow['jobs'][name]['concurrency']['group'], 'reader-sidecar')
+        self.assertEqual(workflow['jobs']['build']['concurrency']['group'],
+                         'reader-sidecar-shard-${{ matrix.shard }}')
+        self.assertEqual(workflow['jobs']['build']['strategy']['max-parallel'], 8)
+        self.assertEqual(workflow['jobs']['finalize']['concurrency']['group'], 'reader-sidecar')
         commands = '\n'.join(step.get('run', '') for job in workflow['jobs'].values() for step in job['steps'])
         self.assertNotIn('reset_image_index.py', commands)
         self.assertIn('finalize_image_index.py --apply', commands)
@@ -74,6 +76,33 @@ class ImageAssetStreamTests(unittest.TestCase):
         result = subprocess.run(['bash', '-e', '-c', guard], env={'LIMIT': '1', 'APPLY': 'true', 'SHARD': '8'},
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_image_checkpoint_batches_and_parallel_workers(self):
+        items = [{"repo": "repo", "path": f"a{i}.jpg", "extension": "jpg",
+                  "revision": "rev", "bytes": 1} for i in range(3)]
+        args = SimpleNamespace(codec="avif", workers=2, checkpoint_every=2, apply=True,
+                               strict=True, bucket=stream.TARGET_BUCKET, boost_canary=False,
+                               upgrade_profiles=False)
+        calls = []
+        def fake_build(item, work, _token, _bucket, **_options):
+            work.mkdir(parents=True, exist_ok=True)
+            local = work / "document.avif"
+            local.write_bytes(b"x")
+            return ([{"key": f"repo\0{item['path']}", "source_sha256": "a" * 64}],
+                    [], {f"pages/image/jpg/{item['path']}/document.avif": str(local)}, True)
+        def fake_checkpoint(_bucket, _path, previous, entries, failures, files, _work,
+                            _token, *, apply, kind):
+            calls.append((entries, failures, files, apply, kind))
+            return previous
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(stream, "_build_item_entries", side_effect=fake_build), \
+                patch.object(stream, "publish_checkpoint", side_effect=fake_checkpoint):
+            self.assertEqual(stream._convert_selected(
+                items, args, None, "index-v2-00.json", {"files": []}), 0)
+        self.assertEqual([len(c[0]) for c in calls], [2, 1])
+        self.assertTrue(all(not c[1] for c in calls))
+        self.assertEqual([len(c[2]) for c in calls], [2, 1])
+        self.assertTrue(all(c[3] and c[4] == "image-stream-index" for c in calls))
 
     def test_index_read_errors_do_not_create_empty_baselines(self):
         with patch.object(stream, 'read_index', side_effect=PermissionError('denied')):

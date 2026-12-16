@@ -590,8 +590,10 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertEqual(inputs['limit']['default'], '1')
         self.assertFalse(inputs['apply']['default'])
         self.assertEqual(workflow['concurrency']['group'], 'reader-media')
-        for name in ('media', 'finalize'):
-            self.assertEqual(workflow['jobs'][name]['concurrency']['group'], 'reader-sidecar')
+        self.assertEqual(workflow['jobs']['media']['concurrency']['group'],
+                         'reader-sidecar-shard-${{ matrix.shard }}')
+        self.assertEqual(workflow['jobs']['media']['strategy']['max-parallel'], 8)
+        self.assertEqual(workflow['jobs']['finalize']['concurrency']['group'], 'reader-sidecar')
         command = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
         guard = command.split('args=(', 1)[0]
         for limit, apply, valid in [('0', 'false', True), ('1', 'true', True), ('3', 'true', True),

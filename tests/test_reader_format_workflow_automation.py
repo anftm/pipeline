@@ -402,7 +402,9 @@ gh() {
                 self.assertIn('cmp output/chm-profile-proof.json', recheck['run'])
                 self.assertIn('cmp output/search_data.json', recheck['run'])
                 self.assertEqual(recheck['if'], guard['if'])
-            self.assertEqual(build['concurrency']['group'], 'reader-sidecar')
+            expected_group = ('reader-sidecar-shard-${{ matrix.shard }}' if name in
+                              ('image-stream', 'media-stream') else 'reader-sidecar')
+            self.assertEqual(build['concurrency']['group'], expected_group)
             if 'finalize' in jobs:
                 self.assertFalse(any('guard-source' in step.get('run', '')
                                      for step in jobs['finalize']['steps']))
@@ -474,7 +476,10 @@ gh() {
                         marker in step.get('run', '') for marker in ('--apply', 'scripts/finalize_'))]
                     if not writes:
                         continue
-                    self.assertEqual(job['concurrency'], {'group': 'reader-sidecar',
+                    expected_group = ('reader-sidecar-shard-${{ matrix.shard }}'
+                                      if name in ('image-stream', 'media-stream') and
+                                      job_name in ('build', 'media') else 'reader-sidecar')
+                    self.assertEqual(job['concurrency'], {'group': expected_group,
                                                          'cancel-in-progress': False, 'queue': 'max'})
                     gate = next(i for i, step in enumerate(job['steps']) if step.get('name') == GATE)
                     self.assertLess(gate, min(writes))
