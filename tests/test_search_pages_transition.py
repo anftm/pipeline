@@ -191,7 +191,7 @@ class PagesTransitionTests(unittest.TestCase):
                     response.json.return_value = body
                 return response
 
-            with self.subTest(blocker=blocker, error=error):
+            with patch.object(subject.deploy, 'RUN_LIST_RETRY_SECONDS', 0), self.subTest(blocker=blocker, error=error):
                 self.session.get.side_effect = refuse
                 with self.assertRaisesRegex(ValueError, error):
                     subject.apply_once(self.s, session=self.session, api=self.api, hub=self.hub,

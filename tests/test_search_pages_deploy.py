@@ -89,13 +89,14 @@ class PagesDeployTests(unittest.TestCase):
         empty = {"workflow_runs": []}
         invalid = [empty, *({**empty, "total_count": count} for count in (None, False, 0.0, "0", -1, 1)),
                    {"workflow_runs": [run()], "total_count": 0}]
-        for body in invalid:
-            response.json.return_value = body
-            with self.subTest(body=body):
-                with self.assertRaisesRegex(ValueError, "incomplete"):
-                    pages.assert_idle(session)
-                with self.assertRaisesRegex(ValueError, "incomplete"):
-                    pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)
+        with patch.object(pages, 'RUN_LIST_RETRY_SECONDS', 0):
+            for body in invalid:
+                response.json.return_value = body
+                with self.subTest(body=body):
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        pages.assert_idle(session)
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        pages.inspect_runs(session, operation=OP, not_before=TIME, expected_sha=SHA)
 
     def test_different_main_or_any_active_deploy_stops_before_dispatch(self):
         session = idle_session()

@@ -7,6 +7,7 @@ A GitHub run result alone is not proof of the site's loaded generation.
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime
 
 try:
@@ -89,20 +90,33 @@ def matching_run(runs: list, *, operation: str, not_before: str, expected_sha: s
     return run
 
 
+RUN_LIST_ATTEMPTS = 5
+RUN_LIST_RETRY_SECONDS = 1.0
+
+
 def _complete_runs(session, **filters) -> list:
-    """Require one complete page; a partial run inventory is not evidence of absence."""
-    response = session.get(f"{BASE}/actions/workflows/{WORKFLOW}/runs",
-                           params={"per_page": 100, **filters}, timeout=20)
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, dict) or not isinstance(body.get("workflow_runs"), list):
-        raise TypeError("invalid Pages workflow runs response")
-    if "next" in getattr(response, "links", {}):
-        raise ValueError("Pages run list is paginated; narrow the inspection window")
-    runs = body["workflow_runs"]
-    if type(body.get("total_count")) is not int or body["total_count"] != len(runs):
-        raise ValueError("Pages run list is incomplete")
-    return runs
+    """Require one complete page; a partial run inventory is not evidence of absence.
+
+    GitHub's filtered run inventory can transiently report a matching total_count
+    with an empty or stale page around a run transition. Retry only while the
+    response remains structurally a single unpaginated page; accept it only when
+    total_count equals the exact returned rows.
+    """
+    for attempt in range(RUN_LIST_ATTEMPTS):
+        response = session.get(f"{BASE}/actions/workflows/{WORKFLOW}/runs",
+                               params={"per_page": 100, **filters}, timeout=20)
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("workflow_runs"), list):
+            raise TypeError("invalid Pages workflow runs response")
+        if "next" in getattr(response, "links", {}):
+            raise ValueError("Pages run list is paginated; narrow the inspection window")
+        runs = body["workflow_runs"]
+        if type(body.get("total_count")) is int and body["total_count"] == len(runs):
+            return runs
+        if attempt + 1 < RUN_LIST_ATTEMPTS:
+            time.sleep(RUN_LIST_RETRY_SECONDS)
+    raise ValueError("Pages run list is incomplete")
 
 
 def assert_idle(session) -> None:
