@@ -40,7 +40,9 @@ REV = re.compile(r'[0-9a-f]{40}\Z')
 SUPERSESSION_WORKFLOW_BLOBS = frozenset({'a62e59ff2ac2272df619f93d6be7444d4dd717dc',
                                        'cc069b7850abae7662c166b85c2b294cc5786e18',
                                        # Same deploy topology; only preparation's pinned esbuild invocation changed.
-                                       '48314066794d01036f1321a8906e72707e3f9bf8'})
+                                       '48314066794d01036f1321a8906e72707e3f9bf8',
+                                       # Same two-job deploy topology; preparation also runs the Reader refresh checks.
+                                       '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3'})
 
 
 def _pending(store, operation: str) -> tuple[tx.Current, dict]:
