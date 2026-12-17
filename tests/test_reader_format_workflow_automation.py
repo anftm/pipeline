@@ -217,6 +217,7 @@ gh() {
                     if 'plan_reader_stream_matrix.py' in step.get('run', ''))
         build = next(step for job in config['jobs'].values() for step in job.get('steps', [])
                      if 'pilot_epub_chapters.py' in step.get('run', ''))
+        self.assertEqual(config['jobs']['ebook-stream']['strategy']['max-parallel'], 8)
         self.assertIn('args+=(--profile-upgrade --shard-count 8)', plan['run'])
         self.assertIn('SHARD_COUNT=8', build['run'])
         self.assertNotIn('SHARD_COUNT=1', build['run'])
