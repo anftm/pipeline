@@ -85,6 +85,16 @@ def _validate_inputs(extension, generation, search_data, revisions, output,
     return search_data, revisions, output, web, budget, profile_proof
 
 
+def _inspection_scope(extension, web):
+    if web:
+        return 'web'
+    if extension == 'epub':
+        return 'epub'
+    if extension in {'mobi', 'azw3', 'fb2', 'chm'}:
+        return 'ebook'
+    return 'all'
+
+
 def _actionable_states(extension, web, budget, include_web_profile_upgrades, profile_upgrade=False):
     if profile_upgrade:
         return {'profile_outdated'}
@@ -199,8 +209,9 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
     source_revisions = backlog.search_generation._read_json_file(revisions)
     records = backlog.source_records(payload, source_revisions)
     details = {}
+    scope = _inspection_scope(extension, web)
     summary, _epub = backlog.inspect(hub=hub, api=api, fs=fs, client=client,
-                                     scope='all', details_out=details,
+                                     scope=scope, details_out=details,
                                      include_profile_upgrades=include_profile_upgrades,
                                      include_web_profile_upgrades=web and include_web_profile_upgrades,
                                      include_ebook_profile_upgrades=include_ebook_profile_upgrades)

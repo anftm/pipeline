@@ -114,6 +114,13 @@ class SourcesTests(unittest.TestCase):
                                revisions=self.revisions, output=self.output, hub=self.hub,
                                api=self.api, fs=Mock(), client=Mock(), **options)
 
+    def test_inspection_scope_limits_profile_selector_work(self):
+        self.assertEqual(subject._inspection_scope('epub', False), 'epub')
+        self.assertEqual(subject._inspection_scope('azw3', False), 'ebook')
+        self.assertEqual(subject._inspection_scope('chm', False), 'ebook')
+        self.assertEqual(subject._inspection_scope('html', True), 'web')
+        self.assertEqual(subject._inspection_scope('html', False), 'all')
+
     def test_missing_chm_route_is_blocked_before_worker_and_new_source_stays_selectable(self):
         orphan = self.add('orphan', 'chm', 'same', profile=chapters.CHM_PROFILE)
         original_route = self.routes.pop(orphan)
