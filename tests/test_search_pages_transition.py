@@ -116,6 +116,50 @@ class PagesTransitionTests(unittest.TestCase):
                                                      operation_id=OP,successor_revision='e'*40,successor_run_id=11)
         self.assertIsNotNone(subject.tx.load(self.s).record['pending'])
 
+    def test_successful_apply_survives_advanced_main_without_a_later_deploy(self):
+        current = self.prepare_pages()
+        subject.tx.claim_write(self.s, current, site='pages', operation='apply', operation_id=OP)
+        original = {'id': 10, 'head_sha': REV, 'head_branch': 'main', 'path': '.github/workflows/static.yml',
+                    'display_title': 'search-transition/' + OP, 'event': 'workflow_dispatch',
+                    'status': 'completed', 'conclusion': 'success', 'run_attempt': 1, 'created_at': TIME}
+        later = {'id': 11, 'head_sha': 'e' * 40, 'head_branch': 'main', 'path': '.github/workflows/static.yml',
+                 'display_title': 'Deploy static content to Pages', 'event': 'push',
+                 'status': 'completed', 'conclusion': 'failure', 'run_attempt': 1,
+                 'created_at': '2026-11-08T01:00:00Z'}
+
+        def get_response(url, *, timeout, params=None):
+            if url.endswith('/workflows/static.yml/runs') and (params or {}).get('created'):
+                response = Mock(links={})
+                response.json.return_value = {'total_count': 2, 'workflow_runs': [original, later]}
+                return response
+            return self.pages_get(url, timeout=timeout, params=params)
+
+        self.session.get.side_effect = get_response
+        with patch.object(subject.deploy, 'inspect_runs', return_value=original), \
+                patch.object(subject, '_main', return_value='e' * 40), \
+                patch.object(subject, '_deployment_evidence', return_value={}):
+            result = subject.recover_unchanged_apply(self.s, session=self.session, api=self.api, hub=self.hub,
+                                                     get=lambda *_: b'', operation_id=OP)
+            self.assertEqual(result['status'], 'candidate-loaded')
+            recovered = subject.tx.load(self.s)
+            self.assertEqual(recovered.record['state'], 'verified')
+            self.assertIsNone(recovered.record['pending'])
+            self.assertEqual(recovered.record['observed']['pages']['generation'], B)
+            self.session.post.assert_not_called()
+
+    def test_unchanged_apply_recovery_requires_advanced_main(self):
+        current = self.prepare_pages()
+        subject.tx.claim_write(self.s, current, site='pages', operation='apply', operation_id=OP)
+        original = {'id': 10, 'status': 'completed', 'conclusion': 'success',
+                    'path': '.github/workflows/static.yml', 'created_at': TIME}
+        with patch.object(subject.deploy, 'inspect_runs', return_value=original), \
+                patch.object(subject, '_main', return_value=REV), \
+                patch.object(subject, '_deployment_evidence', return_value={}):
+            with self.assertRaisesRegex(ValueError, 'not advanced'):
+                subject.recover_unchanged_apply(self.s, session=self.session, api=self.api, hub=self.hub,
+                                                get=lambda *_: b'', operation_id=OP)
+        self.assertIsNotNone(subject.tx.load(self.s).record['pending'])
+
     def test_prepare_and_dispatch_require_exact_durable_intent(self):
         current = self.prepare_pages()
         self.assertEqual(current.record['pending']['operation_id'], OP)
@@ -361,7 +405,7 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertEqual(flow['permissions'], {'contents': 'read'})
         self.assertEqual(flow['concurrency']['group'], 'daily-sync')
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['mode']['options'],
-                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'])
+                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'recover-unchanged-apply', 'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'])
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['known_writers_coordinated']['default'], 'false')
 
 

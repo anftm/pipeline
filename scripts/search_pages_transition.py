@@ -302,6 +302,74 @@ def _deployment_evidence(session, run: dict) -> dict:
             'workflow_blob': metadata['sha']}
 
 
+def _runs_without_later_deploy(session, original: dict) -> tuple[list, list]:
+    response = session.get(f'{deploy.BASE}/actions/workflows/{deploy.WORKFLOW}/runs',
+                           params={'per_page': 100, 'created': '>=' + original['created_at']}, timeout=20)
+    response.raise_for_status(); body = response.json()
+    if (not isinstance(body, dict) or not isinstance(body.get('workflow_runs'), list)
+            or type(body.get('total_count')) is not int or body['total_count'] != len(body['workflow_runs'])
+            or 'next' in getattr(response, 'links', {})):
+        raise ValueError('Pages run inventory after apply is incomplete')
+    runs = body['workflow_runs']
+    if not any(all(run.get(k) == original.get(k) for k in _SUPERSESSION_RUN_IDENTITY) for run in runs):
+        raise ValueError('original Pages apply is missing from the recent inventory')
+    later = [run for run in runs if run.get('id') != original['id']]
+    for run in later:
+        deploy.failed_before_deploy(session, run, expected_sha=run.get('head_sha'))
+    return runs, later
+
+
+def recover_unchanged_apply(store, *, session, api, hub, get, operation_id: str) -> dict:
+    """Accept a successful claimed Pages apply after main advanced without deploying.
+
+    The original exact apply run must have succeeded with reviewed deploy evidence;
+    every later workflow run must be a reviewed failure whose deploy job was skipped;
+    the current main push run must be among them, and live Pages must still serve the
+    exact candidate. No write is issued and the journal CAS occurs only after all
+    observations are repeated.
+    """
+    current, pending = _pending(store, operation_id)
+    if pending['operation'] != 'apply' or not pending.get('write_claim'):
+        raise ValueError('only a claimed Pages apply can be accepted after main advance')
+    original = deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                                   expected_sha=pending['expected_revision'])
+    if not original or original.get('status') != 'completed' or original.get('conclusion') != 'success':
+        raise ValueError('original exact Pages apply is not terminal success')
+    _deployment_evidence(session, original)
+    advanced = _main(session)
+    if advanced == pending['expected_revision']:
+        raise ValueError('Pages main has not advanced; use reconcile')
+    runs, later = _runs_without_later_deploy(session, original)
+    if not any(run.get('head_sha') == advanced and run.get('head_branch') == 'main'
+               and run.get('event') == 'push' and run.get('run_attempt') == 1 for run in later):
+        raise ValueError('current Pages main has no reviewed non-deploying push run')
+    parent = current.record['parent_pointer']['desired']
+    default_before = defaults.observe_pages(parent, session=session)
+    manifest = adoption.validate_generation(hub, current.record['candidate'])
+    actual = receipts.observe('pages', current.record['candidate'], manifest, get=get)
+    _space_loaded(current, api=api, hub=hub, get=get)
+    if _main(session) != advanced or store.read_pointer() != search_parent_bytes(current):
+        raise ValueError('Pages or desired pointer changed during advanced-main recovery')
+    deploy.assert_idle(session)
+    default_after = defaults.observe_pages(parent, session=session)
+    tx._check_default(default_before, site='pages', generation=parent)
+    tx._check_default(default_after, site='pages', generation=parent)
+    def projections(values):
+        return [{key: run.get(key) for key in _SUPERSESSION_RUN_IDENTITY} for run in values]
+
+    later_runs, later_again = _runs_without_later_deploy(session, original)
+    if (projections(later_runs) != projections(runs) or projections(later_again) != projections(later)
+            or deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                                   expected_sha=pending['expected_revision']) != original):
+        raise ValueError('Pages run evidence changed during advanced-main recovery')
+    result = tx.observe_site(store, current, site='pages',
+                             generation=current.record['candidate'], receipt=actual)
+    return {'kind': 'search-pages-advanced-main-observation', 'operation': operation_id,
+            'status': 'candidate-loaded', 'main_revision': advanced, 'run_id': original['id'],
+            'generation': current.record['candidate'], 'sequence': result.record['sequence'],
+            'journal_advanced': True, 'external_writers_verified': False}
+
+
 def _observe_supersession_parent(current, *, store, hub, get, session, api):
     parent = current.record['parent_pointer']['desired']
     default_before = defaults.observe_pages(parent, session=session)
@@ -430,7 +498,8 @@ def recover_failed_apply(store, *, session, hub, get, operation_id: str) -> dict
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=('prepare', 'rollback-prepare', 'apply', 'reconcile',
-                                                          'recover-failed-apply', 'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'))
+                                                          'recover-failed-apply', 'recover-unchanged-apply',
+                                                          'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'))
     parser.add_argument('--successor-revision', default='')
     parser.add_argument('--successor-run', type=int, default=0)
     parser.add_argument('--expected-revision', default='')
@@ -465,6 +534,9 @@ def main(argv=None) -> int:
                                           successor_run_id=args.successor_run, inspect_only=args.mode == 'inspect-superseded')
     elif args.mode == 'recover-failed-apply':
         result = recover_failed_apply(store, session=session, hub=hub, get=bounded_get, operation_id=args.operation)
+    elif args.mode == 'recover-unchanged-apply':
+        result = recover_unchanged_apply(store, session=session, api=api, hub=hub, get=bounded_get,
+                                         operation_id=args.operation)
     else:
         result = reconcile(store, session=session, api=api, hub=hub, get=bounded_get, operation_id=args.operation)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
