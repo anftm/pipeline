@@ -232,7 +232,7 @@ jobs:
           fi
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
           if [[ "$PROFILE_UPGRADE" == 'true' ]]; then
-            args+=(--profile-upgrade --shard-count 1)
+            args+=(--profile-upgrade --shard-count 8)
           fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/ebook-matrix.json)" >> "$GITHUB_OUTPUT"
@@ -430,7 +430,7 @@ jobs:
     timeout-minutes: 360
     # Protect shard checkpoints and processing roots from a sidecar handoff.
     concurrency:
-      group: reader-sidecar
+      group: reader-sidecar-shard-${{ matrix.shard }}
       cancel-in-progress: false
       queue: max
     strategy:
@@ -486,7 +486,6 @@ jobs:
           if [[ "$PROFILE_UPGRADE" != 'true' && "$LIMIT" =~ ^[1-3]$ ]]; then LIMIT_OK=1; fi
           [[ "$LIMIT_OK" == 1 && "$MAX_SOURCE_BYTES" =~ ^[0-9]+$ && "$WORKERS" =~ ^[1-4]$ && "$SHARD" =~ ^[0-7]$ ]] || exit 1
           SHARD_COUNT=8
-          if [[ "$PROFILE_UPGRADE" == 'true' ]]; then SHARD_COUNT=1; fi
           args=(--extension "$EXTENSION" --limit "$LIMIT"
                 --max-source-bytes "$MAX_SOURCE_BYTES" --workers "$WORKERS"
                 --shard-count "$SHARD_COUNT" --shard-index "$SHARD" --apply --strict)

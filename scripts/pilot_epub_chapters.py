@@ -824,7 +824,7 @@ def _verify_prior_chm_profiles(previous, profile_keys, extension):
 def _chm_profile_keys(args, extension, previous):
     if args.chm_profile_proof is None:
         return {}
-    if (extension not in {'chm', 'epub', 'mobi', 'azw3', 'fb2'} or args.shard_count != 1
+    if (extension not in {'chm', 'epub', 'mobi', 'azw3', 'fb2'} or args.shard_count not in (1, 8)
             or not args.apply or not args.strict or args.retry_failures or args.failed_only):
         raise ValueError('profile proof requires a strict, non-retry profile apply')
     proof = json.loads(args.chm_profile_proof.read_text(encoding='utf-8'))
@@ -832,6 +832,9 @@ def _chm_profile_keys(args, extension, previous):
     if not isinstance(profile_keys, dict) or any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
                                                 for sha in profile_keys.values()):
         raise ValueError('invalid CHM profile proof')
+    if args.shard_count > 1:
+        profile_keys = {key: digest for key, digest in profile_keys.items()
+                        if shard_for(key, args.shard_count) == args.shard_index}
     _verify_prior_chm_profiles(previous, profile_keys, extension)
     return profile_keys
 

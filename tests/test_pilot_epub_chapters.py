@@ -139,6 +139,25 @@ class ChmChapterPilotTests(unittest.TestCase):
             pilot_epub_chapters._bind_profile_sources(
                 [{**item, "source_sha256": "b" * 64}], {key: digest})
 
+    def test_profile_proof_is_partitioned_by_worker_shard(self):
+        import tempfile
+        keys = [f"VoiceOfML/Test\0book{number}.epub" for number in range(24)]
+        digest = "a" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            proof = Path(temporary) / "proof.json"
+            proof.write_text(json.dumps({"profile_keys": {key: digest for key in keys}}))
+            args = SimpleNamespace(chm_profile_proof=proof, shard_count=8, shard_index=2,
+                                   apply=True, strict=True, retry_failures=False, failed_only=False)
+            previous = {"files": [{"key": key, "profile": pilot_epub_chapters.LEGACY_EBOOK_PROFILE,
+                                   "source_sha256": digest} for key in keys]}
+            result = pilot_epub_chapters._chm_profile_keys(args, "epub", previous)
+            expected = {key for key in keys if pilot_epub_chapters.shard_for(key, 8) == 2}
+            self.assertEqual(set(result), expected)
+            self.assertTrue(result)
+            args.shard_count = 2
+            with self.assertRaisesRegex(ValueError, "profile proof requires"):
+                pilot_epub_chapters._chm_profile_keys(args, "epub", previous)
+
     def test_download_build_source_accepts_pinned_digest_with_unknown_size(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as temporary:

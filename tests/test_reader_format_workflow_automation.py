@@ -217,9 +217,10 @@ gh() {
                     if 'plan_reader_stream_matrix.py' in step.get('run', ''))
         build = next(step for job in config['jobs'].values() for step in job.get('steps', [])
                      if 'pilot_epub_chapters.py' in step.get('run', ''))
-        self.assertIn('args+=(--profile-upgrade --shard-count 1)', plan['run'])
-        self.assertIn('if [[ "$PROFILE_UPGRADE" == \'true\' ]]; then SHARD_COUNT=1; fi', build['run'])
-        for profile, limit, expected in ((False, '3', '8'), (True, '200', '1')):
+        self.assertIn('args+=(--profile-upgrade --shard-count 8)', plan['run'])
+        self.assertIn('SHARD_COUNT=8', build['run'])
+        self.assertNotIn('SHARD_COUNT=1', build['run'])
+        for profile, limit, expected in ((False, '3', '8'), (True, '200', '8')):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
                 stub = 'python() { printf "%s\\n" "$@"; };\n'
                 result = subprocess.run(
@@ -435,7 +436,7 @@ gh() {
                 self.assertIn('cmp output/search_data.json', recheck['run'])
                 self.assertEqual(recheck['if'], guard['if'])
             expected_group = ('reader-sidecar-shard-${{ matrix.shard }}' if name in
-                              ('image-stream', 'media-stream') else 'reader-sidecar')
+                              ('image-stream', 'media-stream', 'ebook-stream') else 'reader-sidecar')
             self.assertEqual(build['concurrency']['group'], expected_group)
             if 'finalize' in jobs:
                 self.assertFalse(any('guard-source' in step.get('run', '')
@@ -509,8 +510,8 @@ gh() {
                     if not writes:
                         continue
                     expected_group = ('reader-sidecar-shard-${{ matrix.shard }}'
-                                      if name in ('image-stream', 'media-stream') and
-                                      job_name in ('build', 'media') else 'reader-sidecar')
+                                      if name in ('image-stream', 'media-stream', 'ebook-stream') and
+                                      job_name in ('build', 'media', 'ebook-stream') else 'reader-sidecar')
                     self.assertEqual(job['concurrency'], {'group': expected_group,
                                                          'cancel-in-progress': False, 'queue': 'max'})
                     gate = next(i for i, step in enumerate(job['steps']) if step.get('name') == GATE)
