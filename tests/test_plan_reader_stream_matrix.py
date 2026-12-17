@@ -408,7 +408,9 @@ class LibraryRebuildPreviewTests(unittest.TestCase):
         self.assertEqual(jobs['plan']['permissions'], {'contents': 'read'})
         for name in ('ebook-stream', 'finalize'):
             self.assertIn("inputs.scope == '' &&", jobs[name]['if'])
-            self.assertEqual(jobs[name]['concurrency']['group'], 'reader-sidecar')
+        self.assertEqual(jobs['ebook-stream']['concurrency']['group'],
+                         'reader-sidecar-shard-${{ matrix.shard }}')
+        self.assertEqual(jobs['finalize']['concurrency']['group'], 'reader-sidecar')
         gate = next(x['run'] for x in jobs['plan']['steps'] if x.get('name') == 'Validate automation and current main')
         env = dict(os.environ, SCOPE=self.repo, AUTOMATION_ID='', DEFER_UNIFY='false', FINALIZE_ONLY='false',
                    APPLY='false', EXTENSION='all', EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='anftm/pipeline',
