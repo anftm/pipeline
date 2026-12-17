@@ -16,6 +16,7 @@ on:
           - recover-failed-apply
           - recover-unchanged-apply
           - abandon-unclaimed
+          - recover-unclaimed-rollback
           - recover-superseded
           - inspect-superseded
       successor_revision:
@@ -97,7 +98,7 @@ jobs:
               [[ "$OPERATION" =~ ^[0-9a-f]{32}$ && "$SUCCESSOR_REVISION" =~ ^[0-9a-f]{40}$ && "$SUCCESSOR_RUN" =~ ^[1-9][0-9]*$ && -z "$EXPECTED_REVISION" ]]
               python -B scripts/search_pages_transition.py --mode "$MODE" --operation "$OPERATION" --successor-revision "$SUCCESSOR_REVISION" --successor-run "$SUCCESSOR_RUN"
               ;;
-            apply|reconcile|recover-failed-apply|recover-unchanged-apply|abandon-unclaimed)
+            apply|reconcile|recover-failed-apply|recover-unchanged-apply|abandon-unclaimed|recover-unclaimed-rollback)
               [[ "$OPERATION" =~ ^[0-9a-f]{32}$ && -z "$EXPECTED_REVISION" ]]
               python -B scripts/search_pages_transition.py --mode "$MODE" --operation "$OPERATION"
               ;;

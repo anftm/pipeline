@@ -258,6 +258,39 @@ class PagesTransitionTests(unittest.TestCase):
             subject.abandon_unclaimed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
                                             get=lambda *_: b'', operation_id=OP)
 
+    def test_unclaimed_rollback_whose_main_advanced_is_recovered_from_live_parent(self):
+        store = MemoryStore()
+        current = subject.tx.begin(store, parent_pointer=store.pointer, candidate=B,
+                                   source_revisions_sha256=C, pages_receipt=receipt('pages', A),
+                                   space_receipt=receipt('space', A),
+                                   pages_default=default_receipt('pages', A),
+                                   space_default=default_receipt('space', A), transition='2' * 32)
+        current = subject.tx.start_site(store, current, site='pages', operation_id='4' * 32,
+                                        expected_revision=REV, created_at=TIME)
+        current = subject.tx.observe_site(store, current, site='pages', generation=B,
+                                          receipt=receipt('pages', B))
+        subject.tx.start_site(store, current, site='pages', operation_id=OP,
+                              expected_revision=REV, created_at=TIME, rollback=True)
+        successor = {'id': 77, 'head_sha': 'e' * 40, 'head_branch': 'main', 'event': 'push',
+                     'run_attempt': 1, 'path': '.github/workflows/static.yml', 'status': 'completed',
+                     'conclusion': 'success', 'created_at': '2026-11-08T01:00:00Z'}
+        with patch.object(subject, '_main', return_value='e' * 40), \
+                patch.object(subject.deploy, 'assert_idle'), \
+                patch.object(subject.deploy, 'inspect_runs', return_value=None), \
+                patch.object(subject.deploy, '_complete_runs', return_value=[successor]), \
+                patch.object(subject, '_deployment_evidence', return_value={'job_id': 1}), \
+                patch.object(subject.deploy, 'dispatch') as send:
+            result = subject.recover_unclaimed_rollback(
+                store, session=self.session, api=self.api, hub=self.hub, get=lambda *_: b'',
+                operation_id=OP)
+        self.assertEqual(result['kind'], 'search-pages-unclaimed-rollback-recovery')
+        self.assertEqual(result['main_revision'], 'e' * 40)
+        recovered = subject.tx.load(store)
+        self.assertEqual(recovered.record['state'], 'rolling-back')
+        self.assertIsNone(recovered.record['pending'])
+        self.assertEqual(recovered.record['observed']['pages']['generation'], A)
+        send.assert_not_called()
+
     def test_lost_dispatch_is_not_replayed_when_run_is_not_yet_visible(self):
         self.prepare_pages()
         with patch.object(subject.deploy, 'inspect_runs', return_value=None), \
@@ -405,7 +438,7 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertEqual(flow['permissions'], {'contents': 'read'})
         self.assertEqual(flow['concurrency']['group'], 'daily-sync')
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['mode']['options'],
-                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'recover-unchanged-apply', 'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'])
+                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'recover-unchanged-apply', 'abandon-unclaimed', 'recover-unclaimed-rollback', 'recover-superseded', 'inspect-superseded'])
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['known_writers_coordinated']['default'], 'false')
 
 

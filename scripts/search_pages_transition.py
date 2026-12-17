@@ -191,6 +191,71 @@ def reconcile(store, *, session, api, hub, get, operation_id: str) -> dict:
             'journal_advanced': True, 'external_writers_verified': False}
 
 
+def _current_push_deploy(session, *, main: str, since: str) -> dict:
+    runs = deploy._complete_runs(session, status='completed', event='push',
+                                 created='>=' + since)
+    matches = [run for run in runs
+               if run.get('head_sha') == main and run.get('head_branch') == 'main'
+               and run.get('event') == 'push' and run.get('run_attempt') == 1
+               and run.get('path', '').split('@', 1)[0] == '.github/workflows/static.yml'
+               and run.get('status') == 'completed' and run.get('conclusion') == 'success'
+               and deploy._timestamp(run.get('created_at')) >= deploy._timestamp(since)]
+    if len(matches) != 1:
+        raise ValueError('current Pages main needs one exact successful push deployment')
+    return matches[0]
+
+
+def recover_unclaimed_rollback(store, *, session, api, hub, get, operation_id: str) -> dict:
+    """Record an already-loaded parent after an unclaimed rollback intent went stale.
+
+    A later successful reviewed push deployment of the current main replaced the
+    pending rollback without using its operation ID. Accept that state only after
+    proving the intent was never claimed or dispatched, the current main's unique
+    push deploy succeeded, Space still carries the candidate, and live Pages
+    serves the exact parent twice.
+    """
+    current, pending = _pending(store, operation_id)
+    if pending['operation'] != 'rollback' or pending.get('write_claim', 'missing') is not None:
+        raise ValueError('only an unclaimed Pages rollback can be recovered')
+    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                           expected_sha=pending['expected_revision']) is not None:
+        raise ValueError('Pages rollback run exists; reconcile instead')
+    main = _main(session)
+    if main == pending['expected_revision']:
+        raise ValueError('Pages main has not advanced; use apply or reconcile')
+    deploy.assert_idle(session)
+    run = _current_push_deploy(session, main=main, since=pending['created_at'])
+    _deployment_evidence(session, run)
+    parent = current.record['parent_pointer']['desired']
+    default_before = defaults.observe_pages(parent, session=session)
+    manifest = adoption.validate_generation(hub, parent)
+    receipts.observe('pages', parent, manifest, get=get)
+    _space_loaded(current, api=api, hub=hub, get=get)
+    if _main(session) != main or store.read_pointer() != search_parent_bytes(current):
+        raise ValueError('Pages or desired pointer changed during rollback recovery')
+    deploy.assert_idle(session)
+    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                           expected_sha=pending['expected_revision']) is not None:
+        raise ValueError('Pages rollback run appeared during recovery')
+    second_run = _current_push_deploy(session, main=main, since=pending['created_at'])
+    if second_run.get('id') != run.get('id'):
+        raise ValueError('Pages push deployment changed during rollback recovery')
+    actual = receipts.observe('pages', parent, manifest, get=get)
+    default_after = defaults.observe_pages(parent, session=session)
+    tx._check_default(default_before, site='pages', generation=parent)
+    tx._check_default(default_after, site='pages', generation=parent)
+    if _main(session) != main or store.read_pointer() != search_parent_bytes(current):
+        raise ValueError('Pages or desired pointer changed during rollback acceptance')
+    active = tx.load(store)
+    if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
+        raise ValueError('journal changed during rollback recovery')
+    result = tx.observe_site(store, current, site='pages', generation=parent, receipt=actual)
+    return {'kind': 'search-pages-unclaimed-rollback-recovery', 'operation': operation_id,
+            'status': 'parent-loaded', 'main_revision': main, 'run_id': run['id'],
+            'generation': parent, 'sequence': result.record['sequence'],
+            'journal_advanced': True, 'external_writers_verified': False}
+
+
 def abandon_unclaimed_apply(store, *, session, api, hub, get, operation_id: str) -> dict:
     """Close a stale, never-claimed Pages intent after exact parent observations."""
     current, pending = _pending(store, operation_id)
@@ -499,7 +564,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=('prepare', 'rollback-prepare', 'apply', 'reconcile',
                                                           'recover-failed-apply', 'recover-unchanged-apply',
-                                                          'abandon-unclaimed', 'recover-superseded', 'inspect-superseded'))
+                                                          'abandon-unclaimed', 'recover-unclaimed-rollback',
+                                                          'recover-superseded', 'inspect-superseded'))
     parser.add_argument('--successor-revision', default='')
     parser.add_argument('--successor-run', type=int, default=0)
     parser.add_argument('--expected-revision', default='')
@@ -528,6 +594,9 @@ def main(argv=None) -> int:
         result = apply_once(store, session=session, api=api, hub=hub, get=bounded_get, operation_id=args.operation)
     elif args.mode == 'abandon-unclaimed':
         result = abandon_unclaimed_apply(store, session=session, api=api, hub=hub, get=bounded_get, operation_id=args.operation)
+    elif args.mode == 'recover-unclaimed-rollback':
+        result = recover_unclaimed_rollback(store, session=session, api=api, hub=hub, get=bounded_get,
+                                            operation_id=args.operation)
     elif args.mode in {'recover-superseded', 'inspect-superseded'}:
         result = recover_superseded_apply(store, session=session, api=api, hub=hub, get=bounded_get,
                                           operation_id=args.operation, successor_revision=args.successor_revision,
