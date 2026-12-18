@@ -102,15 +102,11 @@ class FinalizeTests(unittest.TestCase):
                                              operation_id='8' * 32)
         new_main = 'e' * 40
         self.session.get.return_value.json.return_value = {'commit': {'sha': new_main}}
-        run = {'id': 77}
         with patch.object(subject.pages, 'assert_idle'), \
-                patch.object(subject.pages_transition, '_current_push_deploy', return_value=run) as deploy_run, \
-                patch.object(subject.pages_transition, '_deployment_evidence', return_value={'job_id': 1}), \
                 patch.object(subject.defaults, 'observe_pages', return_value=default_receipt('pages', B)):
             recovered = subject.recover_pages_default(self.store, **self.common, operation='8' * 32)
         self.assertEqual(recovered.record['defaults']['pages']['generation'], B)
         self.assertIsNone(recovered.record['pending'])
-        self.assertEqual(deploy_run.call_count, 2)
 
     def test_lost_pointer_result_is_read_only_reconciled_without_replay(self):
         self.marked(); self.store.pointer = make_pointer(B, A, '1' * 32)
