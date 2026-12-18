@@ -16,6 +16,7 @@ on:
           - pages-default-prepare
           - pages-default-apply
           - pages-default-reconcile
+          - recover-pages-default
           - finish
           - rollback-finish
           - abort-unpublished
@@ -83,7 +84,7 @@ jobs:
             space-default|pages-default-prepare)
               [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && -z "$OPERATION" ]]
               args+=(--expected-revision "$EXPECTED_REVISION") ;;
-            pages-default-apply|pages-default-reconcile)
+            pages-default-apply|pages-default-reconcile|recover-pages-default)
               [[ "$OPERATION" =~ ^[0-9a-f]{32}$ && -z "$EXPECTED_REVISION" ]]
               args+=(--operation "$OPERATION") ;;
             *) exit 1 ;;

@@ -86,6 +86,32 @@ class FinalizeTests(unittest.TestCase):
         self.assertEqual(current.record['state'], 'pointer-observed'); self.assertEqual(self.store.pointer_writes, 1)
         self.assertEqual(self.store.pointer, make_pointer(B, A, '1' * 32))
 
+    def test_claimed_pages_default_recovers_after_main_advances(self):
+        current = self.pointer_observed()
+        with patch.object(subject.space, 'runtime'), patch.object(subject.defaults, 'observe_space', return_value=default_receipt('space', B)):
+            current = subject.observe_space_default(self.store, **self.common, expected_revision=REV,
+                                                    operation=OP, created_at=TIME)
+        self.session.get.return_value.json.return_value = {'commit': {'sha': REV}}
+        with patch.object(subject.pages, 'assert_idle'), \
+                patch.object(subject.defaults, 'observe_pages',
+                             side_effect=[default_receipt('pages', A), default_receipt('pages', A),
+                                          default_receipt('pages', B), default_receipt('pages', B)]):
+            current = subject.start_pages_default(self.store, session=self.session, expected_revision=REV,
+                                                  operation='8' * 32, created_at=TIME)
+            current = subject.tx.claim_write(self.store, current, site='pages', operation='set-default',
+                                             operation_id='8' * 32)
+        new_main = 'e' * 40
+        self.session.get.return_value.json.return_value = {'commit': {'sha': new_main}}
+        run = {'id': 77}
+        with patch.object(subject.pages, 'assert_idle'), \
+                patch.object(subject.pages_transition, '_current_push_deploy', return_value=run) as deploy_run, \
+                patch.object(subject.pages_transition, '_deployment_evidence', return_value={'job_id': 1}), \
+                patch.object(subject.defaults, 'observe_pages', return_value=default_receipt('pages', B)):
+            recovered = subject.recover_pages_default(self.store, **self.common, operation='8' * 32)
+        self.assertEqual(recovered.record['defaults']['pages']['generation'], B)
+        self.assertIsNone(recovered.record['pending'])
+        self.assertEqual(deploy_run.call_count, 2)
+
     def test_lost_pointer_result_is_read_only_reconciled_without_replay(self):
         self.marked(); self.store.pointer = make_pointer(B, A, '1' * 32)
         current = subject.reconcile_pointer(self.store, **self.common)

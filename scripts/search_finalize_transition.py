@@ -18,6 +18,7 @@ try:
     from . import search_consumer_receipts as consumers
     from . import search_default_receipts as defaults
     from . import search_pages_deploy as pages
+    from . import search_pages_transition as pages_transition
     from . import search_space_deploy as space
     from . import search_transition as tx
     from .reader_bucket_store import HubBucketStore
@@ -30,6 +31,7 @@ except ImportError:
     import search_consumer_receipts as consumers
     import search_default_receipts as defaults
     import search_pages_deploy as pages
+    import search_pages_transition as pages_transition
     import search_space_deploy as space
     import search_transition as tx
     from reader_bucket_store import HubBucketStore
@@ -171,6 +173,47 @@ def reconcile_pages_default(store, *, session, api, hub, get, revision, operatio
     return tx.observe_default(store, current, site='pages', receipt=receipt)
 
 
+def recover_pages_default(store, *, session, api, hub, get, revision, operation: str) -> tx.Current:
+    """Observe a consumed Pages default write after main advanced before reconcile.
+
+    The variable PATCH was already confirmed and claimed; this records only a
+    fresh candidate default observation after proving the new main has one exact
+    successful push deployment and both consumers and Space remain on candidate.
+    No remote write is issued and the journal CAS occurs last.
+    """
+    current = _current(store, 'pointer-observed'); pending = current.record['pending']
+    if (not isinstance(pending, dict) or pending.get('site') != 'pages'
+            or pending.get('operation') != 'set-default' or pending.get('operation_id') != operation
+            or not isinstance(pending.get('write_claim'), str)):
+        raise ValueError('no claimed exact Pages default update intent')
+    response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
+    main = response.json().get('commit', {}).get('sha')
+    if not isinstance(main, str) or not pages.SHA.fullmatch(main):
+        raise ValueError('Pages main revision is unavailable')
+    if main == pending['expected_revision']:
+        raise ValueError('Pages main has not advanced; use reconcile')
+    pages.assert_idle(session)
+    run = pages_transition._current_push_deploy(session, main=main, since=pending['created_at'])
+    pages_transition._deployment_evidence(session, run)
+    candidate = current.record['candidate']
+    before = defaults.observe_pages(candidate, session=session)
+    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    after = defaults.observe_pages(candidate, session=session)
+    tx._check_default(before, site='pages', generation=candidate)
+    tx._check_default(after, site='pages', generation=candidate)
+    response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
+    if response.json().get('commit', {}).get('sha') != main:
+        raise ValueError('Pages main changed during default recovery')
+    pages.assert_idle(session)
+    second = pages_transition._current_push_deploy(session, main=main, since=pending['created_at'])
+    if second.get('id') != run.get('id'):
+        raise ValueError('Pages push deployment changed during default recovery')
+    active = tx.load(store)
+    if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
+        raise ValueError('journal changed during default recovery')
+    return tx.observe_default(store, current, site='pages', receipt=after)
+
+
 def finish(store, *, session, api, hub, get, revision) -> tx.Current:
     current = _current(store, 'pointer-observed')
     first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
@@ -222,7 +265,8 @@ def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=('mark', 'publish', 'reconcile-pointer', 'space-default',
                                                           'pages-default-prepare', 'pages-default-apply',
-                                                          'pages-default-reconcile', 'finish', 'rollback-finish',
+                                                          'pages-default-reconcile', 'recover-pages-default',
+                                                          'finish', 'rollback-finish',
                                                           'abort-unpublished', 'abort-prepared'))
     parser.add_argument('--expected-revision', default=''); parser.add_argument('--operation', default='')
     parser.add_argument('--prepared-head', default='')
@@ -274,6 +318,8 @@ def _dispatch(args, store, common, *, session, api, hub, now):
         return None, op
     if args.mode == 'pages-default-reconcile':
         return reconcile_pages_default(store, **common, operation=op), op
+    if args.mode == 'recover-pages-default':
+        return recover_pages_default(store, **common, operation=op), op
     if args.mode in {'rollback-finish', 'abort-prepared'}:
         return finish_rollback(store, session=session, api=api, hub=hub, get=bounded_get,
                                prepared_head=args.prepared_head or None), op
