@@ -21,6 +21,7 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -650,7 +651,10 @@ def _build_kindle_bundle(source, pinned_digest, work, bundle, kindle_unpacker):
     except ImportError:
         import reader_kindle_native
     chapter_source, native = reader_kindle_native.convert(source, work, kindle_unpacker)
-    manifest = build_bundle(chapter_source, bundle, preserve_toc_targets=True, verified_toc=native)
+    try:
+        manifest = build_bundle(chapter_source, bundle, preserve_toc_targets=True, verified_toc=native)
+    except ET.ParseError as error:
+        raise ValueError('native Kindle EPUB XML is malformed') from error
     reader_kindle_native.verify_bundle(native, bundle, manifest)
     return manifest, reader_kindle_native.CANDIDATE_PROFILE
 

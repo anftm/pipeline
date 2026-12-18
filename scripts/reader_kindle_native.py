@@ -19,17 +19,20 @@ except ImportError:
 
 def _navigation(archive):
     names = set(archive.namelist())
-    container = epub._parse_package_xml(archive.read('META-INF/container.xml'))
-    package, = (node.get('full-path') for node in container.iter() if epub._local_name(node) == 'rootfile')
-    root = epub._parse_package_xml(archive.read(package))
-    items = {n.get('id'): n.attrib for n in root.iter() if epub._local_name(n) == 'item'}
-    spine = next(n for n in root.iter() if epub._local_name(n) == 'spine')
-    base = posixpath.dirname(package)
-    docs = {epub._zip_path(base, items[n.get('idref')]['href']) for n in spine if epub._local_name(n) == 'itemref'}
-    ncx = items.get(spine.get('toc'))
-    if not ncx:
-        raise ValueError('native NCX unavailable; cannot certify this alternate conversion')
-    entries = epub._toc_entries(archive, package, {ncx['id']: ncx}, names, docs, ncx['id'])
+    try:
+        container = epub._parse_package_xml(archive.read('META-INF/container.xml'))
+        package, = (node.get('full-path') for node in container.iter() if epub._local_name(node) == 'rootfile')
+        root = epub._parse_package_xml(archive.read(package))
+        items = {n.get('id'): n.attrib for n in root.iter() if epub._local_name(n) == 'item'}
+        spine = next(n for n in root.iter() if epub._local_name(n) == 'spine')
+        base = posixpath.dirname(package)
+        docs = {epub._zip_path(base, items[n.get('idref')]['href']) for n in spine if epub._local_name(n) == 'itemref'}
+        ncx = items.get(spine.get('toc'))
+        if not ncx:
+            raise ValueError('native NCX unavailable; cannot certify this alternate conversion')
+        entries = epub._toc_entries(archive, package, {ncx['id']: ncx}, names, docs, ncx['id'])
+    except epub.ET.ParseError as error:
+        raise ValueError('native Kindle navigation XML is malformed') from error
     if not entries:
         raise ValueError('native NCX empty or unreadable')
     return entries, docs
@@ -80,7 +83,14 @@ def verify_output(source_entries, target, *, exact_paths=False):
                 raise ValueError('native destination lacks a provable XHTML anchor')
             if path not in anchors:
                 contents = archive.read(path).decode('utf-8')
-                anchors[path] = _document_anchors(epub.sanitize_xml_document(contents))
+                try:
+                    anchors[path] = _document_anchors(epub.sanitize_xml_document(contents))
+                except epub.ET.ParseError as error:
+                    raise ValueError('native destination XHTML is malformed') from error
+                except RuntimeError as error:
+                    if str(error) != 'EPUB XML content is malformed':
+                        raise
+                    raise ValueError('native destination XHTML is malformed') from error
             if fragment and anchors[path][fragment] != 1:
                 raise ValueError('native destination missing or ambiguous after cleanup')
             # Calibre elides some NCX fragments in the first split document.
@@ -97,23 +107,26 @@ def verify_output(source_entries, target, *, exact_paths=False):
 
 
 def _opf_navigation(package):
-    root = epub._parse_package_xml(package.read_bytes())
-    items = {n.get('id'): n.attrib for n in root.iter() if epub._local_name(n) == 'item'}
-    spine = next(n for n in root.iter() if epub._local_name(n) == 'spine')
-    ncx = items.get(spine.get('toc'))
-    if not ncx:
-        raise ValueError('native NCX unavailable')
-    # Use the same local-target resolver as packaged EPUB; read only this OPF's
-    # designated NCX. All path arguments remain relative to the unpacked root.
-    name = epub._zip_path('', ncx['href'])
-    docs = {epub._zip_path('', items[n.get('idref')]['href']) for n in spine if epub._local_name(n) == 'itemref'}
-    class Navigation:
-        @staticmethod
-        def read(path):
-            if path != name:
-                raise ValueError('unexpected native NCX member')
-            return (package.parent / name).read_bytes()
-    rows = epub._toc_entries(Navigation(), package.name, {ncx['id']: ncx}, {name}, docs, ncx['id'])
+    try:
+        root = epub._parse_package_xml(package.read_bytes())
+        items = {n.get('id'): n.attrib for n in root.iter() if epub._local_name(n) == 'item'}
+        spine = next(n for n in root.iter() if epub._local_name(n) == 'spine')
+        ncx = items.get(spine.get('toc'))
+        if not ncx:
+            raise ValueError('native NCX unavailable')
+        # Use the same local-target resolver as packaged EPUB; read only this OPF's
+        # designated NCX. All path arguments remain relative to the unpacked root.
+        name = epub._zip_path('', ncx['href'])
+        docs = {epub._zip_path('', items[n.get('idref')]['href']) for n in spine if epub._local_name(n) == 'itemref'}
+        class Navigation:
+            @staticmethod
+            def read(path):
+                if path != name:
+                    raise ValueError('unexpected native NCX member')
+                return (package.parent / name).read_bytes()
+        rows = epub._toc_entries(Navigation(), package.name, {ncx['id']: ncx}, {name}, docs, ncx['id'])
+    except epub.ET.ParseError as error:
+        raise ValueError('native Kindle navigation XML is malformed') from error
     if not rows:
         raise ValueError('native NCX empty or unreadable')
     # KindleUnpack is run externally at an explicitly selected revision. Do
@@ -131,12 +144,20 @@ def _opf_navigation(package):
     return rows
 
 
+def _run_native(command, message):
+    try:
+        subprocess.run(command, check=True, timeout=600,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(message) from error
+
+
 def convert(source, work, unpacker):
     """Try an isolated experiment; no fallback may masquerade as native output."""
     unpacker = Path(unpacker).resolve(strict=True)
     unpacked = work/'native-kindle'
-    subprocess.run([sys.executable, str(unpacker), str(source.resolve()), str(unpacked.resolve())],
-                   check=True, timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _run_native([sys.executable, str(unpacker), str(source.resolve()), str(unpacked.resolve())],
+                'native Kindle unpacker failed')
     kf8_candidates = list((unpacked/'mobi8').glob('*.epub'))
     if len(kf8_candidates) > 1:
         raise ValueError('multiple preferred Kindle packages')
@@ -150,9 +171,8 @@ def convert(source, work, unpacker):
         raise ValueError('missing preferred Kindle variant')
     native = _opf_navigation(package)
     target = work/'native-kindle.epub'
-    subprocess.run(['ebook-convert', str(package), str(target), '--epub-version', '2', '--no-default-epub-cover',
-                    '--flow-size', '0'], check=True, timeout=600,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _run_native(['ebook-convert', str(package), str(target), '--epub-version', '2', '--no-default-epub-cover',
+                 '--flow-size', '0'], 'native Kindle conversion failed')
     return target, verify_output(native, target)
 
 
@@ -168,6 +188,9 @@ def verify_bundle(native, bundle, manifest):
             raise ValueError('candidate chapter bundle mapped native target to another document')
         path = chapter['path']
         if path not in anchors:
-            anchors[path] = _document_anchors((bundle/path).read_text(encoding='utf-8'))
+            try:
+                anchors[path] = _document_anchors((bundle/path).read_text(encoding='utf-8'))
+            except epub.ET.ParseError as error:
+                raise ValueError('candidate chapter bundle is not well-formed XHTML') from error
         if row['fragment'] and anchors[path][row['fragment']] != 1:
             raise ValueError('candidate chapter bundle lost native destination')

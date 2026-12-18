@@ -1,13 +1,15 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 import zipfile
 
 from scripts import epub_chapters, reader_kindle_native as native
 
 
 class KindleNativeNavigationTests(unittest.TestCase):
-    def fixture(self, path, *, flatten=False, duplicate=False, empty=False):
+    def fixture(self, path, *, flatten=False, duplicate=False, empty=False, malformed=False):
         with zipfile.ZipFile(path, 'w') as z:
             z.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="p.opf"/></rootfiles></container>')
             z.writestr('p.opf', '<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="n" href="toc.ncx" media-type="application/x-dtbncx+xml"/></manifest><spine toc="n"><itemref idref="a"/></spine></package>')
@@ -15,8 +17,10 @@ class KindleNativeNavigationTests(unittest.TestCase):
             child = '<navPoint><navLabel><text>Same title</text></navLabel><content src="a.xhtml' + ('' if empty else '#B') + '"/></navPoint>'
             tree = row + '</navPoint>' + child if flatten else row + child + '</navPoint>'
             z.writestr('toc.ncx', '<ncx><navMap>' + tree + '</navMap></ncx>')
-            z.writestr('a.xhtml', '<html><body><h1 id="A">Part</h1><p id="B">Same title</p>' +
+            chapter = ('<html><body><h1 id="A">Part</h1><p id="B">Same title</p>' +
                        ('<a name="B"/>' if duplicate else '') + '</body></html>')
+            z.writestr('a.xhtml', '<html><body><p id="A">Part<p id="B">Same title</body></html>'
+                       if malformed else chapter)
 
     def test_exact_output_and_bundle_keep_source_order_depth_and_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -70,3 +74,65 @@ class KindleNativeNavigationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'provable XHTML anchor'):
                 native.verify_output(source, f)
             self.assertEqual(native.verify_output(source, f, exact_paths=True), source)
+
+    def test_malformed_destination_xhtml_is_a_candidate_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/'source.epub'; self.fixture(source)
+            with zipfile.ZipFile(source) as z:
+                rows, _ = native._navigation(z)
+            broken = root/'broken.epub'; self.fixture(broken, malformed=True)
+            with self.assertRaisesRegex(ValueError, 'destination XHTML is malformed'):
+                native.verify_output(rows, broken)
+
+    def test_malformed_navigation_xml_is_a_candidate_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken = Path(directory)/'broken.epub'; self.fixture(broken)
+            with zipfile.ZipFile(broken) as source:
+                entries = {name: source.read(name) for name in source.namelist()}
+            with zipfile.ZipFile(broken, 'w') as target:
+                for name, content in entries.items():
+                    target.writestr(name, '<container><rootfiles>' if name == 'META-INF/container.xml' else content)
+            with zipfile.ZipFile(broken) as archive, self.assertRaisesRegex(
+                    ValueError, 'navigation XML is malformed'):
+                native._navigation(archive)
+
+    def test_unpacker_and_converter_failures_are_candidate_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); source = root/'source.mobi'; source.write_bytes(b'x')
+            unpacker = root/'kindleunpack.py'; unpacker.write_text('')
+            work = root/'work'; work.mkdir()
+            with mock.patch.object(native.subprocess, 'run',
+                                   side_effect=subprocess.CalledProcessError(1, ['x'])):
+                with self.assertRaisesRegex(ValueError, 'unpacker failed'):
+                    native.convert(source, work, unpacker)
+            def fake_run(command, **kwargs):
+                if command[0] == native.sys.executable:
+                    package = Path(command[-1])/'mobi7'; package.mkdir(parents=True)
+                    (package/'content.opf').write_text(
+                        '<package><manifest><item id="a" href="a.xhtml"/>'
+                        '<item id="n" href="toc.ncx"/></manifest>'
+                        '<spine toc="n"><itemref idref="a"/></spine></package>')
+                    (package/'toc.ncx').write_text(
+                        '<ncx><navMap><navPoint><navLabel><text>Part</text></navLabel>'
+                        '<content src="a.xhtml#A"/></navPoint></navMap></ncx>')
+                    (package/'a.xhtml').write_text(
+                        '<html><body><h1 id="A">Part</h1></body></html>')
+                    return
+                raise subprocess.CalledProcessError(1, command)
+            work2 = root/'work2'; work2.mkdir()
+            with mock.patch.object(native.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaisesRegex(ValueError, 'conversion failed'):
+                    native.convert(source, work2, unpacker)
+
+    def test_malformed_bundle_xhtml_is_a_candidate_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); source = root/'source.epub'; self.fixture(source)
+            with zipfile.ZipFile(source) as z:
+                rows, _ = native._navigation(z)
+            bundle = root/'bundle'
+            manifest = epub_chapters.build_bundle(source, bundle, preserve_toc_targets=True)
+            chapter = bundle / manifest['chapters'][0]['path']
+            chapter.write_text('<html><body><p>broken')
+            with self.assertRaisesRegex(ValueError, 'not well-formed XHTML'):
+                native.verify_bundle(rows, bundle, manifest)
