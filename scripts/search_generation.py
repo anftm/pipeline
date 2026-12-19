@@ -108,7 +108,7 @@ def build_generation(source: Path, tree: Path, browser: Path, revisions: Path, o
         (directory / "folder_tree.json.gz").write_bytes(tree_gz)
         (directory / "folder_browser.json.gz").write_bytes(browser_gz)
         adapter.write_initial_payloads(directory, records)
-        adapter.write_sidebar_payloads(directory, records, browser_value)
+        adapter.write_sidebar_payloads(directory, records, browser_value, tree_value)
     fields = sync_to_space.search_fields(records)
     digest = sync_to_space.search_fields_digest(fields)
     sync_to_space.write_word_index(space / "search_words.bin.gz", records, digest)
