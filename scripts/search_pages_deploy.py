@@ -26,7 +26,9 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 RECOVERY_WORKFLOW_BLOBS = frozenset({'3e13f0e4c9ca38d4019151cf07becc756d8da1f0'})
 PREPARE_RECOVERY_WORKFLOW_BLOBS = frozenset({'cc069b7850abae7662c166b85c2b294cc5786e18',
                                               # Same two-job topology with the reviewed Reader refresh preparation.
-                                              '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3'})
+                                              '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3',
+                                              # Same topology; only pinned Node and pypdf patch versions changed.
+                                              '7156a0cdfc7fd6267c5e260251f29edc7f4b4897'})
 
 
 def _operation(value: str) -> str:
