@@ -189,6 +189,18 @@ class KindleNativeNavigationTests(unittest.TestCase):
             repair.assert_called_once_with(package/'content.opf')
             self.assertEqual(run.call_args_list[-1][0][0][0], 'ebook-convert')
 
+    def test_guide_repair_rewrites_package_control_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)/'content.opf'
+            package.write_bytes(
+                b'<package><metadata><title>bad\x1abytes</title></metadata>'
+                b'<manifest/><spine/></package>')
+            native._repair_package_guide(package)
+            raw = package.read_bytes()
+            self.assertNotIn(b'\x1a', raw)
+            root = native.epub._parse_package_xml(raw)
+            self.assertEqual(root.tag, 'package')
+
     def test_native_command_error_keeps_last_output_line(self):
         error = subprocess.CalledProcessError(1, ['x'], output=b'first line\nlast reason\n')
         with mock.patch.object(native.subprocess, 'run', side_effect=error):

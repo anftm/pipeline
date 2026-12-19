@@ -181,10 +181,10 @@ def _run_native(command, message):
 
 
 def _repair_package_guide(package: Path) -> None:
-    """Drop malformed guide references that break calibre's OPF reader."""
+    """Drop malformed guide references and control bytes that break calibre."""
     raw = package.read_bytes()
     root = epub._parse_package_xml(raw)
-    changed = False
+    changed = any(byte < 32 and byte not in (9, 10, 13) for byte in raw)
     for guide in [node for node in root.iter() if epub._local_name(node) == 'guide']:
         for reference in list(guide):
             if epub._local_name(reference) != 'reference':
