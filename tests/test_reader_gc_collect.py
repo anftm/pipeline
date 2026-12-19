@@ -830,6 +830,29 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertEqual(result['confirmed_deleted_bytes'], 12)
         self.assertTrue(result['deleted_bytes_complete'])
 
+    def test_resuming_partial_plan_accepts_already_missing_retired_processing_target(self):
+        store = Store()
+        sidecar = {'v': 1, 'f': {}}
+        catalog, generation = reader_lifecycle.catalog_generation(sidecar)
+        store.put(ASSETS, collector.CATALOG, catalog)
+        record = 'reader-index/processing/released.json'
+        store.put(ASSETS, record, {'kind': 'reader-processing-roots', 'status': 'released',
+            'generation': generation, 'operation': 'upload',
+            'resources': [{'bucket': ASSETS, 'root': 'documents/text/txt/orphan'}]})
+        reference = graph.ReferenceGraph(store)
+        scanned = reference.build()
+        plan = collector.collect(store, Mock(), reference, scanned, {}, apply=False)
+        self.assertIn(record, [t['path'] for t in plan['targets']])
+        store.delete(ASSETS, [record])
+        reference = graph.ReferenceGraph(store)
+        scanned = reference.build()
+        self.assertTrue(scanned['graph_complete'], scanned['blockers'])
+        with patch.object(store, 'delete') as delete:
+            result = collector.collect(store, Mock(), reference, scanned, {}, apply=True, resume=plan)
+        self.assertEqual(result['confirmed_deleted_objects'], 1)
+        self.assertTrue(result['applied'])
+        delete.assert_not_called()
+
     def test_all_format_successful_processing_handoffs_retire_but_failed_and_open_stay(self):
         store = Store()
         sidecar = {'v': 1, 'f': {}}

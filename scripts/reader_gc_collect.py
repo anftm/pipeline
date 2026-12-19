@@ -711,7 +711,12 @@ def _delete_targets(store, fence, reference_graph, selected, snapshots, state, r
         barrier()
         existing_records = {(entry['bucket'], tuple(entry['paths'])): entry for entry in result['batches']}
         def delete_batch(batch):
-            _validate_deletion_batch(reference_graph, bucket, batch, snapshots)
+            # Only surviving objects can be deleted. A resumed plan may still
+            # name a retired processing handoff that is already absent; that
+            # missing record is bookkeeping evidence, not a new unmanaged target.
+            present = [path for path in batch if path in reference_graph.files[bucket]]
+            if present:
+                _validate_deletion_batch(reference_graph, bucket, present, snapshots)
             with lock:
                 if time.monotonic() - last_barrier[0] >= 60:
                     barrier()
@@ -719,7 +724,6 @@ def _delete_targets(store, fence, reference_graph, selected, snapshots, state, r
                 # Re-listing and a fresh complete graph prove which objects
                 # survived a partial delete. No historical success hides a
                 # recreated object or bypasses a new reference.
-                present = [path for path in batch if path in reference_graph.files[bucket]]
                 if record is None:
                     record = {"bucket": bucket, "paths": batch, "status": "submitted"}
                     result['batches'].append(record)
