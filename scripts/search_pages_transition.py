@@ -42,7 +42,9 @@ SUPERSESSION_WORKFLOW_BLOBS = frozenset({'a62e59ff2ac2272df619f93d6be7444d4dd717
                                        # Same deploy topology; only preparation's pinned esbuild invocation changed.
                                        '48314066794d01036f1321a8906e72707e3f9bf8',
                                        # Same two-job deploy topology; preparation also runs the Reader refresh checks.
-                                       '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3'})
+                                       '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3',
+                                       # Same two-job deploy topology; only pinned Node and pypdf patch versions changed.
+                                       '7156a0cdfc7fd6267c5e260251f29edc7f4b4897'})
 
 
 def _pending(store, operation: str) -> tuple[tx.Current, dict]:
