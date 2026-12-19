@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,27 @@ from scripts import reader_gc_maintenance as maintenance
 
 
 class MaintenanceTests(unittest.TestCase):
+    def test_archive_journal_skips_rewrite_when_exact_history_exists(self):
+        raw = b'{"kind":"fixture"}'
+        digest = hashlib.sha256(raw).hexdigest()
+        target = maintenance.DURABLE_HISTORY_PREFIX + digest + '.json'
+        class Store:
+            def __init__(self):
+                self.puts = []
+                self.digests = []
+            def digest(self, bucket, path, *, expected_bytes=None):
+                self.digests.append((bucket, path, expected_bytes))
+                return digest
+            def put_bytes(self, *args):
+                self.puts.append(args)
+            def read_bytes(self, *args):
+                raise AssertionError('existing archive must not be read back')
+        store = Store()
+        maintenance.archive_journal(store, raw)
+        self.assertEqual(store.puts, [])
+        self.assertEqual(store.digests,
+                         [('vomebook/reader-assets-v2', target, len(raw))])
+
     def test_cli_maintenance_always_preserves_queued_runs(self):
         tree = ast.parse(Path(maintenance.__file__).read_text(encoding='utf-8'))
         entry = next(node for node in tree.body if isinstance(node, ast.If)

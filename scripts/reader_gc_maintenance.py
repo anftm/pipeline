@@ -218,7 +218,17 @@ def archive_journal(store, raw):
     Content-addressed snapshots retain failures even after recovery succeeds or
     Actions artifacts expire, and never pin obsolete document content.
     """
-    target = DURABLE_HISTORY_PREFIX + hashlib.sha256(raw).hexdigest() + '.json'
+    digest = hashlib.sha256(raw).hexdigest()
+    target = DURABLE_HISTORY_PREFIX + digest + '.json'
+    verify = getattr(store, 'digest', None)
+    if callable(verify):
+        try:
+            if verify('vomebook/reader-assets-v2', target, expected_bytes=len(raw)) == digest:
+                print(f"maintenance history already archived: {target}", flush=True)
+                return
+        except FileNotFoundError:
+            pass
+    print(f"maintenance history archive write: {target}", flush=True)
     store.put_bytes('vomebook/reader-assets-v2', target, raw)
     if store.read_bytes('vomebook/reader-assets-v2', target) != raw:
         raise RuntimeError('maintenance history readback mismatch')
@@ -236,6 +246,7 @@ def journal(path, state):
         # evidence must not silently replace the last recoverable journal.
         if 'restored' in state or state.get('restore_attempt_errors'):
             archive_journal(store, raw)
+        print(f"maintenance journal write: {DURABLE_JOURNAL}", flush=True)
         store.put_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL, raw)
         if store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL) != raw:
             raise RuntimeError('maintenance journal readback mismatch')
@@ -264,10 +275,12 @@ def recover(path):
     store = durable_store()
     if not store:
         return
+    print("maintenance recover: reading durable journal", flush=True)
     try:
         raw = store.read_bytes('vomebook/reader-assets-v2', DURABLE_JOURNAL)
     except FileNotFoundError:
         return
+    print("maintenance recover: durable journal loaded", flush=True)
     state = json.loads(raw)
     if (state.get('kind') != 'reader-maintenance-journal' or state.get('version') != 1
             or not isinstance(state.get('repositories'), dict)):

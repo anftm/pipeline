@@ -28,6 +28,10 @@ on:
         description: Exact JSON for page-plan (paths) or page-apply (plan_run, plan_sha256, external_writers_stopped)
         type: string
         default: ''
+      scheduled_policy:
+        description: Run the daily 24h scheduled retention policy now, exactly like the cron event
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,12 +83,22 @@ jobs:
           RESUME_RUN: ${{ inputs.resume_run || '' }}
           EVENT_NAME: ${{ github.event_name }}
           SCHEDULED_APPLY_ENABLED: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
+          SCHEDULED_POLICY: ${{ inputs.scheduled_policy || 'false' }}
+          READER_GC_AUTOMATION_ENABLED: ${{ vars.READER_GC_AUTOMATION_ENABLED }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || exit 1
           if [[ "$SCOPE" == obsolete-pdf-references || "$SCOPE" == obsolete-pdf-handoff ]]; then [[ "$EVENT_NAME" == workflow_dispatch ]]; fi
           if [[ "$EVENT_NAME" == schedule ]]; then
             args=(run --scheduled --journal output/maintenance/journal.json)
             if [[ "$SCHEDULED_APPLY_ENABLED" == true ]]; then args+=(--scheduled-apply); fi
+            python -u scripts/reader_gc_maintenance.py "${args[@]}"
+            exit 0
+          fi
+          if [[ "${SCHEDULED_POLICY:-false}" == true ]]; then
+            [[ "$EVENT_NAME" == workflow_dispatch && "${READER_GC_AUTOMATION_ENABLED:-}" == true ]]
+            [[ "$LIMIT" == 0 && "$SCOPE" == retired-assets && -z "$RESUME_RUN" ]]
+            args=(run --scheduled --journal output/maintenance/journal.json)
+            if [[ "$SCHEDULED_APPLY_ENABLED" == true && "$PLAN_ONLY" != true ]]; then args+=(--scheduled-apply); fi
             python -u scripts/reader_gc_maintenance.py "${args[@]}"
             exit 0
           fi
