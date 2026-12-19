@@ -1,5 +1,7 @@
 name: Temporary cancelled audio profile reconciliation
 on:
+  push:
+    branches: [tmp-audio-profile-reconcile-20261219]
   workflow_dispatch:
     inputs:
       apply:
