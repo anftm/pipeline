@@ -45,6 +45,7 @@ class FinalizeTests(unittest.TestCase):
         self.assertIn('rollback-finish', flow['on']['workflow_dispatch']['inputs']['mode']['options'])
         self.assertIn('abort-unpublished', flow['on']['workflow_dispatch']['inputs']['mode']['options'])
         self.assertIn('abort-prepared', flow['on']['workflow_dispatch']['inputs']['mode']['options'])
+        self.assertIn('repin-pages-default', flow['on']['workflow_dispatch']['inputs']['mode']['options'])
 
     def test_abort_prepared_cli_rejects_missing_coordination_and_unrelated_arguments(self):
         from contextlib import redirect_stderr
@@ -277,6 +278,54 @@ class FinalizeTests(unittest.TestCase):
         self.pointer_observed()
         with self.assertRaisesRegex(ValueError, 'no exact'):
             subject.set_pages_default(self.store, **self.common, operation='8' * 32)
+        self.session.patch.assert_not_called()
+
+    def pages_default_intent(self):
+        self.pointer_observed()
+        with patch.object(subject.space, 'runtime'), \
+                patch.object(subject.defaults, 'observe_space', return_value=default_receipt('space', B)):
+            current = subject.observe_space_default(self.store, **self.common, expected_revision=REV,
+                                                     operation=OP, created_at=TIME)
+        self.assertEqual(current.record['defaults']['space']['generation'], B)
+        self.session.get.return_value.json.return_value = {'commit': {'sha': REV}}
+        with patch.object(subject.pages, 'assert_idle'), \
+                patch.object(subject.defaults, 'observe_pages', return_value=default_receipt('pages', A)):
+            intent = subject.start_pages_default(self.store, session=self.session, expected_revision=REV,
+                                                  operation='8' * 32, created_at=TIME)
+        self.assertEqual(intent.record['pending']['operation_id'], '8' * 32)
+        return intent
+
+    def test_unclaimed_pages_default_intent_repins_to_new_main_without_write(self):
+        current = self.pages_default_intent()
+        new_main = 'e' * 40
+        self.session.get.return_value.json.return_value = {'commit': {'sha': new_main}}
+        with patch.object(subject.pages, 'assert_idle'), \
+                patch.object(subject.defaults, 'observe_pages', return_value=default_receipt('pages', A)):
+            repinned = subject.repin_pages_default(self.store, **self.common, operation='8' * 32,
+                                                   expected_revision=new_main)
+        self.assertEqual(repinned.record['state'], 'pointer-observed')
+        self.assertEqual(repinned.record['pending']['expected_revision'], new_main)
+        self.assertEqual(repinned.record['pending']['operation_id'], '8' * 32)
+        self.assertIsNone(repinned.record['pending']['write_claim'])
+        self.assertEqual(repinned.record['defaults'], current.record['defaults'])
+        self.assertEqual(repinned.record['observed'], current.record['observed'])
+        self.assertEqual(repinned.record['sequence'], current.record['sequence'] + 1)
+        self.session.patch.assert_not_called()
+
+    def test_repin_rejects_claims_or_mismatched_main(self):
+        current = self.pages_default_intent()
+        self.session.get.return_value.json.return_value = {'commit': {'sha': REV}}
+        with patch.object(subject.pages, 'assert_idle'), self.assertRaisesRegex(ValueError, 'differs'):
+            subject.repin_pages_default(self.store, **self.common, operation='8' * 32, expected_revision='e' * 40)
+        self.assertEqual(subject.tx.load(self.store), current)
+        with self.assertRaisesRegex(ValueError, 'already targets'):
+            subject.repin_pages_default(self.store, **self.common, operation='8' * 32, expected_revision=REV)
+        claimed = subject.tx.claim_write(self.store, current, site='pages', operation='set-default',
+                                         operation_id='8' * 32)
+        self.session.get.return_value.json.return_value = {'commit': {'sha': 'e' * 40}}
+        with self.assertRaisesRegex(ValueError, 'unclaimed'):
+            subject.repin_pages_default(self.store, **self.common, operation='8' * 32, expected_revision='e' * 40)
+        self.assertEqual(subject.tx.load(self.store), claimed)
         self.session.patch.assert_not_called()
 
 

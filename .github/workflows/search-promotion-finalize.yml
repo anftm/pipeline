@@ -17,6 +17,7 @@ on:
           - pages-default-apply
           - pages-default-reconcile
           - recover-pages-default
+          - repin-pages-default
           - finish
           - rollback-finish
           - abort-unpublished
@@ -87,6 +88,9 @@ jobs:
             pages-default-apply|pages-default-reconcile|recover-pages-default)
               [[ "$OPERATION" =~ ^[0-9a-f]{32}$ && -z "$EXPECTED_REVISION" ]]
               args+=(--operation "$OPERATION") ;;
+            repin-pages-default)
+              [[ "$OPERATION" =~ ^[0-9a-f]{32}$ && "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+              args+=(--operation "$OPERATION" --expected-revision "$EXPECTED_REVISION") ;;
             *) exit 1 ;;
           esac
           python -B scripts/search_finalize_transition.py "${args[@]}"

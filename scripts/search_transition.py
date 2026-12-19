@@ -363,6 +363,17 @@ def validate_advance(previous: dict, value: dict, *, prior_digest: str) -> None:
         raise ValueError("transition immutable fields changed")
     old_pending, new_pending = previous["pending"], value["pending"]
     if old_pending is not None and new_pending is not None:
+        if (old_pending.get("site") == "pages" and old_pending.get("operation") == "set-default"
+                and old_pending.get("write_claim", "missing") is None
+                and new_pending.get("write_claim", "missing") is None):
+            if (old_pending["expected_revision"] == new_pending["expected_revision"]
+                    or value["state"] != previous["state"]
+                    or value["observed"] != previous["observed"]
+                    or value["defaults"] != previous["defaults"]
+                    or {k: v for k, v in old_pending.items() if k != "expected_revision"}
+                       != {k: v for k, v in new_pending.items() if k != "expected_revision"}):
+                raise ValueError("invalid unclaimed default intent retarget")
+            return
         _validate_write_claim(previous, value, old_pending, new_pending)
     elif new_pending is not None:
         _validate_site_intent(previous, value, new_pending)
@@ -874,6 +885,30 @@ def observe_default(store: TransitionStore, current: Current, *, site: str, rece
     digest = _store_receipt(store, current.record["transition"], receipt)
     defaults = {**current.record["defaults"], site: _observed(candidate, digest)}
     return _commit(store, _next(current, defaults=defaults, pending=None), current)
+
+
+def retarget_default(store: TransitionStore, current: Current, *, expected_revision: str) -> Current:
+    """Re-pin a never-claimed default intent after the bound site revision advanced.
+
+    A missing write claim proves this protocol never attempted the one PATCH:
+    claim_write commits before any remote mutation. Consumers, defaults and the
+    published pointer must stay unchanged; only the bound revision is replaced.
+    """
+    pending = current.record["pending"]
+    if (current.record["state"] != "pointer-observed" or not isinstance(pending, dict)
+            or pending.get("site") != "pages" or pending.get("operation") != "set-default"
+            or pending.get("write_claim", "missing") is not None):
+        raise ValueError("no unclaimed Pages default intent")
+    if not isinstance(expected_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_revision):
+        raise ValueError("invalid default site revision")
+    if expected_revision == pending["expected_revision"]:
+        raise ValueError("default intent already targets this site revision")
+    intended = make_pointer(current.record["candidate"], current.record["parent_pointer"]["desired"],
+                            current.record["transition"])
+    if store.read_pointer() != intended:
+        raise ValueError("actual pointer changed before default intent retarget")
+    repinned = {**pending, "expected_revision": expected_revision}
+    return _commit(store, _next(current, pending=repinned), current)
 
 
 def finish(store: TransitionStore, current: Current, *, pages_receipt: bytes, space_receipt: bytes,

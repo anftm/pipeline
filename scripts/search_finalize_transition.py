@@ -209,6 +209,42 @@ def recover_pages_default(store, *, session, api, hub, get, revision, operation:
     return tx.observe_default(store, current, site='pages', receipt=after)
 
 
+def repin_pages_default(store, *, session, api, hub, get, revision, operation: str, expected_revision: str) -> tx.Current:
+    """Re-pin an unclaimed Pages default intent after Pages main advanced.
+
+    No remote write is issued: an absent claim proves the variable PATCH was
+    never attempted. Both consumers, Space and the live Pages default must
+    still match the transition before the journal CAS changes the bound SHA.
+    """
+    current = _current(store, 'pointer-observed'); pending = current.record['pending']
+    if (not isinstance(pending, dict) or pending.get('site') != 'pages'
+            or pending.get('operation') != 'set-default' or pending.get('operation_id') != operation
+            or pending.get('write_claim', 'missing') is not None):
+        raise ValueError('no unclaimed exact Pages default intent')
+    if not isinstance(expected_revision, str) or not pages.SHA.fullmatch(expected_revision):
+        raise ValueError('Pages main revision is unavailable')
+    if expected_revision == pending['expected_revision']:
+        raise ValueError('Pages default intent already targets this revision')
+    response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
+    if response.json().get('commit', {}).get('sha') != expected_revision:
+        raise ValueError('Pages main differs from repin revision')
+    pages.assert_idle(session)
+    parent = current.record['parent_pointer']['desired']
+    before = defaults.observe_pages(parent, session=session)
+    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    after = defaults.observe_pages(parent, session=session)
+    tx._check_default(before, site='pages', generation=parent)
+    tx._check_default(after, site='pages', generation=parent)
+    response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
+    if response.json().get('commit', {}).get('sha') != expected_revision:
+        raise ValueError('Pages main changed during default repin')
+    pages.assert_idle(session)
+    active = tx.load(store)
+    if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
+        raise ValueError('journal changed during default repin')
+    return tx.retarget_default(store, current, expected_revision=expected_revision)
+
+
 def finish(store, *, session, api, hub, get, revision) -> tx.Current:
     current = _current(store, 'pointer-observed')
     first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
@@ -261,6 +297,7 @@ def _parser():
     parser.add_argument('--mode', required=True, choices=('mark', 'publish', 'reconcile-pointer', 'space-default',
                                                           'pages-default-prepare', 'pages-default-apply',
                                                           'pages-default-reconcile', 'recover-pages-default',
+                                                          'repin-pages-default',
                                                           'finish', 'rollback-finish',
                                                           'abort-unpublished', 'abort-prepared'))
     parser.add_argument('--expected-revision', default=''); parser.add_argument('--operation', default='')
@@ -315,6 +352,8 @@ def _dispatch(args, store, common, *, session, api, hub, now):
         return reconcile_pages_default(store, **common, operation=op), op
     if args.mode == 'recover-pages-default':
         return recover_pages_default(store, **common, operation=op), op
+    if args.mode == 'repin-pages-default':
+        return repin_pages_default(store, **common, operation=op, expected_revision=args.expected_revision), op
     if args.mode in {'rollback-finish', 'abort-prepared'}:
         return finish_rollback(store, session=session, api=api, hub=hub, get=bounded_get,
                                prepared_head=args.prepared_head or None), op
