@@ -446,7 +446,7 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
     else:
         expected_digest = snapshot_digest(store, ASSETS, CATALOG)
     targets = retired_snapshots(catalog)
-    reference_graph = graph.ReferenceGraph(store)
+    reference_graph = graph.ReferenceGraph(store, verify_collection_pins=True)
     scanned = reference_graph.build()
     if not scanned['graph_complete']:
         raise RuntimeError('reference graph is incomplete; snapshot deletion is blocked')
@@ -779,6 +779,11 @@ def _reject_bootstrap_report(report, reference_graph):
     if ('verified_bootstrap_pins' in report
             or getattr(reference_graph, 'bootstrap_pins', None) is not None):
         raise RuntimeError('bootstrap pin verification reports cannot authorize collection')
+    pins = getattr(reference_graph, 'collection_pins', None)
+    if pins is not None:
+        verified = report.get('verified_collection_pins')
+        if not isinstance(verified, list) or sorted(pins) != sorted(verified):
+            raise RuntimeError('raw staging pin verification did not cover every observed pin')
 
 
 def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, limit=0,
@@ -944,7 +949,8 @@ def _scan_collection_graph(store, fence, args, report, catalog, consumers, ident
         _write_supersession_audit(store, run, report['processing_supersessions'], catalog)
     reference_graph = graph.ReferenceGraph(store, progress=progress, processing_supersessions=supersessions,
         generation_grace_days=graph.KEEP_CATALOG_HISTORY if scheduled else args.grace_days,
-        consumer_resources=consumers['resources'] if scheduled else ())
+        consumer_resources=consumers['resources'] if scheduled else (),
+        verify_collection_pins=True)
     scanned = reference_graph.build()
     report['graph'] = scanned
     save()

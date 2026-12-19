@@ -1145,6 +1145,73 @@ class ReaderGcGraphTests(unittest.TestCase):
             self.assertRegex(path, pattern)
 
 
+class CollectionPinVerificationTests(unittest.TestCase):
+    def fixture(self):
+        from tests.test_ccrd_raw_bootstrap_pin import BootstrapPinTests
+        fixture = BootstrapPinTests('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def test_collection_pin_verification_enables_candidates_after_member_proof(self):
+        from scripts import ccrd_raw_staging_pin as pin
+        from tests.test_ccrd_raw_bootstrap_pin import exact_digest_spy
+        fixture = self.fixture()
+        path, _, objects, _ = fixture.complete_pin()
+        reader = MemoryStore()
+        reader.objects[pin.BUCKET].update(objects)
+        exact_digest_spy(reader)
+        unused = 'objects/unreferenced.bin'
+        reader.put(gc.READER_ASSETS_BUCKET, unused, b'unrelated')
+        reference = gc.ReferenceGraph(reader, verify_collection_pins=True)
+        report = reference.build()
+        self.assertTrue(report['graph_complete'], report['blockers'])
+        self.assertEqual(report['verified_collection_pins'], [path])
+        self.assertNotIn('verified_bootstrap_pins', report)
+        self.assertIn(unused, report['buckets'][gc.READER_ASSETS_BUCKET]['candidates'])
+        self.assertIn((pin.BUCKET, path), reference.references)
+        now = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
+        key = f'{gc.READER_ASSETS_BUCKET}:{unused}'
+        state, eligible = gc.plan_scheduled_retention({}, report, {key}, now=now)
+        self.assertEqual(eligible, set())
+        self.assertEqual(state['orphans'][key]['first_seen_at'], now.isoformat())
+
+    def test_default_graph_still_blocks_observed_pins_without_collection_mode(self):
+        from scripts import ccrd_raw_staging_pin as pin
+        fixture = self.fixture()
+        path, _, objects, _ = fixture.complete_pin()
+        reader = MemoryStore()
+        reader.objects[pin.BUCKET].update(objects)
+        report = gc.ReferenceGraph(reader).build()
+        self.assertFalse(report['graph_complete'])
+        self.assertTrue(any('collection remains blocked' in item for item in report['blockers']))
+        self.assertTrue(all(not entry['candidates'] for entry in report['buckets'].values()))
+        self.assertNotIn('verified_collection_pins', report)
+
+    def test_collection_pin_verification_fails_closed_on_member_drift(self):
+        from scripts import ccrd_raw_staging_pin as pin
+        from tests.test_ccrd_raw_bootstrap_pin import exact_digest_spy
+        fixture = self.fixture()
+        path, _, objects, _ = fixture.complete_pin()
+        changed = next(iter(paths for paths in sorted(objects)
+                            if not paths.endswith('.json') and objects[paths]))
+        objects[changed] = b'x' * len(objects[changed])
+        reader = MemoryStore()
+        reader.objects[pin.BUCKET].update(objects)
+        exact_digest_spy(reader)
+        reader.put(gc.READER_ASSETS_BUCKET, 'objects/unreferenced.bin', b'unrelated')
+        report = gc.ReferenceGraph(reader, verify_collection_pins=True).build()
+        self.assertFalse(report['graph_complete'])
+        self.assertEqual(report['verified_collection_pins'], [])
+        self.assertIn(f'bootstrap pin verification SHA-256 mismatch: {pin.BUCKET}:{changed}',
+                      report['blockers'])
+        self.assertTrue(all(not entry['candidates'] for entry in report['buckets'].values()))
+
+    def test_report_and_collection_pin_modes_are_mutually_exclusive(self):
+        with self.assertRaisesRegex(ValueError, 'mutually exclusive'):
+            gc.ReferenceGraph(MemoryStore(), verify_bootstrap_pins=True, verify_collection_pins=True)
+
+
 class CanonicalOcrPublicationTests(unittest.TestCase):
     def test_catalog_snapshot_precedes_pointer_and_does_not_claim_consumer_acceptance(self):
         sidecar = {"v": 1, "f": {"book": {"p": "objects/book/document.pdf", "b": PDF}}}

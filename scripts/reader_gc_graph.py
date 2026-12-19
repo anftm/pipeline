@@ -277,7 +277,10 @@ class ReferenceGraph:
     def __init__(self, store, include_input: bool = True, generation_grace_days: int = 0,
                  progress=None, workers: int = 8, max_rounds: int = 20, full_passes: int = 3,
                  deadline: float | None = None, processing_supersessions=None,
-                 consumer_resources=(), *, verify_bootstrap_pins=False):
+                 consumer_resources=(), *, verify_bootstrap_pins=False,
+                 verify_collection_pins=False):
+        if verify_bootstrap_pins and verify_collection_pins:
+            raise ValueError('bootstrap report and collection pin verification are mutually exclusive')
         self.store = store
         self.include_input = include_input
         self.files = {}
@@ -318,6 +321,9 @@ class ReferenceGraph:
         self.root_names = {}
         self.expected_resources = {}
         self.bootstrap_pins = {} if verify_bootstrap_pins else None
+        # Explicit collection mode: verify every observed raw staging pin's
+        # declared members by content before the graph may authorize candidates.
+        self.collection_pins = {} if verify_collection_pins else None
         self.observed_bootstrap_pin_paths = set()
         self.loaded_digests = {}
         self.resource_warnings = []
@@ -801,12 +807,18 @@ class ReferenceGraph:
             self.blockers.add(f"invalid CCRD lifecycle schema: {path} ({type(error).__name__})")
             return False
         if path.startswith(ccrd_raw_staging_pin.PIN_PREFIX):
-            if self.bootstrap_pins is None:
-                self.blockers.add('raw staging pin member verification is report-only; collection remains blocked')
-            elif payload['kind'] != ccrd_raw_staging_pin.BOOTSTRAP_KIND:
-                self.blockers.add('raw staging pin member verification only supports v2 bootstrap pins')
+            if self.bootstrap_pins is not None:
+                if payload['kind'] != ccrd_raw_staging_pin.BOOTSTRAP_KIND:
+                    self.blockers.add('raw staging pin member verification only supports v2 bootstrap pins')
+                else:
+                    self.bootstrap_pins[path] = len(ccrd_lifecycle.canonical(payload)), declared
+            elif self.collection_pins is not None:
+                if payload['kind'] != ccrd_raw_staging_pin.BOOTSTRAP_KIND:
+                    self.blockers.add('raw staging pin member verification only supports v2 bootstrap pins')
+                else:
+                    self.collection_pins[path] = len(ccrd_lifecycle.canonical(payload)), declared
             else:
-                self.bootstrap_pins[path] = len(ccrd_lifecycle.canonical(payload)), declared
+                self.blockers.add('raw staging pin member verification is report-only; collection remains blocked')
         return True
 
     def _validate_manifest(self, payload, bucket, path):
@@ -879,7 +891,8 @@ class ReferenceGraph:
         return files
 
     def remember_bootstrap_paths(self, bucket, roots):
-        if self.bootstrap_pins is not None and bucket == ccrd_lifecycle.BUCKET:
+        if ((self.bootstrap_pins is not None or self.collection_pins is not None)
+                and bucket == ccrd_lifecycle.BUCKET):
             self.observed_bootstrap_pin_paths.update(
                 path for path in roots if path.startswith(ccrd_raw_staging_pin.PIN_PREFIX))
 
@@ -1160,6 +1173,8 @@ class ReferenceGraph:
                       'consistency': 'deadline reached; partial inventory discarded'}
             if self.bootstrap_pins is not None:
                 report['verified_bootstrap_pins'] = []
+            elif self.collection_pins is not None:
+                report['verified_collection_pins'] = []
             return report
         self.finalize()
         return self._report()
@@ -1219,12 +1234,28 @@ class ReferenceGraph:
                 self.blockers.add(str(error))
         return verification
 
+    def _collection_pin_verification(self):
+        verification = {}
+        if self.collection_pins is None:
+            return verification
+        verification['verified_collection_pins'] = []
+        if self.observed_bootstrap_pin_paths != self.collection_pins.keys():
+            self.blockers.add('not every observed raw staging pin was validated as a v2 bootstrap root')
+        if self.collection_pins and not self.blockers:
+            try:
+                verification['verified_collection_pins'] = ccrd_bootstrap_retention.verify_closure(
+                    self.store, self.collection_pins, deadline=self.deadline)
+            except ccrd_bootstrap_retention.VerificationError as error:
+                self.blockers.add(str(error))
+        return verification
+
     def _report(self):
         self.missing.update(ref for ref in self.consumer_resources if not self.input_retired(ref)
                             and ref[1] not in self.files.get(ref[0], ()))
         if self.missing:
             self.blockers.add("referenced objects are missing")
         verification = self._bootstrap_verification()
+        verification.update(self._collection_pin_verification())
         complete = not self.blockers
         buckets = {bucket: self._bucket_report(bucket, files, complete) for bucket, files in self.files.items()}
         consistency = ("read-only v2 retention report: separate object observations, not an atomic snapshot"

@@ -75,6 +75,19 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.chm_guard.start()
         self.addCleanup(self.chm_guard.stop)
 
+    def test_collection_pin_report_requires_every_observed_pin_to_be_verified(self):
+        pins = ['control/raw-staging-pins/' + 'a' * 64 + '.json']
+        collector._reject_bootstrap_report(
+            {'verified_collection_pins': pins}, type('Graph', (), {'collection_pins': {pins[0]: (1, [])}})())
+        for report in ({}, {'verified_collection_pins': []},
+                       {'verified_collection_pins': pins + ['extra']},
+                       {'verified_bootstrap_pins': []}):
+            graph = type('Graph', (), {'collection_pins': {pins[0]: (1, [])}})()
+            with self.subTest(report=sorted(report)), self.assertRaisesRegex(RuntimeError, 'cannot authorize|did not cover'):
+                collector._reject_bootstrap_report(report, graph)
+        with self.assertRaisesRegex(RuntimeError, 'cannot authorize collection'):
+            collector._reject_bootstrap_report({'verified_bootstrap_pins': []}, Mock(bootstrap_pins={}))
+
     def test_scheduled_cli_replans_without_reading_or_overwriting_the_old_cursor(self):
         store = Store()
         first = datetime(2026, 11, 18, 3, 0, tzinfo=timezone.utc)
