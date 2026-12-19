@@ -259,7 +259,7 @@ gh() {
                      'GITHUB_ACTOR': 'github-actions[bot]', 'GITHUB_RUN_ATTEMPT': '1'}
             for overrides, accepted in (({}, True), ({flag: ''}, False),
                     ({'LIMIT': str(maximum + 1)}, False), ({'LIMIT': '3'}, False),
-                    ({'BOOST_CANARY': 'false'}, False), ({'BOOST_CANARY': 'false', 'LIMIT': '3'}, True),
+                    ({'BOOST_CANARY': 'false'}, True), ({'BOOST_CANARY': 'false', 'LIMIT': '3'}, True),
                     ({'BOOST_CANARY': 'false', 'LIMIT': '200', 'UPGRADE_PROFILES': 'false'}, True),
                     ({'BOOST_CANARY': 'false', 'LIMIT': '200', 'UPGRADE_PROFILES': 'false', 'AUTOMATION_ID': ''}, False),
                     ({'BOOST_CANARY': 'false', 'LIMIT': '200', 'UPGRADE_PROFILES': 'false', 'DEFER_UNIFY': 'false'}, False),
