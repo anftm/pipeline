@@ -1253,9 +1253,130 @@ def _sanitize_xml_attributes(element: ET.Element, *, svg: bool) -> None:
             del element.attrib[attribute]
 
 
+_XML_INVALID_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_NAMED_ENTITY = re.compile(
+    r"<!\[CDATA\[.*?\]\]>|<!--.*?-->|<\?.*?\?>|&([a-zA-Z][a-zA-Z0-9]+);", re.S)
+
+
+def _expand_xml_named_entities(document: str) -> str:
+    """Expand HTML named entities that XML parsers reject without a DTD."""
+    def numeric(match):
+        name = match.group(1)
+        if name is None:
+            return match.group(0)
+        value = html.entities.html5.get(name + ";")
+        if value is None or name in {"amp", "apos", "gt", "lt", "quot"}:
+            return match.group(0)
+        return "".join(f"&#{ord(char)};" for char in value)
+    return _XML_NAMED_ENTITY.sub(numeric, document)
+
+
+def _declare_missing_xml_prefixes(document: str) -> str:
+    """Declare undeclared element/attribute prefixes used by legacy EPUBs."""
+    match = re.search(r"<([A-Za-z_][\w.-]*)(?:\s[^>]*)?>", document, re.S)
+    if not match:
+        return document
+    root_tag = match.group(1)
+    declared = set(re.findall(r"xmlns:([A-Za-z_][\w.-]*)\s*=", match.group(0)))
+    used = set(re.findall(r"(?<!xmlns:)([A-Za-z_][\w.-]*):[A-Za-z_][\w.-]*", document))
+    # ``xml`` is implicitly bound by the XML namespace specification and must
+    # never be declared again. Declaration attributes themselves are ``xmlns:``.
+    missing = sorted(prefix for prefix in used
+                     if prefix not in declared and prefix not in {root_tag, "xmlns", "xml"})
+    if not missing:
+        return document
+    replacement = match.group(0)[:-1] + "".join(
+        f' xmlns:{prefix}="urn:reader-repair:{prefix}"' for prefix in missing
+    ) + ">"
+    return document[:match.start()] + replacement + document[match.end():]
+
+
+def _parse_repaired_xml_document(document: str):
+    for _ in range(3):
+        try:
+            return ET.fromstring(document)
+        except ET.ParseError as error:
+            message = str(error)
+            if "undefined entity" in message:
+                repaired = _expand_xml_named_entities(document)
+            elif "unbound prefix" in message or "reserved prefix" in message:
+                repaired = _declare_missing_xml_prefixes(document)
+            else:
+                raise
+            if repaired == document:
+                raise
+            document = repaired
+    return ET.fromstring(document)
+
+
+def _deduplicate_xml_anchors(root: ET.Element) -> None:
+    """Keep only the first element for each fragment anchor value.
+
+    Fragment navigation already resolves duplicate ids/names to the first
+    element in document order. Removing later duplicates preserves that
+    destination while making the served chapter valid and unambiguous.
+    """
+    seen = set()
+    for node in root.iter():
+        attributes = [("id", node.get("id"))]
+        if _xml_local_tag(node) == "a":
+            attributes.append(("name", node.get("name")))
+        local = set()
+        for attribute, value in attributes:
+            if not value:
+                continue
+            if value in seen:
+                del node.attrib[attribute]
+            else:
+                local.add(value)
+        seen.update(local)
+
+
+def _normalize_xml_html_root(root: ET.Element) -> None:
+    """Recover document structure the way HTML parsers handle stray markup."""
+    if _xml_local_tag(root) != "html":
+        return
+    while True:
+        parents = {child: parent for parent in root.iter() for child in parent}
+        nested = next((node for node in root.iter()
+                       if node is not root and _xml_local_tag(node) == "html"), None)
+        if nested is None:
+            break
+        parent = parents[nested]
+        index = list(parent).index(nested)
+        if nested.text:
+            if index:
+                previous = parent[index - 1]
+                previous.tail = (previous.tail or "") + nested.text
+            else:
+                parent.text = (parent.text or "") + nested.text
+        for child in list(nested):
+            nested.remove(child)
+            parent.insert(index, child)
+            index += 1
+        tail = nested.tail
+        parent.remove(nested)
+        if tail:
+            if index:
+                previous = parent[index - 1]
+                previous.tail = (previous.tail or "") + tail
+            else:
+                parent.text = (parent.text or "") + tail
+    bodies = [node for node in root if _xml_local_tag(node) == "body"]
+    if not bodies:
+        return
+    body = bodies[0]
+    for node in list(root):
+        if node is body or _xml_local_tag(node) in {"head", "body"}:
+            continue
+        root.remove(node)
+        body.append(node)
+
+
 def sanitize_xml_document(document: str) -> str:
+    document = _XML_INVALID_CONTROL.sub("", document)
     try:
-        root = ET.fromstring(document)
+        root = _parse_repaired_xml_document(document)
     except ET.ParseError as exc:
         raise RuntimeError("EPUB XML content is malformed") from exc
     svg = _xml_local_tag(root) == "svg"
@@ -1290,6 +1411,19 @@ def sanitize_xml_document(document: str) -> str:
         _sanitize_xml_attributes(parent, svg=svg)
 
     clean(root)
+    return ET.tostring(root, encoding="unicode")
+
+
+def normalize_chapter_anchors(document: str) -> str:
+    """Make chapter fragment anchors unique and recover stray document markup.
+
+    Kindle source verification keeps the raw sanitizer contract (duplicate
+    anchors are rejected there); this second pass is only for chapter bundles
+    whose served destination is the first element in document order.
+    """
+    root = ET.fromstring(document)
+    _deduplicate_xml_anchors(root)
+    _normalize_xml_html_root(root)
     return ET.tostring(root, encoding="unicode")
 
 

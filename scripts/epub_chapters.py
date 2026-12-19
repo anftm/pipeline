@@ -21,11 +21,15 @@ MAX_CACHED_STYLESHEET_BYTES = 1024 * 1024
 SEARCH_TEXT_PROFILE = "dom-text-v1"
 
 try:
-    from .convert_reader_assets import sanitize_css, sanitize_html, sanitize_xml_document
+    from .convert_reader_assets import (
+        normalize_chapter_anchors, sanitize_css, sanitize_html, sanitize_xml_document,
+    )
     from .ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from .reader_assets import canonical_json, validate_chapter_manifest
 except ImportError:
-    from convert_reader_assets import sanitize_css, sanitize_html, sanitize_xml_document
+    from convert_reader_assets import (
+        normalize_chapter_anchors, sanitize_css, sanitize_html, sanitize_xml_document,
+    )
     from ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from reader_assets import canonical_json, validate_chapter_manifest
 
@@ -78,7 +82,11 @@ def _parse_package_xml(raw: bytes):
     try:
         return ET.fromstring(raw)
     except ET.ParseError as error:
-        if "unbound prefix" not in str(error):
+        message = str(error)
+        if "invalid token" in message and re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", raw):
+            # Broken converters leak C0 control bytes that XML 1.0 forbids.
+            return _parse_package_xml(re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", raw))
+        if "unbound prefix" not in message:
             raise
         text = raw.decode("utf-8", "replace")
         match = re.search(r"<([A-Za-z_][\w.-]*)(?:\s[^>]*)?>", text, re.S)
@@ -88,9 +96,10 @@ def _parse_package_xml(raw: bytes):
         declared = set(re.findall(r"xmlns:([A-Za-z_][\w.-]*)\s*=", match.group(0)))
         used = set(re.findall(r"(?<!xmlns:)([A-Za-z_][\w.-]*):[A-Za-z_][\w.-]*", text))
         # Namespace declaration attributes also match the prefix scanner as
-        # ``xmlns:name``. The reserved ``xmlns`` prefix must never be added.
+        # ``xmlns:name``. The reserved ``xmlns`` and ``xml`` prefixes must
+        # never be declared.
         missing = sorted(prefix for prefix in used
-                         if prefix not in declared and prefix not in {root_tag, "xmlns"})
+                         if prefix not in declared and prefix not in {root_tag, "xmlns", "xml"})
         if not missing:
             raise
         replacement = match.group(0)[:-1] + "".join(
@@ -384,11 +393,14 @@ def bundle_toc(entries: list[dict], records: list[dict], *, preserve_targets: bo
             entry, root, title, inline_targets, preserve_targets, shared_by_distinct_labels)
         toc.append({"title": title, "chapter": record["index"],
                     "fragment": fragment, "depth": entry["depth"]})
-    if all(_cover_like(next((r for r in records if r["index"] == item["chapter"]), {}))
-           for item in toc):
-        # Some packages declare only a cover/start page in their navigation.
-        # Readable chapters exist, so rebuild navigation from their titles
-        # rather than sending every reader to a blank cover.
+    if (all(not item["fragment"] for item in toc)
+            and all(_cover_like(next((r for r in records if r["index"] == item["chapter"]), {}))
+                    for item in toc)):
+        # Some packages declare only an unanchored cover/start page in their
+        # navigation. A navigation tree with anchored destinations (including
+        # a whole book packaged in one file) is real navigation and must stay.
+        # Readable chapters exist, so rebuild an empty/cover-only navigation
+        # from their titles rather than sending every reader to a blank cover.
         rebuilt = _fallback_toc(records)
         if rebuilt:
             return rebuilt
@@ -686,12 +698,13 @@ def _toc_titles(toc_entries):
 def _sanitize_chapter(archive, source_path):
     document = archive.read(source_path).decode("utf-8", "replace")
     try:
-        return sanitize_xml_document(document)
+        clean = sanitize_xml_document(document)
     except RuntimeError as exc:
         if str(exc) != "EPUB XML content is malformed":
             raise
         # Some EPUBs label HTML as XHTML but contain recoverable HTML.
         return sanitize_html(document, allow_relative=True)
+    return normalize_chapter_anchors(clean)
 
 
 def _mark_chapter_resources(clean, source_path, names):

@@ -46,6 +46,25 @@ def _document_anchors(document):
     return Counter(value for node in body.iter() for value in {node.get('id'), node.get('name')} if value)
 
 
+def _nested_duplicate_destination(document, fragment):
+    """Allow a repeated anchor only when every repeat is inside the first.
+
+    Some Kindle exports keep the footnote content id on the ``aside`` and
+    repeat the same id on the backlink nested inside it. Fragment navigation
+    unambiguously lands on the outer element, unlike sibling duplicates.
+    """
+    root = epub.ET.fromstring(document)
+    body = next((node for node in root.iter() if epub._local_name(node) == 'body'), None)
+    if body is None:
+        raise ValueError('candidate chapter has no body')
+    nodes = [node for node in body.iter()
+             if fragment in {node.get('id'), node.get('name')}]
+    if len(nodes) < 2:
+        return False
+    descendants = set(nodes[0].iter())
+    return all(node in descendants for node in nodes[1:])
+
+
 def _raw_html_anchors(document):
     # KindleUnpack's MOBI7 handoff is HTML, not necessarily XML. Do not
     # serialize or modify it just to count the anchors Calibre will consume.
@@ -72,7 +91,7 @@ def verify_output(source_entries, target, *, exact_paths=False):
         rows, docs = _navigation(archive)
         if len(rows) != len(source_entries):
             raise ValueError('native directory entry count changed during EPUB generation')
-        anchors, verified = {}, []
+        anchors, documents, verified = {}, {}, []
         for row, original in zip(rows, source_entries, strict=True):
             path, fragment = row['source_path'], original['fragment']
             if ((row['title'], row['depth']) != (original['title'], original['depth'])
@@ -82,17 +101,22 @@ def verify_output(source_entries, target, *, exact_paths=False):
             if path not in docs or not (fragment or exact_paths):
                 raise ValueError('native destination lacks a provable XHTML anchor')
             if path not in anchors:
-                contents = archive.read(path).decode('utf-8')
+                contents = archive.read(path).decode('utf-8', 'replace')
                 try:
-                    anchors[path] = _document_anchors(epub.sanitize_xml_document(contents))
+                    clean = epub.sanitize_xml_document(contents)
+                    anchors[path] = _document_anchors(clean)
                 except epub.ET.ParseError as error:
                     raise ValueError('native destination XHTML is malformed') from error
                 except RuntimeError as error:
                     if str(error) != 'EPUB XML content is malformed':
                         raise
                     raise ValueError('native destination XHTML is malformed') from error
+                if any(count > 1 for count in anchors[path].values()):
+                    documents[path] = clean
             if fragment and anchors[path][fragment] != 1:
-                raise ValueError('native destination missing or ambiguous after cleanup')
+                if not (anchors[path][fragment] > 1
+                        and _nested_duplicate_destination(documents[path], fragment)):
+                    raise ValueError('native destination missing or ambiguous after cleanup')
             # Calibre elides some NCX fragments in the first split document.
             # Restore only the exact original marker on the file it selected;
             # never infer a replacement from a label or a different document.
@@ -137,7 +161,7 @@ def _opf_navigation(package):
         if path not in docs or not fragment:
             raise ValueError('native NCX target is not an anchored spine document')
         if path not in anchors:
-            data = (package.parent / path).read_text(encoding='utf-8')
+            data = (package.parent / path).read_text(encoding='utf-8', errors='replace')
             anchors[path] = _raw_html_anchors(data)
         if anchors[path][fragment] != 1:
             raise ValueError('native NCX references an absent or duplicate source anchor')
@@ -147,9 +171,29 @@ def _opf_navigation(package):
 def _run_native(command, message):
     try:
         subprocess.run(command, check=True, timeout=600,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except subprocess.CalledProcessError as error:
-        raise ValueError(message) from error
+        output = error.stdout or b''
+        lines = [line.strip() for line in output.decode('utf-8', 'replace').splitlines()
+                 if line.strip()]
+        detail = f": {lines[-1][:240]}" if lines else ''
+        raise ValueError(message + detail) from error
+
+
+def _repair_package_guide(package: Path) -> None:
+    """Drop malformed guide references that break calibre's OPF reader."""
+    raw = package.read_bytes()
+    root = epub._parse_package_xml(raw)
+    changed = False
+    for guide in [node for node in root.iter() if epub._local_name(node) == 'guide']:
+        for reference in list(guide):
+            if epub._local_name(reference) != 'reference':
+                continue
+            if not (reference.get('href') or '').strip():
+                guide.remove(reference)
+                changed = True
+    if changed:
+        package.write_bytes(epub.ET.tostring(root, encoding='utf-8', xml_declaration=True))
 
 
 def convert(source, work, unpacker):
@@ -167,9 +211,13 @@ def convert(source, work, unpacker):
             native, _ = _navigation(archive)
         return kf8, verify_output(native, kf8, exact_paths=True)
     package = unpacked/'mobi7'/'content.opf'
-    if source.suffix.lower() == '.azw3' or not package.is_file():
+    if not package.is_file():
         raise ValueError('missing preferred Kindle variant')
+    # Prefer the KF8 package above. A mislabeled MOBI-only AZW3 still exposes
+    # the native mobi7 package KindleUnpack extracted, and its NCX identity is
+    # verified exactly like other mobi7 conversions below.
     native = _opf_navigation(package)
+    _repair_package_guide(package)
     target = work/'native-kindle.epub'
     _run_native(['ebook-convert', str(package), str(target), '--epub-version', '2', '--no-default-epub-cover',
                  '--flow-size', '0'], 'native Kindle conversion failed')
@@ -189,7 +237,7 @@ def verify_bundle(native, bundle, manifest):
         path = chapter['path']
         if path not in anchors:
             try:
-                anchors[path] = _document_anchors((bundle/path).read_text(encoding='utf-8'))
+                anchors[path] = _document_anchors((bundle/path).read_text(encoding='utf-8', errors='replace'))
             except epub.ET.ParseError as error:
                 raise ValueError('candidate chapter bundle is not well-formed XHTML') from error
         if row['fragment'] and anchors[path][row['fragment']] != 1:

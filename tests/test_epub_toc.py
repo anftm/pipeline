@@ -5,7 +5,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts import epub_chapters, reader_assets
+from scripts import convert_reader_assets, epub_chapters, reader_assets, reader_kindle_native
 
 
 class EpubTocTests(unittest.TestCase):
@@ -513,6 +513,74 @@ class InlineNavigationRepairTests(unittest.TestCase):
             by_title = {row['title']: row for row in result['toc']}
             self.assertEqual(by_title['One']['fragment'], 'later')
             self.assertEqual(by_title['Two']['fragment'], 'end')
+
+
+class EbookChapterRepairTests(unittest.TestCase):
+    def bundle(self, chapter, ncx):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / 'book.epub'
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('META-INF/container.xml',
+                             '<container><rootfiles><rootfile full-path="O/content.opf"/></rootfiles></container>')
+            archive.writestr('O/content.opf',
+                             '<package><manifest>'
+                             '<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+                             '<item id="a" href="book.xhtml" media-type="application/xhtml+xml"/>'
+                             '</manifest><spine toc="toc"><itemref idref="a"/></spine></package>')
+            archive.writestr('O/toc.ncx', ncx)
+            archive.writestr('O/book.xhtml', chapter)
+        bundle = root / 'bundle'
+        return epub_chapters.build_bundle(source, bundle), bundle
+
+    def test_sanitize_xml_document_repairs_named_entities_and_missing_prefixes(self):
+        clean = convert_reader_assets.sanitize_xml_document(
+            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh"><head/><body id="s">'
+            '<p>A&nbsp;B&ndash;C</p><o:p>text</o:p></body></html>')
+        self.assertIn('A\u00a0B\u2013C', clean)
+        self.assertIn('text', clean)
+
+    def test_package_xml_strips_control_bytes_and_keeps_reserved_xml_prefix(self):
+        root = epub_chapters._parse_package_xml(b'<package><title>\x1a</title></package>')
+        self.assertFalse(root[0].text)
+        repaired = epub_chapters._parse_package_xml(b'<html xml:lang="zh"><svg:svg/></html>')
+        self.assertEqual(repaired.tag, 'html')
+
+    def test_chapter_bundle_keeps_first_occurrence_of_duplicate_anchor(self):
+        ncx = ('<ncx><navMap><navPoint><navLabel><text>Chapter</text></navLabel>'
+               '<content src="book.xhtml#H"/></navPoint></navMap></ncx>')
+        chapter = ('<html xmlns="http://www.w3.org/1999/xhtml"><body id="X"><div id="X"/>'
+                   '<h2 id="H">Chapter</h2><p id="H">Again</p></body></html>')
+        manifest, bundle = self.bundle(chapter, ncx)
+        self.assertEqual(manifest['toc'][0]['fragment'], 'H')
+        served = (bundle / manifest['chapters'][0]['path']).read_text()
+        self.assertEqual(served.count('id="X"'), 1)
+        self.assertEqual(served.count('id="H"'), 1)
+
+    def test_chapter_bundle_moves_content_outside_body_into_body(self):
+        ncx = ('<ncx><navMap><navPoint><navLabel><text>Chapter</text></navLabel>'
+               '<content src="book.xhtml#c"/></navPoint></navMap></ncx>')
+        chapter = ('<html xmlns="http://www.w3.org/1999/xhtml"><head/><body/>'
+                   '<html><div/><h2 id="c">Chapter</h2></html></html>')
+        manifest, bundle = self.bundle(chapter, ncx)
+        self.assertEqual(manifest['toc'][0]['fragment'], 'c')
+        served = (bundle / manifest['chapters'][0]['path']).read_text()
+        anchors = reader_kindle_native._document_anchors(served)
+        self.assertEqual(anchors['c'], 1)
+
+    def test_anchored_single_file_navigation_is_not_replaced_as_cover_only(self):
+        records = [
+            {'index': 1, 'source_path': 'part0001.xhtml', 'title': '封面',
+             'clean': '<html><body><h2 id="a">封面</h2><h2 id="b">编辑说明</h2></body></html>'},
+            {'index': 2, 'source_path': 'end.xhtml', 'title': '后记', 'clean': '<html/>'},
+        ]
+        entries = [
+            {'title': '封面', 'source_path': 'part0001.xhtml', 'fragment': 'a', 'depth': 0},
+            {'title': '编辑说明', 'source_path': 'part0001.xhtml', 'fragment': 'b', 'depth': 0},
+        ]
+        toc = epub_chapters.bundle_toc(entries, records)
+        self.assertEqual([item['chapter'] for item in toc], [1, 1])
 
 
 if __name__ == '__main__':
