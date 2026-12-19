@@ -1,0 +1,43 @@
+name: Temporary cancelled audio profile reconciliation
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply the exact conditional shard cleanup
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: reader-sidecar
+  cancel-in-progress: false
+  queue: max
+jobs:
+  reconcile:
+    if: github.repository == 'anftm/pipeline'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: pip install -r scripts/requirements.txt
+      - name: Reconcile cancelled forced audio shard checkpoints
+        env:
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          args=(--output output/audio-profile-reconcile/report.json)
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          python -B -m scripts.reconcile_cancelled_audio_profiles "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reader-audio-profile-reconcile
+          path: output/audio-profile-reconcile/*.json
+          retention-days: 30
+          if-no-files-found: warn
