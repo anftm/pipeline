@@ -303,7 +303,7 @@ class DailyTests(unittest.TestCase):
                 inputs = subject.producer_inputs(ext, 'f' * 32, expected_sha=HEAD, search_generation=SEARCH)
                 self.assertEqual(inputs['expected_sha'], HEAD)
                 self.assertEqual(inputs['search_generation'], SEARCH)
-                self.assertEqual(inputs['limit'], str(limit))
+                self.assertEqual(inputs['limit'], str(subject.producer_limit(ext)))
                 self.assertNotIn('boost_canary', inputs)
                 self.assertEqual(inputs['apply'], 'true')
                 self.assertEqual(inputs['defer_unify'], 'true')
@@ -311,6 +311,11 @@ class DailyTests(unittest.TestCase):
                 if family != 'chm': self.assertEqual(inputs['extension'], ext)
                 if family == 'media': self.assertIn(inputs['kind'], ('audio', 'video', 'swf'))
         self.assertEqual(len({value[1] for value in subject.FORMATS.values() if value[1]}), 9)
+        self.assertEqual(subject.producer_limit('jpg'), 200)
+        self.assertEqual(subject.producer_limit('gif'), 200)
+        self.assertEqual(subject.producer_limit('mp3'), 200)
+        self.assertEqual(subject.producer_limit('mp4'), 4)
+        self.assertEqual(subject.producer_limit('swf'), 3)
 
     def test_boost_canary_verifies_one_batch_without_continuation(self):
         def inventory(mp3, **changes):

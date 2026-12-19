@@ -48,6 +48,13 @@ MAX_SECONDS = 5 * 60 * 60
 WEB_PROFILE_BATCH_ROWS = 200
 EBOOK_PROFILE_BATCH_LIMIT = 200
 EBOOK_PROFILE_WORKERS = 4
+# Ordinary automatic batches amortize the fixed plan/sidecar/unify cost over
+# many per-shard attempts. Keep video bounded because each item can be large.
+IMAGE_BATCH_LIMIT = 200
+AUDIO_BATCH_LIMIT = 200
+VIDEO_BATCH_LIMIT = 4
+AUDIO_MEDIA_EXTENSIONS = frozenset('mp3 wav m4a flac mpga ape wma amr aac'.split())
+VIDEO_MEDIA_EXTENSIONS = frozenset('mp4 mov asx flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv'.split())
 PUBLICATION_ARTIFACT = 'v3-publication-report'
 MAX_ARCHIVE = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024 * 1024
@@ -70,6 +77,18 @@ FAMILIES = {
 }
 FORMATS = {ext: (family, workflow, limit) for family, (exts, workflow, limit) in FAMILIES.items()
            for ext in exts.split()}
+
+
+def producer_limit(extension):
+    """Bounded per-shard attempts selected by the automatic controller."""
+    family = FORMATS[extension][0]
+    if family == 'image':
+        return IMAGE_BATCH_LIMIT
+    if family == 'media' and extension in AUDIO_MEDIA_EXTENSIONS:
+        return AUDIO_BATCH_LIMIT
+    if family == 'media' and extension in VIDEO_MEDIA_EXTENSIONS:
+        return VIDEO_BATCH_LIMIT
+    return FORMATS[extension][2]
 COUNTS = ('sources', 'not_mapped', 'source_content_changed', 'source_content_unchanged',
           'source_identity_unknown', 'mapped_content_not_checked', 'recorded_failure_current',
           'pending_shard_checkpoint', 'profile_outdated', 'profile_upgrade_deferred', 'definite_backlog')
@@ -235,7 +254,8 @@ def plan(summary, *, boost_canary=None, ebook_profile_only=False):
 
 def producer_inputs(extension, automation_id, *, expected_sha, search_generation, boost_limit=None,
                     profile_upgrade=False):
-    family, _workflow, limit = FORMATS[extension]
+    family, _workflow, _limit = FORMATS[extension]
+    limit = producer_limit(extension)
     if (not _workflow or not OPERATION_ID.fullmatch(automation_id)
             or not SHA.fullmatch(expected_sha) or not GENERATION.fullmatch(search_generation)):
         raise ValueError('invalid producer operation')
