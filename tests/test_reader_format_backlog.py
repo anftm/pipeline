@@ -190,6 +190,24 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertFalse(report['trigger_ready'])
         self.assertFalse(report['conversion_dependencies_checked'])
 
+    def test_small_browser_native_images_are_direct_not_conversion_backlog(self):
+        small = item('small', 'jpg'); small['bytes'] = 1024 * 1024
+        large = item('large', 'jpg'); large['bytes'] = 1024 * 1024 + 1
+        tiff = item('scan', 'tif'); tiff['bytes'] = 100
+        records = {value['key']: value for value in (small, large, tiff)}
+        index = {'version': 1, 'kind': 'image-stream-index', 'files': [], 'failures': []}
+        rows = subject.classify_indexed(records, {}, index, [], Metadata({}), extensions={'jpg', 'tif'},
+                                        kind=index['kind'], route_modes={'i', 'f'},
+                                        merge=lambda before, *args: before)
+        self.assertEqual(rows[small['key']]['state'], 'native_direct')
+        self.assertEqual(rows[large['key']]['state'], 'not_mapped')
+        self.assertEqual(rows[tiff['key']]['state'], 'not_mapped')
+        report = {row['extension']: row for row in subject.summarize(
+            records, {}, rows, threshold=1, checked_extensions={'jpg', 'tif'})}
+        self.assertEqual((report['jpg']['native_direct'], report['jpg']['not_mapped'],
+                          report['jpg']['definite_backlog']), (1, 1, 1))
+        self.assertEqual((report['tif']['native_direct'], report['tif']['not_mapped']), (0, 1))
+
     def test_image_content_uses_image_path_and_preserves_canonical_merge_rules(self):
         source = item('scan', 'jpg');key = source['key']
         entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A, 'bucket': subject.READER_BUCKET,

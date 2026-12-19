@@ -107,6 +107,8 @@ class SourcesTests(unittest.TestCase):
         # Normal fetch omits sizes, publication may normalize the OCR bit.
         for row in self.published['rc']:
             row[4], row[5] = 100, 1
+            if row[2] in {'jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'}:
+                row[4] = 2 * 1024 * 1024
         self.source.write_text(json.dumps(self.payload))
 
     def prepare(self, extension='docx', generation=GENERATION, **options):
@@ -483,10 +485,11 @@ class SourcesTests(unittest.TestCase):
             with self.subTest(extension=extension):
                 start = len(self.rows)
                 rows = []
-                for n, size in enumerate((budget // 3, budget // 3, budget // 3, 3, 4)):
+                native_size = 2 * 1024 * 1024 if extension == 'jpg' else 10
+                for n, size in enumerate((budget // 3, budget // 3, budget // 3, native_size, native_size)):
                     rows.append((self.boost_source('regular', n, extension, 'changed' if n == 1 else 'new', size, 2), size))
                 changed = rows[1][0]
-                other_keys = [self.boost_source('another-shard', n, extension, 'new', 10, 6) for n in reversed(range(6))]
+                other_keys = [self.boost_source('another-shard', n, extension, 'new', native_size, 6) for n in reversed(range(6))]
                 for state, size in (('new', 0), ('new', budget + 1), ('failure', 1), ('unchanged', 1)):
                     self.boost_source('000-' + state, size % 100, extension, state, size, 2)
                 staged = self.boost_source('000-pending', 0, extension, 'new', 1, 2)
@@ -526,9 +529,9 @@ class SourcesTests(unittest.TestCase):
                 self.assertEqual({row['key'] for row in planned}, {key_for(row) for row in workers})
 
     def test_boost_fails_closed_on_missing_or_mismatched_budget_metadata_without_legacy_fallback(self):
-        self.boost_source('candidate', 0, 'jpg', 'new', 40, 3)
+        self.boost_source('candidate', 0, 'jpg', 'new', 2 * 1024 * 1024 + 1, 3)
         self.write_source()
-        for pinned_size in (0, 41):
+        for pinned_size in (0, 2 * 1024 * 1024 + 2):
             self.published['rc'][0][4] = pinned_size
             with self.assertRaisesRegex(ValueError, 'positive pinned size|differs from pinned file metadata'):
                 self.prepare('jpg', boost_limit=4)

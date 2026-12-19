@@ -147,6 +147,18 @@ class ModernImageWorkflowTests(unittest.TestCase):
             args = image.parse_args()
         self.assertEqual((args.codec, args.upgrade_profiles), ("avif", False))
 
+    def test_native_direct_image_policy_is_bounded_to_browser_formats(self):
+        self.assertEqual(avif.NATIVE_DIRECT_MAX_BYTES, 1024 * 1024)
+        for extension in ('jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'):
+            self.assertTrue(avif.is_native_direct_image(extension, 1))
+            self.assertTrue(avif.is_native_direct_image(extension, avif.NATIVE_DIRECT_MAX_BYTES))
+            self.assertFalse(avif.is_native_direct_image(extension, avif.NATIVE_DIRECT_MAX_BYTES + 1))
+        for extension in ('tif', 'tiff'):
+            self.assertFalse(avif.is_native_direct_image(extension, 1))
+        self.assertFalse(avif.is_native_direct_image('jpg', 0))
+        self.assertFalse(avif.is_native_direct_image('jpg', None))
+        self.assertFalse(avif.is_native_direct_image('jpg', True))
+
     def test_image_profile_upgrade_targets_avif_and_includes_gif(self):
         webp = {"key": "repo\0a.jpg", "extension": "jpg", "source_revision": "rev",
                 "path": "pages/image/jpg/" + "a" * 64 + "/document.webp"}

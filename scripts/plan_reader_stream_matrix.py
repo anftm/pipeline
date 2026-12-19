@@ -116,9 +116,12 @@ def selected_records(path: Path, revisions: dict, kind: str, wanted: set[str],
         revision = str(revisions.get(repo) or "")
         if not repo or not revision:
             continue
-        if kind == 'image' and int(record.get('Size') or 0) <= 0:
-            # The image worker verifies the pinned source length before upload.
-            continue
+        if kind == 'image':
+            size = int(record.get('Size') or 0)
+            # The image worker verifies the pinned source length before upload;
+            # small browser-native originals remain direct dataset sources.
+            if size <= 0 or avif.is_native_direct_image(ext, size):
+                continue
         if kind == "media":
             selected, media_kind = _media_selection(record, ext, repo, rel, media_extension, wanted)
             if not selected:

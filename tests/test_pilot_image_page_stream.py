@@ -47,6 +47,24 @@ class ImageAssetStreamTests(unittest.TestCase):
                 self.assertEqual(stream.main(), 0)
             self.assertEqual(built, ['changed.jpg', 'unknown.jpg'])
 
+    def test_source_records_skip_small_browser_native_images_but_keep_large_and_tiff(self):
+        from scripts import plan_reader_stream_matrix as matrix
+        payload = {'v': 2, 'rp': ['VoiceOfML/Test'], 'fd': [[]], 'rc': [
+            [0, 'small-jpg', 'jpg', 0, 512 * 1024, 0],
+            [0, 'large-jpg', 'jpg', 0, 2 * 1024 * 1024, 0],
+            [0, 'small-png', 'png', 0, 1024 * 1024, 0],
+            [0, 'small-tif', 'tif', 0, 100, 0],
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'search.json'
+            source.write_text(json.dumps(payload))
+            revisions = {'VoiceOfML/Test': 'a' * 40}
+            selected = stream.source_records(source, revisions, 0, 'all')
+            self.assertEqual([row['path'] for row in selected], ['small-tif.tif', 'large-jpg.jpg'])
+            planned = matrix.selected_records(source, revisions, 'image', {'jpg', 'png', 'tif'})
+            self.assertEqual({row['key'] for row in planned},
+                             {'VoiceOfML/Test\0large-jpg.jpg', 'VoiceOfML/Test\0small-tif.tif'})
+
     def test_manual_workflow_is_bounded_serialized_and_cannot_reset_indexes(self):
         import subprocess
         import yaml

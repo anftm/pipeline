@@ -23,6 +23,7 @@ from huggingface_hub import HfApi, HfFileSystem
 try:
     from . import plan_reader_stream_matrix as matrix, finalize_image_index
     from . import publish_reader_v3 as publication
+    from . import reader_image_avif as avif
     from . import reader_assets, reader_lifecycle, reader_route_plan, reader_stream_index
     from . import search_daily, search_generation, search_publication_pointer, search_snapshot
     from .reader_bucket_store import HubBucketStore, retry_read
@@ -33,6 +34,7 @@ except ImportError:
     import plan_reader_stream_matrix as matrix
     import finalize_image_index
     import publish_reader_v3 as publication
+    import reader_image_avif as avif
     import reader_assets
     import reader_lifecycle
     import reader_route_plan
@@ -281,7 +283,15 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
     # A canonical success for this exact source without a projected route
     # is an inconsistency to investigate, not proof of a first conversion.
     if route is None and entry is None:
-        row['state'] = 'not_mapped'
+        if (kind == 'image-stream-index'
+                and avif.is_native_direct_image(item['extension'], item.get('bytes'))):
+            # Native browser images within the byte budget need no converted
+            # object; keep them in the complete inventory without backlog.
+            row['state'] = 'native_direct'
+            row['proof'] = 'native-browser-image-direct'
+            row['recorded_failure'] = False
+        else:
+            row['state'] = 'not_mapped'
     elif (route is None or not isinstance(route, dict) or route.get('s') != 2
           or route.get('m') not in route_modes or not _matches_route(entry, route)):
         row['state'] = 'route_or_index_mismatch'
@@ -552,6 +562,7 @@ def summarize(records: dict, routes: dict, checked_rows: dict, *, threshold: int
                        'source_content_changed': counts['content_changed'],
                        'source_content_unchanged': (counts['content_unchanged'] + counts['same_revision']
                                                     + counts['profile_outdated']),
+                       'native_direct': counts['native_direct'],
                        'profile_outdated': counts['profile_outdated'],
                        'profile_upgrade_deferred': counts['profile_upgrade_deferred'],
                        'source_identity_unknown': unverified,

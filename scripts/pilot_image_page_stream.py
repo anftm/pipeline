@@ -163,7 +163,8 @@ def _source_file_info(record):
 def _source_in_scope(extension, size, max_bytes, extension_filter):
     return not (extension not in SUPPORTED_EXTENSIONS
                 or (extension_filter != "all" and extension != extension_filter)
-                or size <= 0 or (max_bytes and size > max_bytes))
+                or size <= 0 or (max_bytes and size > max_bytes)
+                or avif.is_native_direct_image(extension, size))
 
 
 def _selected_source_record(record, revisions, max_bytes, extension_filter):

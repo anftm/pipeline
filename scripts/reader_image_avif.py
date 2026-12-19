@@ -11,6 +11,11 @@ BUCKET = 'vomebook/reader-assets-v2'
 FORMATS = {'jpg': 'JPEG', 'jpeg': 'JPEG', 'png': 'PNG', 'bmp': 'BMP',
            'webp': 'WEBP', 'gif': 'GIF', 'tif': 'TIFF', 'tiff': 'TIFF'}
 TIFF = {'tif', 'tiff'}
+# Browsers decode these formats directly. Small originals stay on the dataset
+# and avoid a conversion object; unsupported formats and larger native images
+# still take the AVIF lane so slow first loads are reduced.
+NATIVE_BROWSER_FORMATS = frozenset({'jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'})
+NATIVE_DIRECT_MAX_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_BUNDLE_BYTES = 256 * 1024 * 1024
@@ -23,6 +28,12 @@ OBJECT = re.compile(r'pages/image/(?:(?:jpg|jpeg|png|bmp|webp|gif|tiff?)/[0-9a-f
 
 def digest(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def is_native_direct_image(extension, source_bytes):
+    ext = str(extension).lower().lstrip('.')
+    return (ext in NATIVE_BROWSER_FORMATS and type(source_bytes) is int
+            and 0 < source_bytes <= NATIVE_DIRECT_MAX_BYTES)
 
 
 def image_root(extension, source_digest, files):
