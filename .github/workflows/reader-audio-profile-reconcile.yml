@@ -32,7 +32,7 @@ jobs:
           APPLY: ${{ inputs.apply }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_REF" == refs/heads/tmp-audio-profile-reconcile-20261219 && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
           args=(--output output/audio-profile-reconcile/report.json)
           if [[ "$APPLY" == true ]]; then args+=(--apply); fi
           python -B -m scripts.reconcile_cancelled_audio_profiles "${args[@]}"
