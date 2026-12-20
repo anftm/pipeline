@@ -99,6 +99,29 @@ def check_tiff_page_sequence_hashes_root_and_graph_from_sidecar(tmp_path):
         path: {f"{row['root']}/pages/page-{i:06}.webp" for i in (1, 2)}}
 
 
+def check_mislabeled_native_image_uses_decoded_format(tmp_path):
+    frame = Image.new('RGB', (32, 24), (20, 120, 200))
+    raw = io.BytesIO()
+    frame.save(raw, 'BMP')
+    raw = raw.getvalue()
+    item = {'repo': REPO, 'path': 'books/source.jpg', 'extension': 'jpg',
+            'bytes': len(raw), 'revision': REV}
+    with patch.object(image, 'download', side_effect=lambda _url, path, _token, **_: path.write_bytes(raw)):
+        row, files = image.build_one(item, tmp_path / 'bmp', None, BUCKET, codec='avif')
+    assert row['profile'] == avif.PROFILE
+    assert row['extension'] == 'jpg'
+    output = Path(files[row['path']]).read_bytes()
+    with Image.open(io.BytesIO(output)) as decoded:
+        assert (decoded.format, decoded.size) == ('AVIF', frame.size)
+    tiff = io.BytesIO()
+    frame.save(tiff, 'TIFF')
+    bad = tiff.getvalue()
+    item = {**item, 'bytes': len(bad)}
+    with patch.object(image, 'download', side_effect=lambda _url, path, _token, **_: path.write_bytes(bad)):
+        with TestCase().assertRaisesRegex(ValueError, 'decoded image format differs'):
+            image.build_one(item, tmp_path / 'tiff', None, BUCKET, codec='avif')
+
+
 def check_gif_and_animated_webp_or_png_are_outside_canary(tmp_path):
     frames = [Image.new('RGB', (32, 24), color) for color in ('red', 'blue')]
     for ext in ('gif', 'webp', 'png'):
@@ -364,6 +387,9 @@ class ImageAVIFTests(TestCase):
 
     def test_tiff_sequence_manifest_root_and_reference_walkers(self):
         self.temp_check(check_tiff_page_sequence_hashes_root_and_graph_from_sidecar)
+
+    def test_mislabeled_native_image_uses_decoded_format(self):
+        self.temp_check(check_mislabeled_native_image_uses_decoded_format)
 
     def test_animation_and_oversize_tiff_are_excluded(self):
         self.temp_check(check_gif_and_animated_webp_or_png_are_outside_canary)

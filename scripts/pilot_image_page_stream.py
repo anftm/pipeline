@@ -274,9 +274,18 @@ def _validate_codec(extension, codec, legacy_source_addressed, *, allow_animated
         raise ValueError('AVIF canary excludes non-GIF unsupported inputs and animated first frames')
 
 
+NATIVE_IMAGE_FORMATS = {avif.FORMATS[extension] for extension in avif.NATIVE_BROWSER_FORMATS}
+
+
 def _validate_frame_format(image, extension, codec):
-    if codec == 'avif' and image.format != avif.FORMATS[extension]:
-        raise ValueError('decoded image format differs from canaried source extension')
+    if codec != 'avif' or image.format == avif.FORMATS[extension]:
+        return
+    # A few dataset files are mislabeled but still valid browser-native still
+    # images (for example a BMP saved with a .jpg suffix). Decode by content
+    # identity; unsupported or non-native mismatches remain rejected.
+    if image.format in NATIVE_IMAGE_FORMATS:
+        return
+    raise ValueError('decoded image format differs from canaried source extension')
 
 
 def _image_frames(image, extension, codec):
