@@ -50,7 +50,7 @@ ACKNOWLEDGMENTS = "reader-index/reader_gc_acknowledgments.json"
 # from broad mixed-purpose roots such as objects/, native/, or derived/.
 SCHEDULED_DERIVATIVE = re.compile(
     r'pages/image/(?:jpg|jpeg|png|bmp|webp|gif|tif|tiff)/[0-9a-f]{64}/'
-    r'(?:document\.webp|page-manifest\.json|pages/page-[0-9]{6}\.webp)'
+    r'(?:document\.(?:webp|avif)|page-manifest\.json|pages/page-[0-9]{6}\.webp)'
     r'|chapters/ebook/(?:epub|mobi|azw3|fb2)/[0-9a-f]{64}/[0-9a-f]{16}/'
     r'(?:chapter-manifest\.json|epub-search-index\.json\.gz|chapters/chapter-[0-9]{4,}\.xhtml)'
     r'|documents/(?:web/(?:html|htm|mht|mhtml)/[0-9a-f]{64}/(?:document\.html|document-manifest\.json)'

@@ -1266,6 +1266,17 @@ def _reset_documents_command(store, args, _parser):
     return reset_documents(store, json.loads(args.resource_json or '{}'), apply=args.apply)
 
 
+def _reclaim_native_images_command(store, args, parser):
+    try:
+        from . import reader_image_reclaim as reclaim
+    except ImportError:
+        import reader_image_reclaim as reclaim
+    if args.apply:
+        store.assert_serialized_writer(PROTOCOL)
+    options = json.loads(args.resource_json or "{}")
+    return reclaim.reclaim(store, options, apply=args.apply)
+
+
 def _unify_command(store, args, _parser):
     _, catalog = current(store)
     if catalog.get('derived_pdf_redirects'):
@@ -1367,6 +1378,7 @@ _COMMANDS = {
     'retire': _retire_command,
     'unify': _unify_command,
     'reset-documents': _reset_documents_command,
+    'reclaim-native-images': _reclaim_native_images_command,
     'remove-route': _route_command,
     'restore-route': _route_command,
     'verify-route': _route_command,

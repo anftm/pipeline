@@ -12,7 +12,7 @@ on:
         default: ''
       operation:
         type: choice
-        options: [inspect, unify, ack, retire, withdraw, reset-documents, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
+        options: [inspect, unify, ack, retire, withdraw, reset-documents, reclaim-native-images, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
         default: inspect
       resource_json:
         description: 'Migration requires root identities; optional read-only check_s3=true; apply/resume require external_writers_stopped=true'
@@ -90,6 +90,9 @@ jobs:
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
       - name: Guard original document and legacy reference contracts
         run: python -m unittest tests.test_direct_document_policy tests.test_reader_storage_contract
+      - name: Test native image route reclamation
+        if: inputs.operation == 'reclaim-native-images'
+        run: python -B -m unittest tests.test_reader_image_reclaim tests.test_reader_gc_collect
       - name: Test Lin PDF repair publication
         if: inputs.operation == 'repair-gbk-pdf'
         run: python -B -m unittest tests.test_repair_gbk_pdf tests.test_reader_gbk_repair
@@ -280,7 +283,7 @@ jobs:
           GC_CENTRAL_TOKEN: ${{ (inputs.operation == 'replace-exact-web' || inputs.operation == 'replace-managed-web' || inputs.operation == 'replace-exact-office-report') && github.token || '' }}
           GC_PRODUCER_TOKENS_JSON: ${{ secrets.GC_PRODUCER_TOKENS_JSON }}
           GC_AMBROSSEE_MAINTENANCE_TOKEN: ${{ secrets.GC_AMBROSSEE_MAINTENANCE_20261102 }}
-          READER_PAGES_DISPATCH_TOKEN: ${{ ((vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation","replace-exact-web","replace-exact-office-report","upgrade-web-profile"]'), inputs.operation)) || (inputs.operation == 'verify-pages-lane' && !inputs.apply)) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
+          READER_PAGES_DISPATCH_TOKEN: ${{ ((vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation","replace-exact-web","replace-exact-office-report","upgrade-web-profile","reclaim-native-images"]'), inputs.operation)) || (inputs.operation == 'verify-pages-lane' && !inputs.apply)) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
           READER_V3_PREVIEW_FIRST: ${{ vars.READER_V3_PREVIEW_FIRST || 'false' }}
           READER_V3_DJVU_MIGRATION: ${{ vars.READER_V3_DJVU_MIGRATION || 'false' }}
           READER_DATASET_PRIMARY_ENABLED: ${{ vars.READER_DATASET_PRIMARY_ENABLED || 'false' }}
@@ -426,7 +429,7 @@ jobs:
             withdraw|remove-route|restore-route|verify-route) args+=(--resource-json "$RESOURCE_JSON" --expected-parent "$EXPECTED_PARENT") ;;
             migrate-derived|resume-derived|redirect-derived|finalize-derived-redirects|replace-derived-history|refresh-reader-consumers|reconcile-derived-index|reconcile-sidecar|compact-legacy-history) args+=(--resource-json "$RESOURCE_JSON") ;;
             publish-generation|verify-generation) args+=(--expected-parent "$EXPECTED_PARENT" --wait-seconds 1200) ;;
-            unify|reset-documents) args+=(--resource-json "$RESOURCE_JSON") ;;
+            unify|reset-documents|reclaim-native-images) args+=(--resource-json "$RESOURCE_JSON") ;;
             retire) ;;
             ack) args+=(--surface "$SURFACE") ;;
             inspect) ;;
@@ -527,12 +530,12 @@ jobs:
         if: >-
           steps.operation.outputs.apply == 'true' &&
           steps.operation.outputs.changed == 'true' &&
-          contains(fromJSON('["withdraw","unify","repair-gbk-pdf","optimize-caj-pdf","reset-documents","remove-route","restore-route","migrate-derived","resume-derived","redirect-derived","finalize-derived-redirects","publish-generation"]'), steps.operation.outputs.operation)
+          contains(fromJSON('["withdraw","unify","repair-gbk-pdf","optimize-caj-pdf","reset-documents","reclaim-native-images","remove-route","restore-route","migrate-derived","resume-derived","redirect-derived","finalize-derived-redirects","publish-generation"]'), steps.operation.outputs.operation)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
           PAGES_REPO: ${{ secrets.PAGES_REPO }}
-          READER_PAGES_DISPATCH_TOKEN: ${{ vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation"]'), inputs.operation) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
+          READER_PAGES_DISPATCH_TOKEN: ${{ vars.READER_PAGES_EXACT_ENABLED == 'true' && inputs.apply && contains(fromJSON('["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation","reclaim-native-images"]'), inputs.operation) && secrets.READER_PAGES_DISPATCH_TOKEN || '' }}
           GH_TOKEN: ${{ github.token }}
           GC_PRODUCER_TOKENS_JSON: ${{ secrets.GC_PRODUCER_TOKENS_JSON }}
           GC_AMBROSSEE_MAINTENANCE_TOKEN: ${{ secrets.GC_AMBROSSEE_MAINTENANCE_20261102 }}
@@ -550,7 +553,7 @@ jobs:
           if [[ "$OPERATION" == migrate-derived || "$OPERATION" == resume-derived ]]; then
             python scripts/publish_reader_v3.py check-page-window --resource-json "$RESOURCE_JSON"
           fi
-          if [[ "$READER_PAGES_EXACT_ENABLED" == true && ( "$OPERATION" == unify || "$OPERATION" == repair-gbk-pdf || "$OPERATION" == optimize-caj-pdf || "$OPERATION" == publish-generation ) ]]; then
+          if [[ "$READER_PAGES_EXACT_ENABLED" == true && ( "$OPERATION" == unify || "$OPERATION" == repair-gbk-pdf || "$OPERATION" == optimize-caj-pdf || "$OPERATION" == publish-generation || "$OPERATION" == reclaim-native-images ) ]]; then
             python -B -m scripts.reader_pages_release --publication output/v3/publication.json --output output/v3/pages-release.json
           else
             python scripts/publish_search_reader_index.py --pinned-only
@@ -560,7 +563,7 @@ jobs:
         if: >-
           steps.operation.outputs.apply == 'true' &&
           steps.operation.outputs.changed == 'true' &&
-          contains(fromJSON('["withdraw","unify","repair-gbk-pdf","optimize-caj-pdf","reset-documents","remove-route","restore-route","migrate-derived","resume-derived","redirect-derived","finalize-derived-redirects","publish-generation"]'), steps.operation.outputs.operation)
+          contains(fromJSON('["withdraw","unify","repair-gbk-pdf","optimize-caj-pdf","reset-documents","reclaim-native-images","remove-route","restore-route","migrate-derived","resume-derived","redirect-derived","finalize-derived-redirects","publish-generation"]'), steps.operation.outputs.operation)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_INPUT_TOKEN: ${{ secrets.HF_INPUT_TOKEN }}

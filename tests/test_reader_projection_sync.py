@@ -63,7 +63,7 @@ class ReaderProjectionSyncTests(unittest.TestCase):
         publish = next(item for item in steps if item.get('name') == 'Publish the pinned projection to Pages')
         ack = next(item for item in steps if item.get('id') == 'ack')
         for step in (publish, ack):
-            for operation in ('unify', 'repair-gbk-pdf', 'optimize-caj-pdf', 'withdraw', 'reset-documents', 'remove-route', 'restore-route',
+            for operation in ('unify', 'repair-gbk-pdf', 'optimize-caj-pdf', 'withdraw', 'reset-documents', 'reclaim-native-images', 'remove-route', 'restore-route',
                               'migrate-derived', 'resume-derived', 'redirect-derived',
                               'finalize-derived-redirects', 'publish-generation'):
                 self.assertTrue(condition(step['if'], operation=operation, changed='true'))
@@ -188,6 +188,7 @@ class ReaderProjectionSyncTests(unittest.TestCase):
             'withdraw': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],
             'unify': ['--resource-json', '{"key":"fixture"}'],
             'reset-documents': ['--resource-json', '{"key":"fixture"}'],
+            'reclaim-native-images': ['--resource-json', '{"key":"fixture"}'],
             'remove-route': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],
             'restore-route': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],
             'verify-route': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],

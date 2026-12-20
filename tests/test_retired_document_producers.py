@@ -113,11 +113,12 @@ class RetiredDocumentProducerTests(unittest.TestCase):
 
     def test_v3_unify_and_status_remain_available_but_old_text_operations_stop(self):
         workflow = (ROOT / 'reader-v3-publish.yml').read_text()
-        self.assertIn('unify|reset-documents)', workflow)
+        self.assertIn('unify|reset-documents|reclaim-native-images)', workflow)
         config = yaml.safe_load(workflow)
         inputs = config.get('on', config.get(True))['workflow_dispatch']['inputs']
         self.assertEqual(inputs['operation']['options'],
                          ['inspect', 'unify', 'ack', 'retire', 'withdraw', 'reset-documents',
+                          'reclaim-native-images',
                           'remove-route', 'restore-route', 'verify-route', 'migrate-derived', 'resume-derived',
                           'redirect-derived', 'finalize-derived-redirects', 'replace-derived-history',
                           'replace-exact-web', 'verify-exact-web', 'replace-managed-web', 'verify-managed-web',
