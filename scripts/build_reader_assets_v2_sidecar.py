@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import json
 import os
@@ -80,15 +81,53 @@ def add_pdf_streams(files: dict, payload: dict, bucket: str) -> None:
     return None
 
 
+RELEASE_PUBLISH_WORKERS = 32
+RELEASE_PUBLISH_WORKERS_MAX = 64
+
+
+def _release_publish_workers() -> int:
+    raw = os.environ.get("READER_SIDECAR_RELEASE_WORKERS", str(RELEASE_PUBLISH_WORKERS))
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("READER_SIDECAR_RELEASE_WORKERS must be an integer") from None
+    if not 1 <= workers <= RELEASE_PUBLISH_WORKERS_MAX:
+        raise ValueError("READER_SIDECAR_RELEASE_WORKERS must be between 1 and 64")
+    return workers
+
+
+def _publish_handoff_updates(updates: dict, publish) -> None:
+    """Write independent CAS-protected handoffs concurrently within a bounded pool."""
+    items = list(updates.items())
+    if not items:
+        return
+    workers = min(_release_publish_workers(), len(items))
+    if workers == 1:
+        for path, record in items:
+            publish(path, record)
+        return
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="reader-handoff")
+    try:
+        futures = [pool.submit(publish, path, record) for path, record in items]
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+
+
 def release_processing_roots(indexes: list[dict], generation: str, read, publish, retired=None,
                              absent=frozenset(), retired_many=None) -> int:
     """Release only newly handed-off roots; retained released roots are read-only."""
     results = [entry for payload in indexes for entry in payload.get("files", [])
                if isinstance(entry, dict)]
     updates = reader_lifecycle.processing_handoffs(results, generation, read, retired=retired,
-                                                   absent=absent, retired_many=retired_many)
-    for path, record in updates.items():
-        publish(path, record)
+                                                   absent=absent, retired_many=retired_many,
+                                                   workers=8)
+    _publish_handoff_updates(updates, publish)
     return sum(path.startswith('reader-index/processing/') for path in updates)
 
 

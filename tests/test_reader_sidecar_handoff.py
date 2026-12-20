@@ -1,6 +1,7 @@
 from pathlib import Path
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -181,6 +182,34 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
             self.assertEqual(len(hints),1)
             self.assertNotIn('native/ebook/',str(hints))
             self.assertEqual(next(x for x in result['files'] if x['key']=='other')['fallback'],old)
+
+    def test_parallel_release_publishes_every_media_root_and_hint(self):
+        bucket = "vomebook/reader-assets-v2"
+        entries, values = [], {}
+        for number in range(40):
+            digest = f"{number:064x}"
+            root = f"media/audio/mp3/{digest}"
+            path = f"reader-index/processing/stream-upload-{number:032x}.json"
+            entries.append({"key": f"VoiceOfML/Test\0audio-{number}.mp3",
+                            "object": root + "/audio.webm", "processing_roots": [path]})
+            values[path] = processing_record(
+                [{"bucket": bucket, "root": root}], "reader-stream-upload", {"run_id": str(number)})
+        written, lock = [], threading.Lock()
+
+        def publish(name, value):
+            with lock:
+                written.append(name)
+                values[name] = value
+
+        count = sidecar.release_processing_roots([{"files": entries}], "d" * 32,
+                                                 values.__getitem__, publish)
+        self.assertEqual(count, 40)
+        self.assertEqual(sum(name.startswith('reader-index/processing/') for name in written), 40)
+        self.assertEqual(sum(name.startswith('reader-index/gc/retirements/') for name in written), 40)
+        for entry in entries:
+            path = entry["processing_roots"][0]
+            self.assertEqual(values[path]["status"], "released")
+            self.assertEqual(values[path]["generation"], "d" * 32)
 
     def test_verified_text_roots_use_the_same_explicit_catalog_handoff(self):
         bucket = "vomebook/reader-assets-v2"

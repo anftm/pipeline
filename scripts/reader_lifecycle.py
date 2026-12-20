@@ -168,7 +168,8 @@ def _validate_retired_processing_records(recovered, absent, owners):
         # written back, nor is its original generation rewritten.
 
 
-def processing_handoffs(results, generation, read, retired=None, absent=frozenset(), retired_many=None):
+def processing_handoffs(results, generation, read, retired=None, absent=frozenset(), retired_many=None,
+                        workers=4):
     """Validate every owner before batching releases; never release foreign roots.
 
     ``retired`` may independently verify a missing, historically retired path;
@@ -194,9 +195,11 @@ def processing_handoffs(results, generation, read, retired=None, absent=frozense
                 raise
             recovered = retired(path, owners[path])
             return missing if recovered is None else recovered
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError('read workers must be between 1 and 8')
     if not set(absent) <= owners.keys():
         raise ValueError('absent processing root is not owned by these results')
-    for path, record in zip(paths, ordered_reads(inspect, paths)):
+    for path, record in zip(paths, ordered_reads(inspect, paths, workers=workers)):
         if record is missing:
             continue
         _release_processing_handoff(updates, path, record, owners[path], generation)
