@@ -175,7 +175,7 @@ class V3PublicationTests(unittest.TestCase):
         self.assertNotIn("workflow_run", workflow[True])
         self.assertFalse(workflow[True]["workflow_dispatch"]["inputs"]["apply"]["default"])
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["operation"]["options"],
-                         ["inspect", "unify", "ack", "retire", "withdraw", "reset-documents",
+                         ["inspect", "unify", "ack", "retire", "retire-rollback-roots", "withdraw", "reset-documents",
                           "reclaim-native-images",
                           "remove-route", "restore-route", "verify-route", "migrate-derived", "resume-derived",
                           "redirect-derived", "finalize-derived-redirects", "replace-derived-history",
