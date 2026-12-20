@@ -32,6 +32,24 @@ S3_READBACK_COOLDOWN_SECONDS = 300
 _s3_readback_retry_at = 0.0
 
 
+RETIRED_INDEX_FIELD = "retired_keys"
+SOURCE_RETIRED_FIELD = "reader_retired_keys"
+SOURCE_RELOCATIONS_FIELD = "reader_relocations"
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _validate_source_keys(values, label):
+    if not isinstance(values, list):
+        raise ValueError(f"invalid {label}")
+    result = set()
+    for key in values:
+        if (not isinstance(key, str) or not key or key.count("\0") != 1
+                or not all(key.split("\0", 1)) or key in result):
+            raise ValueError(f"invalid {label}")
+        result.add(key)
+    return result
+
+
 def validate_index(value: dict, path: str) -> dict:
     if (not isinstance(value, dict) or not isinstance(value.get("files"), list)
             or not isinstance(value.get("failures", []), list)):
@@ -40,7 +58,200 @@ def validate_index(value: dict, path: str) -> dict:
         if any(not isinstance(entry, dict) or not isinstance(entry.get("key"), str)
                or not entry["key"] for entry in value.get(field, [])):
             raise ValueError(f"invalid Reader stream {field}: {path}")
+    if RETIRED_INDEX_FIELD in value:
+        _validate_source_keys(value[RETIRED_INDEX_FIELD], f"Reader stream {RETIRED_INDEX_FIELD}: {path}")
     return value
+
+
+def index_tombstones(index: dict) -> set[str]:
+    if not isinstance(index, dict) or RETIRED_INDEX_FIELD not in index:
+        return set()
+    return _validate_source_keys(index[RETIRED_INDEX_FIELD],
+                                 f"Reader stream {RETIRED_INDEX_FIELD}")
+
+
+def clean_index_tombstones(index: dict, tombstones) -> dict:
+    """Return an index copy with retired mappings and tombstones removed."""
+    keys = set(tombstones or ())
+    result = {key: value for key, value in index.items() if key != RETIRED_INDEX_FIELD}
+    for field in ("files", "failures"):
+        if field in result:
+            result[field] = [entry for entry in result[field]
+                             if not (isinstance(entry, dict) and entry.get("key") in keys)]
+    return result
+
+
+def payload_retired_keys(payload) -> set[str]:
+    if not isinstance(payload, dict) or SOURCE_RETIRED_FIELD not in payload:
+        return set()
+    return _validate_source_keys(payload[SOURCE_RETIRED_FIELD], "source retired keys")
+
+
+def payload_relocations(payload) -> dict[str, dict]:
+    if not isinstance(payload, dict) or SOURCE_RELOCATIONS_FIELD not in payload:
+        return {}
+    value = payload[SOURCE_RELOCATIONS_FIELD]
+    if not isinstance(value, dict) or len(value) > 4096:
+        raise ValueError("invalid source relocations")
+    result = {}
+    for key, hint in value.items():
+        if (not isinstance(key, str) or not key or key.count("\0") != 1
+                or not all(key.split("\0", 1))
+                or not isinstance(hint, dict) or set(hint) != {"source", "source_sha256"}):
+            raise ValueError("invalid source relocation hint")
+        source = hint["source"]
+        if (not isinstance(source, str) or not source or source.count("\0") != 1
+                or not all(source.split("\0", 1)) or source == key
+                or not isinstance(hint["source_sha256"], str)
+                or not SHA256.fullmatch(hint["source_sha256"])):
+            raise ValueError("invalid source relocation hint")
+        result[key] = {"source": source, "source_sha256": hint["source_sha256"]}
+    return result
+
+
+def source_change_metadata(path) -> tuple[set[str], dict[str, dict]]:
+    """Read optional relocation metadata from a converter search-data file.
+
+    Older or hand-written converter inputs have no metadata; a missing file is
+    tolerated here because the caller's normal selection path reports it.
+    """
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set(), {}
+    if not isinstance(payload, dict):
+        return set(), {}
+    return payload_retired_keys(payload), payload_relocations(payload)
+
+
+def _entry_key_parts(key):
+    if not isinstance(key, str) or key.count("\0") != 1:
+        return None
+    repo, path = key.split("\0", 1)
+    if not repo or not path:
+        return None
+    return repo, path
+
+
+def _entry_source_extension(entry, key=None):
+    value = entry.get("source_extension")
+    if isinstance(value, str) and value:
+        return value.lower().lstrip(".")
+    key = entry.get("key") if key is None else key
+    parts = _entry_key_parts(key)
+    if parts is None:
+        return ""
+    path = parts[1]
+    return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
+def matching_relocation(previous, item, *, digest=None, hint=None, retired_keys=(),
+                        accept=None, extension=None, path_policy=None):
+    """Find a reusable successful mapping for identical source bytes.
+
+    The old and new keys must differ. Candidates are restricted to the same
+    repository and source extension; producers add path-sensitive or profile
+    restrictions through ``accept`` and ``path_policy``. A hint merely prefers
+    one old key; invalid hints fall back to the verified digest search.
+    Retired paths are preferred so a move replaces the old mapping instead of
+    keeping both.
+    """
+    if not isinstance(previous, dict):
+        return None
+    new_key = f"{item['repo']}\0{item['path']}"
+    new_extension = (extension or item.get("extension") or "").lower().lstrip(".")
+    files = {entry.get("key"): entry for entry in previous.get("files", [])
+             if isinstance(entry, dict) and isinstance(entry.get("key"), str)}
+    preferred = None
+    if hint is not None:
+        if not isinstance(hint, dict) or set(hint) != {"source", "source_sha256"}:
+            raise ValueError("invalid source relocation hint")
+        preferred = hint["source"]
+        if not isinstance(hint["source_sha256"], str) or not SHA256.fullmatch(hint["source_sha256"]):
+            raise ValueError("invalid source relocation hint")
+        digest = hint["source_sha256"]
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        return None
+    if not isinstance(preferred, str) or not preferred:
+        preferred = None
+    retired = set(retired_keys or ())
+    candidates = []
+    for key, entry in files.items():
+        if key == new_key or entry.get("source_sha256") != digest:
+            continue
+        parts = _entry_key_parts(key)
+        if parts is None or parts[0] != item["repo"]:
+            continue
+        if _entry_source_extension(entry, key) != new_extension:
+            continue
+        if accept is not None and not accept(entry):
+            continue
+        if path_policy is not None and not path_policy(key, new_key, entry):
+            continue
+        candidates.append((key != preferred, key not in retired, key, entry))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+    return candidates[0][3]
+
+
+def matching_retired_keys(previous, item, digest, retired_keys=(), *, extension=None):
+    """Return retired mappings with the same repo, source extension and bytes."""
+    if (not isinstance(previous, dict) or not isinstance(digest, str)
+            or not SHA256.fullmatch(digest)):
+        return set()
+    retired = set(retired_keys or ())
+    if not retired:
+        return set()
+    new_extension = (extension or item.get("extension") or "").lower().lstrip(".")
+    result = set()
+    for entry in previous.get("files", []):
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        if key not in retired or entry.get("source_sha256") != digest:
+            continue
+        parts = _entry_key_parts(key)
+        if parts is None or parts[0] != item["repo"]:
+            continue
+        if _entry_source_extension(entry, key) != new_extension:
+            continue
+        result.add(key)
+    return result
+
+
+def retired_index_keys(index, retired_keys=()) -> set[str]:
+    """Return retired source keys that are still stored in this index."""
+    retired = set(retired_keys or ())
+    if not retired or not isinstance(index, dict):
+        return set()
+    present = set()
+    for field in ("files", "failures"):
+        for entry in index.get(field, []):
+            if isinstance(entry, dict) and entry.get("key") in retired:
+                present.add(entry["key"])
+    return present
+
+
+def relocated_entry(previous_entry, item, *, digest=None) -> dict:
+    """Copy a reusable mapping to the source's new key without old path residue."""
+    old = previous_entry
+    repo, _path = _entry_key_parts(old["key"])
+    new_key = f"{item['repo']}\0{item['path']}"
+    entry = dict(old)
+    entry["key"] = new_key
+    if "repo" in entry or repo != item["repo"]:
+        entry["repo"] = item["repo"]
+    if "source_path" in entry:
+        entry["source_path"] = item["path"]
+    elif "path" in entry:
+        entry["path"] = item["path"]
+    entry["source_revision"] = item["revision"]
+    if digest is not None:
+        entry["source_sha256"] = digest
+    entry.pop("checkpointed_at", None)
+    entry.pop("processing_roots", None)
+    return entry
 
 
 def read_index(bucket: str, path: str, token: str | None, kind: str) -> dict:
@@ -168,17 +379,27 @@ def _merge_failure_entry(files, errors, failure, kind, source_revisions=None):
 
 
 def merge_indexes(previous: dict, entries: list[dict], failures: list[dict], kind: str, *,
-                  source_revisions=None) -> dict:
+                  source_revisions=None, retired_keys=None, persist_tombstones=False) -> dict:
     source_revisions = source_revisions_authority(source_revisions)
-    files = {entry["key"]: entry for entry in previous.get("files", [])}
-    errors = {entry["key"]: entry for entry in previous.get("failures", [])}
+    tombstones = set(retired_keys or ()) | index_tombstones(previous)
+    files = {entry["key"]: entry for entry in previous.get("files", [])
+             if entry.get("key") not in tombstones}
+    errors = {entry["key"]: entry for entry in previous.get("failures", [])
+              if entry.get("key") not in tombstones}
     for entry in entries:
+        if entry.get("key") in tombstones:
+            continue
         _merge_success_entry(files, errors, entry, kind, source_revisions)
     for failure in failures:
+        if failure.get("key") in tombstones:
+            continue
         _merge_failure_entry(files, errors, failure, kind, source_revisions)
-    return {"version": 1, "kind": kind,
-            "files": [files[key] for key in sorted(files)],
-            "failures": [errors[key] for key in sorted(errors)]}
+    result = {"version": 1, "kind": kind,
+              "files": [files[key] for key in sorted(files)],
+              "failures": [errors[key] for key in sorted(errors)]}
+    if persist_tombstones and tombstones:
+        result[RETIRED_INDEX_FIELD] = sorted(tombstones)
+    return result
 
 
 def completed_revisions(index: dict, retry_failures: bool = False) -> dict[str, str]:
@@ -418,7 +639,8 @@ def _commit_checkpoint(bucket, path, checkpoint, payload, token, kind):
 
 def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dict],
                        failures: list[dict], uploads: dict[str, str], work: Path,
-                       token: str | None, *, apply: bool, kind: str, source_revisions=None) -> dict:
+                       token: str | None, *, apply: bool, kind: str, source_revisions=None,
+                       retired_keys=None, persist_tombstones=False) -> dict:
     """Protect/upload content before the index; even all-failed batches persist."""
     # No chapter producer, including repair jobs, may recreate the retired
     # CHM full-book EPUB namespace. Check before writing processing roots or
@@ -427,7 +649,8 @@ def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dic
     _prohibit_chm_upload(uploads)
     _stamp_failures(failures)
     roots = _stage_entries(bucket, entries, kind, work)
-    payload = merge_indexes(previous, entries, failures, kind, source_revisions=source_revisions)
+    payload = merge_indexes(previous, entries, failures, kind, source_revisions=source_revisions,
+                            retired_keys=retired_keys, persist_tombstones=persist_tombstones)
     checkpoint = work / "checkpoint.json"
     checkpoint.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     if apply:
@@ -481,21 +704,29 @@ def _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_
 
 def merge_shards(canonical: dict, shards: list[tuple[int, dict]], kind: str,
                  source_extensions: set[str], shard_count: int = 8, *,
-                 source_revisions=None) -> dict:
+                 source_revisions=None, tombstones=None) -> dict:
     """Ignore stale full-index copies belonging to other extensions/shards."""
     source_revisions = source_revisions_authority(source_revisions)
-    result = canonical
+    retired = set(tombstones or ()) | index_tombstones(canonical)
+    for _shard, payload in shards:
+        validate_index(payload, f"shard {_shard}")
+        retired |= index_tombstones(payload)
+    result = clean_index_tombstones(canonical, retired)
     for shard, payload in shards:
-        validate_index(payload, f"shard {shard}")
-        result = _merge_shard_payload(kind, result, payload, shard, source_extensions,
+        cleaned = clean_index_tombstones(payload, retired)
+        result = _merge_shard_payload(kind, result, cleaned, shard, source_extensions,
                                       shard_count, source_revisions)
-    return result
+    return clean_index_tombstones(result, retired)
 
 
 def run_documents(selected: list[dict], *, bucket: str, token: str | None, limit: int,
                   retry_failures: bool, strict: bool, apply: bool, prefix: str,
-                  kind: str, build, work: Path, checkpoint_every: int = 10) -> int:
+                  kind: str, build, work: Path, checkpoint_every: int = 10,
+                  retired_keys=(), relocations=None, accept=None, path_policy=None) -> int:
     attempts, converted, failed = 0, 0, 0
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    relocation_enabled = bool(retirements or hints)
     categories = sorted({f"{prefix}/{item['extension']}" for item in selected})
     for category in categories:
         path = f"{category}/index.json"
@@ -505,23 +736,47 @@ def run_documents(selected: list[dict], *, bucket: str, token: str | None, limit
                    and completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
         if limit:
             pending = pending[:max(0, limit - attempts)]
+        category_tombstones = retired_index_keys(previous, retirements)
         for start in range(0, len(pending), checkpoint_every):
             entries, failures, uploads = [], [], {}
             batch_work = work / category.replace("/", "_") / str(start)
             batch_work.mkdir(parents=True, exist_ok=True)
             for number, item in enumerate(pending[start:start + checkpoint_every]):
                 attempts += 1
+                key = f"{item['repo']}\0{item['path']}"
                 try:
-                    entry, files = build(item, batch_work / str(number), token, bucket)
+                    entry = None
+                    if relocation_enabled:
+                        old = matching_relocation(previous, item, hint=hints.get(key),
+                                                  retired_keys=retirements, accept=accept,
+                                                  path_policy=path_policy)
+                        if old is not None:
+                            entry, files = relocated_entry(old, item), {}
+                    if entry is None:
+                        if relocation_enabled:
+                            def relocate(_item, digest, base=previous):
+                                match = matching_relocation(base, _item, digest=digest,
+                                                            retired_keys=retirements, accept=accept,
+                                                            path_policy=path_policy)
+                                return relocated_entry(match, _item) if match is not None else None
+                            entry, files = build(item, batch_work / str(number), token, bucket,
+                                                 relocate=relocate)
+                        else:
+                            entry, files = build(item, batch_work / str(number), token, bucket)
                     entries.append(entry)
                     uploads.update(files)
                     converted += 1
+                    category_tombstones.update(matching_retired_keys(
+                        previous, item, entry.get("source_sha256"), retirements))
                 except Exception as error:
                     failures.append(source_failure(item, error))
                     failed += 1
                     print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}", flush=True)
+            extra = {}
+            if category_tombstones or previous.get("retired_keys"):
+                extra["retired_keys"] = sorted(category_tombstones)
             previous = publish_checkpoint(bucket, path, previous, entries, failures, uploads,
-                                          batch_work, token, apply=apply, kind=kind)
+                                          batch_work, token, apply=apply, kind=kind, **extra)
             print(f"checkpoint={path} converted={len(entries)} failures={len(failures)} apply={apply}", flush=True)
             shutil.rmtree(batch_work)
     print(f"attempted={attempts} converted={converted} failures={failed}", flush=True)

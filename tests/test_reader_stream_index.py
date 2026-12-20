@@ -712,5 +712,371 @@ class FormatProducerRegressionTests(unittest.TestCase):
                                                 capture_output=True, text=True)
                         self.assertEqual(result.returncode == 0, valid, result.stderr)
 
+
+class ReaderRelocationTests(unittest.TestCase):
+    def test_relocation_requires_matching_bytes_profile_and_path_policy(self):
+        old_key = "repo\0old/film.mp4"
+        retired = {old_key}
+        old = {"key": old_key, "repo": "repo", "path": "old/film.mp4",
+               "extension": "mp4", "source_revision": "old", "source_sha256": "a" * 64,
+               "object": "media/video/mp4/hash/video.mp4", "profile": "modern",
+               "checkpointed_at": "2025-01-01T00:00:00+00:00", "processing_roots": ["x"]}
+        previous = {"files": [old]}
+        item = {"repo": "repo", "path": "new/film.mp4", "extension": "mp4", "revision": "new"}
+        match = index.matching_relocation(previous, item, digest="a" * 64,
+                                           retired_keys=retired, accept=lambda e: e["profile"] == "modern")
+        self.assertEqual(match["key"], old_key)
+        self.assertIsNone(index.matching_relocation(previous, item, digest="b" * 64,
+                                                     retired_keys=retired))
+        self.assertIsNone(index.matching_relocation(previous, item, digest="a" * 64,
+                                                     retired_keys=retired, accept=lambda e: False))
+        relocated = index.relocated_entry(match, item)
+        self.assertEqual(relocated["key"], "repo\0new/film.mp4")
+        self.assertEqual(relocated["path"], "new/film.mp4")
+        self.assertEqual(relocated["source_revision"], "new")
+        self.assertNotIn("checkpointed_at", relocated)
+        self.assertNotIn("processing_roots", relocated)
+        self.assertEqual(old["path"], "old/film.mp4")
+        # Path-sensitive formats only reuse within one directory.
+        html_old = {"key": "repo\0docs/old.html", "repo": "repo", "source_revision": "old",
+                    "source_sha256": "c" * 64, "object": "obj", "manifest": "manifest"}
+        html_previous = {"files": [html_old]}
+        def same_dir(old_key, new_key, _entry):
+            return old_key.split("\0", 1)[1].rsplit("/", 1)[0] == new_key.split("\0", 1)[1].rsplit("/", 1)[0]
+        same = {"repo": "repo", "path": "docs/new.html", "extension": "html", "revision": "new"}
+        moved = {"repo": "repo", "path": "other/new.html", "extension": "html", "revision": "new"}
+        self.assertIsNotNone(index.matching_relocation(html_previous, same, digest="c" * 64,
+                                                       path_policy=same_dir))
+        self.assertIsNone(index.matching_relocation(html_previous, moved, digest="c" * 64,
+                                                    path_policy=same_dir))
+
+    def test_source_change_metadata_validates_and_missing_is_empty(self):
+        self.assertEqual(index.source_change_metadata("/definitely/missing/search.json"), (set(), {}))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "search.json"
+            path.write_text(json.dumps({"reader_retired_keys": ["repo\0old.txt"],
+                                        "reader_relocations": {
+                                            "repo\0new.txt": {
+                                                "source": "repo\0old.txt",
+                                                "source_sha256": "a" * 64}}}))
+            retired, relocations = index.source_change_metadata(path)
+            self.assertEqual(retired, {"repo\0old.txt"})
+            self.assertEqual(relocations["repo\0new.txt"]["source"], "repo\0old.txt")
+            path.write_text(json.dumps({"reader_relocations": {"bad": {}}}))
+            with self.assertRaises(ValueError):
+                index.source_change_metadata(path)
+
+    def test_tombstones_clean_previous_and_persist_only_for_shards(self):
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.epub"
+        previous = {"files": [{"key": old_key, "source_revision": "old"},
+                              {"key": keep_key, "source_revision": "keep"}],
+                    "failures": [{"key": old_key, "source_revision": "old"}]}
+        entry = {"key": new_key, "source_revision": "new", "source_sha256": "a" * 64,
+                 "root": "chapters/ebook/epub/hash/v1",
+                 "manifest": "chapters/ebook/epub/hash/v1/chapter-manifest.json"}
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            shard = index.publish_checkpoint(BUCKET, "chapters/ebook/epub/index-00.json", previous,
+                                             [entry], [], {}, work, None, apply=False,
+                                             kind="ebook-chapter-stream-index",
+                                             retired_keys={old_key}, persist_tombstones=True)
+            self.assertEqual({e["key"] for e in shard["files"]}, {new_key, keep_key})
+            self.assertEqual(shard["failures"], [])
+            self.assertEqual(shard["retired_keys"], [old_key])
+            direct = index.publish_checkpoint(BUCKET, "documents/web/html/index.json", previous,
+                                              [entry], [], {}, work, None, apply=False,
+                                              kind="web-document-stream-index",
+                                              retired_keys={old_key})
+            self.assertEqual({e["key"] for e in direct["files"]}, {new_key, keep_key})
+            self.assertNotIn("retired_keys", direct)
+
+    def test_merge_shards_collects_tombstones_and_removes_from_canonical(self):
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.epub"
+        shard = index.shard_for(new_key, 8)
+        canonical = {"version": 1, "kind": "ebook-chapter-stream-index",
+                     "files": [{"key": old_key}, {"key": keep_key}], "failures": []}
+        payload = {"version": 1, "kind": "ebook-chapter-stream-index",
+                   "files": [{"key": old_key}, {"key": new_key}], "failures": [],
+                   "retired_keys": [old_key]}
+        merged = index.merge_shards(canonical, [(shard, payload)],
+                                    "ebook-chapter-stream-index", {"epub"})
+        self.assertEqual({e["key"] for e in merged["files"]}, {new_key, keep_key})
+        self.assertNotIn("retired_keys", merged)
+        from scripts import finalize_image_index
+        image_old = "repo\0old.jpg"
+        image_new = "repo\0new.jpg"
+        image_keep = "repo\0keep.jpg"
+        image_shard = index.shard_for(image_new, 8)
+        result = finalize_image_index.merge(
+            {"version": 1, "kind": "image-stream-index",
+             "files": [{"key": image_old}, {"key": image_keep}]},
+            [(image_shard, {"version": 1, "kind": "image-stream-index",
+                            "files": [{"key": image_old, "source_revision": "old"},
+                                      {"key": image_new, "source_revision": "new"}],
+                            "retired_keys": [image_old]})],
+            tombstones={image_old})
+        self.assertEqual({e["key"] for e in result["files"]}, {image_new, image_keep})
+        only_new = finalize_image_index.merge(
+            {"version": 1, "kind": "image-stream-index",
+             "files": [{"key": image_old}, {"key": "repo\0tombstoned.jpg"}],
+             "retired_keys": [image_old, "repo\0tombstoned.jpg"]},
+            [(image_shard, {"version": 1, "kind": "image-stream-index",
+                            "files": [{"key": image_new, "source_revision": "new"}]})])
+        self.assertEqual([e["key"] for e in only_new["files"]], [image_new])
+
+    def test_finalizer_rewrites_shards_without_tombstoned_paths(self):
+        from scripts import finalize_ebook_indexes as finalizer
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.docx"
+        shard = index.shard_for(new_key, 8)
+        canonical_path = "chapters/ebook/epub/index.json"
+        shard_path = f"chapters/ebook/epub/index-{shard:02d}.json"
+        old = {"key": old_key, "source_revision": "old", "source_extension": "epub"}
+        new = {"key": new_key, "source_revision": "new", "source_extension": "epub"}
+        keep = {"key": keep_key, "source_revision": "office"}
+        values = {canonical_path: {"version": 1, "kind": "ebook-chapter-stream-index",
+                                   "files": [old, keep], "failures": []},
+                  shard_path: {"version": 1, "kind": "ebook-chapter-stream-index",
+                               "files": [old, new], "failures": [],
+                               "retired_keys": [old_key]}}
+        client = Mock()
+        client.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": shard_path}]}]
+        def get(**kwargs):
+            return {"Body": io.BytesIO(json.dumps(values[kwargs["Key"]]).encode())}
+        def put(**kwargs):
+            values[kwargs["Key"]] = json.loads(kwargs["Body"])
+        client.get_object.side_effect = get
+        client.put_object.side_effect = put
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                patch("sys.argv", ["finalize", "--extension", "epub"]), \
+                patch.object(finalizer.boto3, "client", return_value=client):
+            self.assertEqual(finalizer.main(), 0)
+        self.assertEqual({e["key"] for e in values[canonical_path]["files"]}, {new_key, keep_key})
+        self.assertEqual({e["key"] for e in values[shard_path]["files"]}, {new_key})
+        self.assertNotIn("retired_keys", values[canonical_path])
+        self.assertNotIn("retired_keys", values[shard_path])
+
+    def test_media_relocates_moved_source_without_conversion(self):
+        old_key = "repo\0old/a.mp3"
+        new_key = "repo\0new/a.mp3"
+        old = {"key": old_key, "repo": "repo", "path": "old/a.mp3", "extension": "mp3",
+               "source_revision": "old", "source_sha256": "a" * 64,
+               "mode": "audio", "bucket": media.TARGET_BUCKET,
+               "object": "media/audio/mp3/hash/audio.mp3", "profile": None}
+        item = {"repo": "repo", "path": "new/a.mp3", "extension": "mp3",
+                "revision": "new", "source_bytes": 10}
+        args = SimpleNamespace(kind="audio", bucket=media.TARGET_BUCKET, apply=False, strict=True,
+                               workers=1, checkpoint_every=10, upgrade_profiles=False,
+                               boost_canary=False, shard_count=8)
+        seen = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            seen.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "media-stream-index",
+                    "files": [{"key": new_key, "repo": "repo", "extension": "mp3",
+                               "source_sha256": "a" * 64, "source_revision": "new"}],
+                    "retired_keys": sorted(call_kwargs.get("retired_keys", []))}
+        with patch.object(media, "build_one", side_effect=AssertionError("must not convert")), \
+                patch.object(media, "publish_checkpoint", side_effect=fake_checkpoint):
+            self.assertEqual(media._publish_selected(
+                args, [item], {"files": [old]}, "media/audio", "index-00.json", None,
+                lookup={"files": [old]}, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "a" * 64}}), 0)
+        self.assertEqual(len(seen), 1)
+        c_args, c_kwargs = seen[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["path"], "new/a.mp3")
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_web_relocation_reuses_same_directory_but_converts_moved_directory(self):
+        old_key = "repo\0docs/old.html"
+        new_key = "repo\0docs/new.html"
+        moved_key = "repo\0other/new.html"
+        old = {"key": old_key, "repo": "repo", "path": "docs/old.html", "extension": "html",
+               "source_revision": "old", "source_sha256": "b" * 64,
+               "mode": "document-stream", "bucket": web.TARGET_BUCKET,
+               "object": "documents/web/html/hash/document.html",
+               "manifest": "documents/web/html/hash/document-manifest.json",
+               "profile": web.STANDALONE_WEB_PROFILE}
+        def build_case(item, previous, build):
+            outcomes = []
+            def checkpoint(_bucket, _path, previous_index, entries, failures, uploads, _work,
+                           _token, *, apply, kind, **kwargs):
+                from scripts.reader_stream_index import merge_indexes
+                result = merge_indexes(previous_index, entries, failures, kind,
+                                       retired_keys=kwargs.get("retired_keys"))
+                outcomes.append(result)
+                return result
+            with patch.object(index, "read_index", return_value=previous), \
+                    patch.object(index, "publish_checkpoint", side_effect=checkpoint):
+                status = index.run_documents(
+                    [item], bucket=web.TARGET_BUCKET, token=None, limit=10,
+                    retry_failures=False, strict=True, apply=True,
+                    prefix="documents/web", kind="web-document-stream-index",
+                    build=build, work=Path(tempfile.mkdtemp()),
+                    retired_keys={old_key},
+                    relocations={new_key: {"source": old_key, "source_sha256": "b" * 64}})
+            return status, outcomes
+        reuse_item = {"repo": "repo", "path": "docs/new.html", "extension": "html", "revision": "new"}
+        build = Mock(side_effect=AssertionError("must not convert"))
+        status, outcomes = build_case(reuse_item, {"files": [old], "failures": []}, build)
+        self.assertEqual(status, 0)
+        build.assert_not_called()
+        self.assertEqual([e["key"] for e in outcomes[0]["files"]], [new_key])
+        moved_item = {"repo": "repo", "path": "other/new.html", "extension": "html", "revision": "new"}
+        def moved_build(item, work, token, bucket, relocate=None):
+            return {"key": moved_key, "repo": "repo", "path": "other/new.html",
+                    "extension": "html", "source_revision": "new", "source_sha256": "9" * 64,
+                    "mode": "document-stream", "bucket": web.TARGET_BUCKET,
+                    "object": "documents/web/html/other/document.html",
+                    "manifest": "documents/web/html/other/document-manifest.json"}, {}
+        status, outcomes = build_case(moved_item, {"files": [old], "failures": []}, moved_build)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["key"] for e in outcomes[0]["files"]], [moved_key])
+        self.assertNotIn(old_key, {e["key"] for e in outcomes[0]["files"]})
+
+    def test_ebook_relocates_moved_source_across_shards_without_download(self):
+        from scripts import pilot_epub_chapters as chapters
+        old_key, new_key = "repo\0old.epub", "repo\0new.epub"
+        profile = chapters.chapter_profile("epub")
+        old = {"key": old_key, "repo": "repo", "path": "old.epub", "extension": "epub",
+               "source_extension": "epub", "source_revision": "old",
+               "source_sha256": "c" * 64, "profile": profile,
+               "bucket": ebook.TARGET_BUCKET,
+               "root": "chapters/ebook/epub/hash/v1",
+               "manifest": "chapters/ebook/epub/hash/v1/chapter-manifest.json"}
+        item = {"repo": "repo", "path": "new.epub", "revision": "new", "source_bytes": 10}
+        args = SimpleNamespace(workers=1, profile_upgrade=False, kindle_unpacker=None,
+                               bucket=ebook.TARGET_BUCKET, apply=False, shard_count=8)
+        calls = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            calls.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "ebook-chapter-stream-index",
+                    "files": [{"key": new_key}], "failures": []}
+        with patch.object(ebook, "build_one", side_effect=AssertionError("must not download")), \
+                patch.object(ebook, "publish_checkpoint", side_effect=fake_checkpoint):
+            failed, hard = ebook._publish_selected(
+                args, [item], {"files": []}, "epub", profile, {}, None,
+                "chapters/ebook/epub/index-00.json", lookup={"files": [old]},
+                retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "c" * 64}})
+        self.assertEqual((failed, hard), (0, 0))
+        c_args, c_kwargs = calls[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["path"], "new.epub")
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_image_relocates_moved_source_without_decode(self):
+        from scripts import pilot_image_page_stream as image
+        old_key, new_key = "repo\0old.png", "repo\0new.png"
+        old = {"key": old_key, "repo": "repo", "source_path": "old.png", "extension": "png",
+               "source_revision": "old", "source_sha256": "d" * 64, "source_bytes": 10,
+               "mode": "image", "bucket": image.TARGET_BUCKET,
+               "root": "pages/image/png/" + "d" * 64 + "/bundle",
+               "path": "pages/image/png/" + "d" * 64 + "/bundle/document.avif"}
+        item = {"repo": "repo", "path": "new.png", "extension": "png",
+                "revision": "new", "bytes": 10}
+        args = SimpleNamespace(codec="avif", workers=1, checkpoint_every=10, apply=False,
+                               bucket=image.TARGET_BUCKET, boost_canary=False,
+                               upgrade_profiles=False, shard_count=8)
+        calls = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            calls.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "image-stream-index",
+                    "files": [{"key": new_key}], "failures": []}
+        with patch.object(image, "build_one", side_effect=AssertionError("must not decode")), \
+                patch.object(image, "publish_checkpoint", side_effect=fake_checkpoint):
+            failed = image._convert_selected(
+                [item], args, None, "index-v2-00.json", {"files": []},
+                lookup={"files": [old]}, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "d" * 64}})
+        self.assertEqual(failed, 0)
+        c_args, c_kwargs = calls[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["source_path"], "new.png")
+        self.assertEqual(entry["path"], old["path"])
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_static_pdf_relocates_existing_object_without_conversion_or_upload(self):
+        from scripts import pilot_static_pdf_stream as pdf
+        old_key, new_key = "repo\0old.ps", "repo\0new.ps"
+        root_path = "documents/pdf/ps/" + "a" * 64
+        old = {"key": old_key, "repo": "repo", "path": "old.ps", "extension": "ps",
+               "source_revision": "old", "source_sha256": "f" * 64,
+               "mode": "pdf", "bucket": pdf.BUCKET,
+               "object": root_path + "/document.pdf",
+               "manifest": root_path + "/document-manifest.json",
+               "bytes": 10, "sha256": "1" * 64}
+        item = {"repo": "repo", "path": "new.ps", "extension": "ps", "revision": "new"}
+        category = "documents/pdf/ps"
+        planned = {category: {"files": [old], "failures": []}}
+        args = SimpleNamespace(limit=0, bucket=pdf.BUCKET, apply=False,
+                               retry_failures=False, strict=True)
+        entries, failures, by_category, uploads = [], {}, {}, {}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pdf, "build", side_effect=AssertionError("must not convert")):
+            attempted, tombstones = pdf.build_pending(
+                [item], {new_key}, args, Path(directory), None, entries, failures,
+                by_category, uploads, planned=planned, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "f" * 64}})
+            self.assertEqual(attempted, 1)
+            self.assertEqual([e["key"] for e in entries], [new_key])
+            self.assertEqual(entries[0]["path"], "new.ps")
+            self.assertEqual(entries[0]["source_revision"], "new")
+            self.assertEqual(tombstones[category], {old_key})
+            published = []
+            def checkpoint(*call_args, **call_kwargs):
+                result = index.publish_checkpoint(*call_args, **call_kwargs)
+                published.append(result)
+                return result
+            with patch.object(pdf, "existing_index", return_value=planned[category]), \
+                    patch.object(pdf, "publish_checkpoint", side_effect=checkpoint):
+                pdf.publish_category(args, None, Path(directory), category, entries, failures, {},
+                                     retired_keys=tombstones[category])
+            result = published[0]
+            self.assertEqual({e["key"] for e in result["files"]}, {new_key})
+            self.assertNotIn("retired_keys", result)
+
+    def test_text_relocation_skips_normalization_and_cleans_ledger(self):
+        from scripts import pilot_text_stream as text
+        old_key, new_key = "repo\0old.txt", "repo\0new.txt"
+        old = {"key": old_key, "repo": "repo", "path": "old.txt", "extension": "txt",
+               "source_revision": "old", "source_sha256": "c" * 64,
+               "source_encoding": "utf-8", "character_digest": "x",
+               "mode": "document-stream", "bucket": text.TARGET_BUCKET,
+               "object": "documents/text/txt/hash/document.txt",
+               "manifest": "documents/text/txt/hash/manifest.json",
+               "profile": text.PROFILE}
+        item = {"repo": "repo", "path": "new.txt", "extension": "txt", "revision": "new"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.txt"
+            def fake_download(_url, target, _token):
+                target.write_bytes(b"same text")
+            digest = hashlib.sha256(b"same text").hexdigest()
+            old["source_sha256"] = digest
+            relocated = index.relocated_entry(old, item)
+            relocated["mode"] = "document-stream"
+            with patch.object(text, "download", side_effect=fake_download), \
+                    patch.object(text, "normalize_utf8", side_effect=AssertionError("must not normalize")):
+                entry, files = text.build_one(item, path, None, text.TARGET_BUCKET,
+                                              relocate=lambda _item, sha: relocated if sha == digest else None)
+            self.assertEqual(entry["key"], new_key)
+            self.assertEqual(files, {})
+        previous = {"files": [old, {"key": "repo\0keep.txt"}],
+                    "failures": [{"key": old_key}],
+                    "verified_utf8": [{"key": old_key}, {"key": "repo\0keep.txt"}]}
+        merged = text._merge_checkpoint(previous, [relocated], [], [], retired_keys=[old_key])
+        self.assertEqual({e["key"] for e in merged["files"]}, {new_key, "repo\0keep.txt"})
+        self.assertEqual(merged["failures"], [])
+        self.assertEqual({e["key"] for e in merged["verified_utf8"]}, {"repo\0keep.txt"})
+
+
 if __name__ == "__main__":
     unittest.main()

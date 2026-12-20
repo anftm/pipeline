@@ -33,13 +33,17 @@ try:
     from . import reader_image_avif as avif
     from .reader_image_avif import image_root
     from .reader_assets import decode_search_payload, relative_path, source_url
-    from .reader_stream_index import (read_index, validate_index, unchanged_sources, publish_checkpoint,
+    from .reader_stream_index import (matching_relocation, matching_retired_keys, read_index,
+                                      relocated_entry, retired_index_keys, source_change_metadata,
+                                      validate_index, unchanged_sources, publish_checkpoint,
                                       shard_for, source_failure)
 except ImportError:
     import reader_image_avif as avif
     from reader_image_avif import image_root
     from reader_assets import decode_search_payload, relative_path, source_url
-    from reader_stream_index import (read_index, validate_index, unchanged_sources, publish_checkpoint,
+    from reader_stream_index import (matching_relocation, matching_retired_keys, read_index,
+                                     relocated_entry, retired_index_keys, source_change_metadata,
+                                     validate_index, unchanged_sources, publish_checkpoint,
                                      shard_for, source_failure)
 
 
@@ -308,7 +312,7 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
               legacy_source_addressed: bool = False, boost_canary: bool = False,
               codec: str = 'webp', previous_source_sha256: str | None = None,
               max_tiff_pages: int = avif.MAX_PAGES,
-              allow_animated_first_frame: bool = False) -> tuple[dict, dict[str, str]]:
+              allow_animated_first_frame: bool = False, relocate=None) -> tuple[dict, dict[str, str]]:
     extension = item['extension']
     _validate_codec(extension, codec, legacy_source_addressed,
                     allow_animated_first_frame=allow_animated_first_frame)
@@ -317,6 +321,10 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
     source_digest = _prepare_source(item, source, token, codec=codec,
                                     boost_canary=boost_canary,
                                     previous_source_sha256=previous_source_sha256)
+    if relocate is not None:
+        relocated = relocate(item, source_digest)
+        if relocated is not None:
+            return relocated, {}
     output = work / f'document.{codec}'
     with Image.open(source) as image:
         if image.width < 1 or image.height < 1:
@@ -539,11 +547,29 @@ def _build_item_entries(item, folder, token, bucket, **options):
         return [], [failure], {}, False
 
 
-def _convert_selected(selected, args, token, index_name, previous):
+def _image_relocation_accept(args):
+    codec = getattr(args, "codec", "avif")
+    upgrade = getattr(args, "upgrade_profiles", False)
+    def accept(entry):
+        if not entry.get("root") or not (entry.get("path") or entry.get("manifest")):
+            return False
+        if entry.get("bucket") not in (None, args.bucket):
+            return False
+        return _target_entry(entry, upgrade_profiles=upgrade, codec=codec)
+    return accept
+
+
+def _convert_selected(selected, args, token, index_name, previous, *,
+                      lookup=None, retired_keys=(), relocations=None):
     converted = failed = 0
     codec = getattr(args, "codec", "avif")
     workers = getattr(args, "workers", 1)
     checkpoint_every = getattr(args, "checkpoint_every", 1)
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    accepted = _image_relocation_accept(args)
+    tombstones = (retired_index_keys(lookup, retirements)
+                  | retired_index_keys(previous, retirements))
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
     options.update(codec=codec, allow_animated_first_frame=codec == 'avif')
     existing_avif = {e['key']: e.get('source_sha256') for e in previous['files'] if avif.is_avif_entry(e)}
@@ -551,12 +577,27 @@ def _convert_selected(selected, args, token, index_name, previous):
         work_root = Path(directory)
         for start in range(0, len(selected), checkpoint_every):
             chunk = list(enumerate(selected[start:start + checkpoint_every], start=start))
+            base_index = lookup if lookup is not None else previous
 
-            def build_pair(pair):
+            def build_pair(pair, base_index=base_index):
                 number, item = pair
                 folder = work_root / str(number)
                 folder.mkdir(parents=True, exist_ok=True)
-                return folder, _build_item_entries(item, folder, token, args.bucket, **options)
+                key = f"{item['repo']}\0{item['path']}"
+                old = matching_relocation(base_index, item, hint=hints.get(key),
+                                          retired_keys=retirements, accept=accepted)
+                if old is not None:
+                    return folder, ([relocated_entry(old, item)], [], {}, True)
+
+                def relocate(_item, digest):
+                    match = matching_relocation(base_index, _item, digest=digest,
+                                                retired_keys=retirements, accept=accepted)
+                    return relocated_entry(match, _item) if match is not None else None
+
+                item_options = dict(options)
+                if retirements or hints:
+                    item_options["relocate"] = relocate
+                return folder, _build_item_entries(item, folder, token, args.bucket, **item_options)
 
             if workers > 1 and len(chunk) > 1:
                 with concurrent.futures.ThreadPoolExecutor(
@@ -577,15 +618,21 @@ def _convert_selected(selected, args, token, index_name, previous):
                     converted += 1
                     entries.extend(row_entries)
                     files.update(row_files)
+                    tombstones.update(matching_retired_keys(
+                        base_index, _item, result.get('source_sha256'), retirements))
                 else:
                     failed += 1
                     failures.extend(row_failures)
             if entries or failures:
                 checkpoint_work = work_root / f"checkpoint-{start}"
                 checkpoint_work.mkdir(parents=True, exist_ok=True)
+                extra = {}
+                if tombstones or previous.get('retired_keys'):
+                    extra['retired_keys'] = sorted(tombstones)
+                    extra['persist_tombstones'] = getattr(args, 'shard_count', 1) > 1
                 previous = publish_checkpoint(args.bucket, f'{IMAGE_ROOT}/{index_name}', previous,
                                               entries, failures, files, checkpoint_work, token,
-                                              apply=args.apply, kind='image-stream-index')
+                                              apply=args.apply, kind='image-stream-index', **extra)
                 shutil.rmtree(checkpoint_work, ignore_errors=True)
             for number, _item in chunk:
                 shutil.rmtree(work_root / str(number), ignore_errors=True)
@@ -598,6 +645,7 @@ def main() -> int:
     _validate_args(args)
     token = os.environ.get("HF_TOKEN")
     revisions, extension = _load_plan_inputs(args)
+    retired_keys, relocations = source_change_metadata(args.search_data)
     selected = source_records(args.search_data, revisions, args.max_source_bytes, extension)
     index_name = INDEX_NAME if args.shard_count == 1 else f"{INDEX_PREFIX}-{args.shard_index:02d}.json"
     shard = existing_index(args.bucket, token, index_name)
@@ -616,7 +664,8 @@ def main() -> int:
     if not selected:
         print("no matching image sources")
         return 0
-    failed = _convert_selected(selected, args, token, index_name, previous)
+    failed = _convert_selected(selected, args, token, index_name, previous,
+                               lookup=canonical, retired_keys=retired_keys, relocations=relocations)
     return 1 if args.strict and failed else 0
 
 

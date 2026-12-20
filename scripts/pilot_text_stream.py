@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import posixpath
 import re
 import tempfile
 import time
@@ -25,6 +26,9 @@ try:
     from .reader_bucket import read_bytes, read_json
     from .reader_lifecycle import processing_record
     from .text_encoding import PROFILE, REVIEWED_SOURCE_REPAIRS, normalize_utf8
+    from .reader_stream_index import (matching_relocation, matching_retired_keys,
+                                      relocated_entry, retired_index_keys,
+                                      source_change_metadata)
 except ImportError:
     from markdown_resources import MAX_IMAGE_BYTES, MarkdownResourceError, embed_markdown_images
     from reader_assets import decode_search_payload, relative_path, source_url
@@ -32,6 +36,9 @@ except ImportError:
     from reader_bucket import read_bytes, read_json
     from reader_lifecycle import processing_record
     from text_encoding import PROFILE, REVIEWED_SOURCE_REPAIRS, normalize_utf8
+    from reader_stream_index import (matching_relocation, matching_retired_keys,
+                                     relocated_entry, retired_index_keys,
+                                     source_change_metadata)
 
 
 TARGET_BUCKET = "vomebook/reader-assets-v2"
@@ -270,7 +277,7 @@ def _unchanged_utf8_mapping(item, mapping, identity, metadata):
 
 def build_one(item: dict, work: Path, token: str | None, bucket: str,
               encoding: str | dict | None = None, *, skip_utf8: dict | bool = False,
-              expected_sha256: str | None = None) -> tuple[dict, dict[str, str]]:
+              expected_sha256: str | None = None, relocate=None) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     source = work / "source"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
@@ -281,6 +288,10 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str,
         raise ValueError("reviewed source repair requires an exact approved source checksum")
     if expected_sha256 is not None and source_digest != expected_sha256:
         raise ValueError("source checksum differs from the approved selection")
+    if relocate is not None:
+        relocated = relocate(item, source_digest)
+        if relocated is not None:
+            return relocated, {}
     normalized, metadata = normalize_utf8(raw, hint=item["path"].rsplit("/", 1)[-1], **options)
     profile = MARKDOWN_IMAGE_PROFILE if item["extension"] in {"md", "markdown"} else PROFILE
     if item["extension"] in {"md", "markdown"}:
@@ -409,8 +420,10 @@ def _upload_immutable_objects(uploads, bucket, token):
             raise ValueError("immutable text object readback failed")
 
 
-def _update_utf8_ledger(payload, previous, entries, failures, checked):
-    verified = {entry["key"]: entry for entry in previous.get("verified_utf8", [])}
+def _update_utf8_ledger(payload, previous, entries, failures, checked, retired_keys=()):
+    retired = set(retired_keys or ())
+    verified = {entry["key"]: entry for entry in previous.get("verified_utf8", [])
+                if entry["key"] not in retired}
     for entry in [*entries, *failures]:
         verified.pop(entry["key"], None)
     verified.update({entry["key"]: entry for entry in checked})
@@ -418,17 +431,19 @@ def _update_utf8_ledger(payload, previous, entries, failures, checked):
         payload["verified_utf8"] = [verified[key] for key in sorted(verified)]
 
 
-def _merge_checkpoint(previous, entries, failures, unchanged_utf8):
+def _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys=()):
     try:
         from .reader_stream_index import source_revisions_authority, stale_source_update
     except ImportError:
         from reader_stream_index import source_revisions_authority, stale_source_update
     source_revisions = source_revisions_authority()
+    retired = set(retired_keys or ())
     checked = [{**entry, "profile": PROFILE} for entry in unchanged_utf8]
     if any(not valid_utf8_checkpoint(entry) for entry in checked):
         raise ValueError("unchanged UTF-8 source lacks a complete verification identity")
-    merged = {entry["key"]: entry for entry in previous["files"]}
-    failed = {entry["key"]: entry for entry in previous.get("failures", [])}
+    merged = {entry["key"]: entry for entry in previous["files"] if entry["key"] not in retired}
+    failed = {entry["key"]: entry for entry in previous.get("failures", [])
+              if entry["key"] not in retired}
     for entry in entries:
         if stale_source_update(merged.get(entry["key"]), entry, source_revisions):
             continue
@@ -445,16 +460,18 @@ def _merge_checkpoint(previous, entries, failures, unchanged_utf8):
         failed[failure["key"]] = failure
     payload = {**previous, "files": [merged[key] for key in sorted(merged)],
                "failures": [failed[key] for key in sorted(failed)]}
-    _update_utf8_ledger(payload, previous, entries, failures, checked)
+    payload.pop("retired_keys", None)
+    _update_utf8_ledger(payload, previous, entries, failures, checked, retired)
     return payload
 
 
 def publish_checkpoint(previous: dict, entries: list[dict], failures: list[dict], uploads: dict,
-                       root: Path, bucket: str, token: str | None, *, unchanged_utf8=()) -> dict:
+                       root: Path, bucket: str, token: str | None, *, unchanged_utf8=(),
+                       retired_keys=()) -> dict:
     """Protect, upload and verify immutable bytes before advancing the index."""
     _protect_entries(entries, root, bucket, token)
     _upload_immutable_objects(uploads, bucket, token)
-    payload = _merge_checkpoint(previous, entries, failures, unchanged_utf8)
+    payload = _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys)
     # The workflow's reader-sidecar lock serializes writers; this is an extra
     # expected-parent check, not a claim that the bucket supports compare/swap.
     if existing_index(bucket, token) != previous:
@@ -570,9 +587,40 @@ def _build_checkpoint(executor, build_item, selected, cursor, checkpoint_size, w
     return cursor, uploads, entries, failures, checked_utf8
 
 
-def _convert_checkpoints(args, token, workers, previous, selected, overrides, selection, report, save):
+def _text_relocation_policy():
+    def accept(entry):
+        if (entry.get("mode") != "document-stream" or not entry.get("object")
+                or not entry.get("manifest") or entry.get("bucket") not in (None, TARGET_BUCKET)):
+            return False
+        extension = str(entry.get("extension") or "").lower().lstrip(".")
+        expected = MARKDOWN_IMAGE_PROFILE if extension in {"md", "markdown"} else PROFILE
+        if entry.get("profile") != expected:
+            return False
+        if {"reviewed_source_repair", "removed_prefix_byte", "preserved_controls"}.intersection(entry):
+            return False
+        return True
+
+    def path_policy(old_key, new_key, entry):
+        old_path = old_key.split("\0", 1)[1]
+        new_path = new_key.split("\0", 1)[1]
+        extension = str(entry.get("extension") or "").lower().lstrip(".")
+        if extension in {"md", "markdown"} and posixpath.dirname(old_path) != posixpath.dirname(new_path):
+            return False
+        old_hint = bool(re.search(r"[\u0400-\u04ff]", old_path.rsplit("/", 1)[-1]))
+        new_hint = bool(re.search(r"[\u0400-\u04ff]", new_path.rsplit("/", 1)[-1]))
+        return old_hint == new_hint
+    return accept, path_policy
+
+
+def _convert_checkpoints(args, token, workers, previous, selected, overrides, selection, report, save,
+                         *, retired_keys=(), relocations=None):
     cursor = 0
     mapped = _mapped_entries(previous)
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    relocation_enabled = bool(retirements or hints)
+    accept, path_policy = _text_relocation_policy()
+    tombstones = retired_index_keys(previous, retirements)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         while cursor < len(selected):
             with tempfile.TemporaryDirectory(prefix="reader-text-") as directory:
@@ -585,8 +633,30 @@ def _convert_checkpoints(args, token, workers, previous, selected, overrides, se
                     # Already-valid UTF-8 still needs a Reader object when the
                     # source has no mapping yet; without one it stays unreadable.
                     try:
-                        entry, files = build_one(item, work, token, args.bucket, overrides.get(key),
-                                                 skip_utf8=mapped.get(key, False), expected_sha256=selection.get(key))
+                        if relocation_enabled and key not in overrides:
+                            hint = hints.get(key)
+                            expected = selection.get(key)
+                            if hint is not None and expected is not None and hint["source_sha256"] != expected:
+                                raise ValueError("source checksum differs from the approved selection")
+                            old = matching_relocation(previous, item, hint=hint,
+                                                      retired_keys=retirements, accept=accept,
+                                                      path_policy=path_policy)
+                            if old is not None:
+                                entry, files = relocated_entry(old, item), {}
+                            else:
+                                def relocate(_item, digest):
+                                    match = matching_relocation(previous, _item, digest=digest,
+                                                                retired_keys=retirements, accept=accept,
+                                                                path_policy=path_policy)
+                                    return relocated_entry(match, _item) if match is not None else None
+                                entry, files = build_one(
+                                    item, work, token, args.bucket, overrides.get(key),
+                                    skip_utf8=mapped.get(key, False), expected_sha256=selection.get(key),
+                                    relocate=relocate)
+                        else:
+                            entry, files = build_one(item, work, token, args.bucket, overrides.get(key),
+                                                     skip_utf8=mapped.get(key, False),
+                                                     expected_sha256=selection.get(key))
                     except Utf8SourceUnchanged as unchanged:
                         return {"kind": "unchanged", "metadata": unchanged.metadata,
                                 "staged": _staged_bytes(work)}
@@ -601,9 +671,17 @@ def _convert_checkpoints(args, token, workers, previous, selected, overrides, se
 
                 cursor, uploads, entries, failures, checked_utf8 = _build_checkpoint(
                     executor, build_item, selected, cursor, args.checkpoint_size, workers, report)
-                if args.apply and (entries or failures or checked_utf8):
+                if args.apply and (entries or failures or checked_utf8 or tombstones):
+                    for entry in entries:
+                        tombstones.update(matching_retired_keys(
+                            previous, {"repo": entry.get("repo", ""),
+                                       "extension": entry.get("extension", "")},
+                            entry.get("source_sha256"), retirements))
+                    extra = {}
+                    if tombstones:
+                        extra["retired_keys"] = sorted(tombstones)
                     previous = publish_checkpoint(previous, entries, failures, uploads, root, args.bucket, token,
-                                                  unchanged_utf8=checked_utf8)
+                                                  unchanged_utf8=checked_utf8, **extra)
                     report["published"] += len(entries)
                 report["attempted"] = cursor
                 report["converted"] += len(entries)
@@ -640,6 +718,7 @@ def main() -> int:
     wanted = _wanted_extensions(args.extensions)
     overrides = _read_encoding_overrides(args.encoding_overrides)
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(args.search_data)
     previous = existing_index(args.bucket, token)
     all_markdown_repos = getattr(args, "all_markdown_repos", False)
     records = select_records(args.search_data, revisions, wanted, all_markdown_repos=all_markdown_repos)
@@ -661,7 +740,8 @@ def main() -> int:
     if args.plan_only:
         print(json.dumps(report, ensure_ascii=False), flush=True)
         return 0
-    previous = _convert_checkpoints(args, token, workers, previous, selected, overrides, selection, report, save)
+    previous = _convert_checkpoints(args, token, workers, previous, selected, overrides, selection, report, save,
+                                    retired_keys=retired_keys, relocations=relocations)
     return _finish_report(args, report, previous, records, pending, selected, save)
 
 

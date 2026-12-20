@@ -20,9 +20,13 @@ from huggingface_hub import HfFileSystem, batch_bucket_files
 try:
     from .convert_reader_assets import decode_html_source, sanitize_html
     from .reader_assets import decode_search_payload, relative_path, source_url
+    from .reader_stream_index import (matching_relocation, matching_retired_keys,
+                                      relocated_entry, source_change_metadata)
 except ImportError:
     from convert_reader_assets import decode_html_source, sanitize_html
     from reader_assets import decode_search_payload, relative_path, source_url
+    from reader_stream_index import (matching_relocation, matching_retired_keys,
+                                     relocated_entry, source_change_metadata)
 
 
 BUCKET = "vomebook/reader-assets-v2"
@@ -150,11 +154,15 @@ def records(path, revisions, extension):
     return sorted(output, key=lambda x: (x["extension"], x["repo"], x["path"]))
 
 
-def build(item, work, token, bucket):
+def build(item, work, token, bucket, *, relocate=None):
     work.mkdir(parents=True, exist_ok=True)
     source = work / f"source.{item['extension']}"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    if relocate is not None:
+        relocated = relocate(item, source_hash)
+        if relocated is not None:
+            return relocated, {}
     ext = item["extension"]
     if ext == "docx":
         output, name = source, "document.docx"
@@ -218,13 +226,14 @@ def _item_key(item):
 
 
 def _process_item(key, item, number, root, token, bucket, merged, failures, entries, uploads,
-                  source_revisions=None):
+                  source_revisions=None, *, relocate=None):
     try:
         from .reader_stream_index import stale_source_update
     except ImportError:
         from reader_stream_index import stale_source_update
     try:
-        entry, files = build(item, root / str(number), token, bucket)
+        options = {"relocate": relocate} if relocate is not None else {}
+        entry, files = build(item, root / str(number), token, bucket, **options)
     except Exception as error:
         failure = {
             "key": key, "repo": item["repo"], "path": item["path"],
@@ -259,30 +268,72 @@ def main():
     ext = _validate_options(a)
     token = os.environ.get("HF_TOKEN")
     revisions = json.loads(a.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(a.search_data)
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    relocation_enabled = bool(retirements or hints)
     selected = records(a.search_data, revisions, ext)
     entries, uploads = [], {}
     with tempfile.TemporaryDirectory(prefix="reader-office-") as directory:
         root = Path(directory)
         category = _category(ext)
         try:
-            from .reader_stream_index import source_revisions_authority
+            from .reader_stream_index import (matching_relocation, matching_retired_keys,
+                                              relocated_entry, source_revisions_authority,
+                                              stale_source_update)
         except ImportError:
-            from reader_stream_index import source_revisions_authority
+            from reader_stream_index import (matching_relocation, matching_retired_keys,
+                                             relocated_entry, source_revisions_authority,
+                                             stale_source_update)
         source_revisions = source_revisions_authority()
         merged, failures = _load_published_state(a.bucket, category, token)
+        lookup = {"files": list(merged.values()), "failures": list(failures.values())}
+        tombstones = retirements & (set(merged) | set(failures))
+        for old_key in tombstones:
+            merged.pop(old_key, None)
+            failures.pop(old_key, None)
         checkpoint_count = 0
+
+        def accept(entry):
+            return (entry.get("mode") == "document-stream" and bool(entry.get("object"))
+                    and bool(entry.get("manifest"))
+                    and entry.get("bucket") in (None, a.bucket))
+
         for number, item in enumerate(selected):
             if a.limit and len(entries) >= a.limit: break
             key = _item_key(item)
             if merged.get(key, {}).get("source_revision") == item["revision"]:
                 continue
-            _process_item(key, item, number, root, token, a.bucket, merged, failures, entries, uploads,
-                          source_revisions)
+            relocated = None
+            if relocation_enabled:
+                old = matching_relocation(lookup, item, hint=hints.get(key),
+                                          retired_keys=retirements, accept=accept)
+                if old is not None:
+                    relocated = relocated_entry(old, item)
+            if relocated is not None:
+                if stale_source_update(merged.get(key), relocated, source_revisions):
+                    continue
+                entries.append(relocated)
+                merged[key] = relocated
+                failures.pop(key, None)
+            else:
+                def relocate(_item, digest):
+                    match = matching_relocation(lookup, _item, digest=digest,
+                                                retired_keys=retirements, accept=accept)
+                    return relocated_entry(match, _item) if match is not None else None
+                _process_item(key, item, number, root, token, a.bucket, merged, failures, entries, uploads,
+                              source_revisions, relocate=relocate if relocation_enabled else None)
+            if key in merged and merged[key].get("source_revision") == item["revision"]:
+                tombstones.update(matching_retired_keys(
+                    lookup, item, merged[key].get("source_sha256"), retirements))
+                for old_key in tombstones:
+                    merged.pop(old_key, None)
+                    failures.pop(old_key, None)
             checkpoint_count += 1
             if checkpoint_count >= CHECKPOINT_SIZE:
                 publish_checkpoint(a.bucket, category, root, merged, failures, uploads, token, a.apply)
                 checkpoint_count = 0
-        if checkpoint_count or entries or failures:
+        if checkpoint_count or entries or failures or tombstones:
             publish_checkpoint(a.bucket, category, root, merged, failures, uploads, token, a.apply)
         return _report(entries, failures, a.apply)
 

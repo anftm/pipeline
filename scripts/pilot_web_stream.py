@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import tempfile
 from functools import partial
 from pathlib import Path
@@ -14,12 +15,12 @@ from pathlib import Path
 try:
     from .convert_reader_assets import download_source, inline_html_resources, mhtml_to_html, validate_html_content
     from .reader_assets import decode_search_payload, relative_path, source_url
-    from .reader_stream_index import read_index, run_documents
+    from .reader_stream_index import read_index, run_documents, source_change_metadata
     from .reader_web_profile import STANDALONE_WEB_PROFILE
 except ImportError:
     from convert_reader_assets import download_source, inline_html_resources, mhtml_to_html, validate_html_content
     from reader_assets import decode_search_payload, relative_path, source_url
-    from reader_stream_index import read_index, run_documents
+    from reader_stream_index import read_index, run_documents, source_change_metadata
     from reader_web_profile import STANDALONE_WEB_PROFILE
 
 
@@ -66,11 +67,15 @@ def select_records(path: Path, revisions: dict, extension: str) -> list[dict]:
 
 
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
-              web_typography: bool = False) -> tuple[dict, dict[str, str]]:
+              web_typography: bool = False, relocate=None) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     source = work / f"source.{item['extension']}"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
     raw_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    if relocate is not None:
+        relocated = relocate(item, raw_digest)
+        if relocated is not None:
+            return relocated, {}
     layout_options = {"web_typography": True} if web_typography else {}
     if item["extension"] in {"mht", "mhtml"}:
         html_path = work / "document.html"
@@ -111,13 +116,28 @@ def main() -> int:
         raise ValueError(f"unsupported web extension: {extension}")
     token = os.environ.get("HF_TOKEN")
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(args.search_data)
     selected_all = select_records(args.search_data, revisions, extension)
+
+    def accept(entry):
+        return (entry.get("mode") == "document-stream" and bool(entry.get("object"))
+                and bool(entry.get("manifest"))
+                and entry.get("profile") == STANDALONE_WEB_PROFILE
+                and entry.get("bucket") in (None, args.bucket))
+
+    def same_directory(old_key, new_key, _entry):
+        old_path = old_key.split("\0", 1)[1]
+        new_path = new_key.split("\0", 1)[1]
+        return posixpath.dirname(old_path) == posixpath.dirname(new_path)
+
     with tempfile.TemporaryDirectory(prefix="reader-web-") as directory:
         return run_documents(selected_all, bucket=args.bucket, token=token, limit=args.limit,
                              retry_failures=args.retry_failures, strict=args.strict, apply=args.apply,
                              prefix="documents/web", kind="web-document-stream-index",
                              build=partial(build_one, web_typography=True),
-                             work=Path(directory))
+                             work=Path(directory), retired_keys=retired_keys,
+                             relocations=relocations, accept=accept,
+                             path_policy=same_directory)
 
 
 if __name__ == "__main__":

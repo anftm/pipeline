@@ -13,11 +13,13 @@ from pathlib import Path
 try:
     from .convert_reader_assets import convert_file, download_source
     from .reader_assets import SPREADSHEET_HTML_PROFILE, decode_search_payload, relative_path, source_url
-    from .reader_stream_index import read_index as read_stream_index, run_documents
+    from .reader_stream_index import (read_index as read_stream_index, run_documents,
+                                      source_change_metadata)
 except ImportError:
     from convert_reader_assets import convert_file, download_source
     from reader_assets import SPREADSHEET_HTML_PROFILE, decode_search_payload, relative_path, source_url
-    from reader_stream_index import read_index as read_stream_index, run_documents
+    from reader_stream_index import (read_index as read_stream_index, run_documents,
+                                     source_change_metadata)
 
 
 BUCKET = "vomebook/reader-assets-v2"
@@ -55,10 +57,15 @@ def select(path, revisions, extension):
     return sorted(result, key=lambda x: (x["extension"], x["repo"], x["path"]))
 
 
-def build(item, work, token, bucket):
+def build(item, work, token, bucket, relocate=None):
     work.mkdir(parents=True, exist_ok=True); source = work / f"source.{item['extension']}"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
-    source_hash = hashlib.sha256(source.read_bytes()).hexdigest(); output = work / "document.html"
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    if relocate is not None:
+        relocated = relocate(item, source_hash)
+        if relocated is not None:
+            return relocated, {}
+    output = work / "document.html"
     # Reuse the shared encryption/mislabeled-XLS(X) handling. CSV and ODS must
     # never be passed to msoffcrypto's Office-only container parser.
     convert_file({**item, "profile": SPREADSHEET_HTML_PROFILE, "reader_mode": "html"}, source, output, work)
@@ -76,12 +83,21 @@ def main():
     if a.limit < 0: raise ValueError("limit must be non-negative")
     ext = a.extension.lower().lstrip(".")
     if ext != "all" and ext not in EXTENSIONS: raise ValueError(f"unsupported spreadsheet extension: {ext}")
-    token = os.environ.get("HF_TOKEN"); revisions = json.loads(a.revisions.read_text(encoding="utf-8")); selected = select(a.search_data, revisions, ext)
+    token = os.environ.get("HF_TOKEN"); revisions = json.loads(a.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(a.search_data)
+    selected = select(a.search_data, revisions, ext)
+
+    def accept(entry):
+        return (entry.get("mode") == "document-stream" and bool(entry.get("object"))
+                and bool(entry.get("manifest"))
+                and entry.get("bucket") in (None, a.bucket))
+
     with tempfile.TemporaryDirectory(prefix="reader-spreadsheet-") as directory:
         return run_documents(selected, bucket=a.bucket, token=token, limit=a.limit,
                              retry_failures=a.retry_failures, strict=a.strict, apply=a.apply,
                              prefix="documents/spreadsheet", kind="spreadsheet-html-stream-index",
-                             build=build, work=Path(directory))
+                             build=build, work=Path(directory), retired_keys=retired_keys,
+                             relocations=relocations, accept=accept)
 
 
 if __name__ == "__main__": raise SystemExit(main())

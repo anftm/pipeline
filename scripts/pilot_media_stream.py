@@ -17,14 +17,18 @@ try:
     from .reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                 bucket_conversion_contract, decode_search_payload, relative_path, source_url)
     from .reader_stream_index import (
-        completed_revisions, merge_indexes, publish_checkpoint, read_index, source_failure, unchanged_sources,
+        completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
+        publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
+        source_change_metadata, source_failure, unchanged_sources,
     )
 except ImportError:
     from convert_reader_assets import convert_item
     from reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                bucket_conversion_contract, decode_search_payload, relative_path, source_url)
     from reader_stream_index import (
-        completed_revisions, merge_indexes, publish_checkpoint, read_index, source_failure, unchanged_sources,
+        completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
+        publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
+        source_change_metadata, source_failure, unchanged_sources,
     )
 
 
@@ -181,9 +185,9 @@ def _validate_args(args: argparse.Namespace) -> None:
 
 
 def _shard_index(bucket: str, token: str | None, root: str, index_name: str,
-                 shard_count: int, shard_index: int) -> dict:
+                 shard_count: int, shard_index: int, *, canonical: dict | None = None) -> dict:
     previous = existing_index(bucket, token, root, index_name)
-    canonical = existing_index(bucket, token, root, "index.json")
+    canonical = existing_index(bucket, token, root, "index.json") if canonical is None else canonical
     # Historical shards contained complete canonical copies; retain only this
     # shard's keys and let the canonical newer checkpoint win on conflicts.
     previous = merge_indexes(previous, canonical.get("files", []), canonical.get("failures", []), "media-stream-index")
@@ -217,11 +221,31 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
     return selected, unchanged
 
 
+def _media_relocation_accept(args):
+    target = modern_contract(args.kind) if getattr(args, "upgrade_profiles", False) else None
+    def accept(entry):
+        if not reusable_entry(entry) or not entry.get("object"):
+            return False
+        if entry.get("bucket") not in (None, args.bucket):
+            return False
+        if target is not None and entry.get("profile") != target[0]:
+            return False
+        return True
+    return accept
+
+
 def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: dict,
-                      root: str, index_name: str, token: str | None) -> int:
+                      root: str, index_name: str, token: str | None, *,
+                      lookup: dict | None = None, retired_keys=(),
+                      relocations: dict | None = None) -> int:
     converted, failed = 0, 0
     workers = getattr(args, "workers", 1)
     checkpoint_every = getattr(args, "checkpoint_every", 1)
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    accepted = _media_relocation_accept(args)
+    tombstones = (retired_index_keys(lookup, retirements)
+                  | retired_index_keys(previous, retirements))
     options = {"boost_canary": True} if getattr(args, "boost_canary", False) else {}
     if getattr(args, "upgrade_profiles", False):
         force_contract = modern_contract(args.kind)
@@ -232,12 +256,18 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
         # A large or broken later source must not lose earlier successful work.
         for start in range(0, len(selected), checkpoint_every):
             chunk = list(enumerate(selected[start:start + checkpoint_every], start=start))
+            base_index = lookup if lookup is not None else previous
 
-            def build_item(pair, chunk=chunk):
+            def build_item(pair, chunk=chunk, base_index=base_index):
                 index, item = pair
                 checkpoint_work = work / str(index)
                 checkpoint_work.mkdir(parents=True, exist_ok=True)
                 try:
+                    key = f"{item['repo']}\0{item['path']}"
+                    old = matching_relocation(base_index, item, hint=hints.get(key),
+                                              retired_keys=retirements, accept=accepted)
+                    if old is not None:
+                        return checkpoint_work, item, (relocated_entry(old, item), {}), None
                     return checkpoint_work, item, build_one(item, checkpoint_work, args.bucket, **options), None
                 except Exception as error:
                     return checkpoint_work, item, None, error
@@ -260,11 +290,19 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
                     failed += 1
                     print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}", flush=True)
             if entries or failures:
+                for entry in entries:
+                    tombstones.update(matching_retired_keys(
+                        base_index, {"repo": entry.get("repo", ""), "extension": entry.get("extension", "")},
+                        entry.get("source_sha256"), retirements))
                 checkpoint_dir = work / f"checkpoint-{start}"
                 checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                extra = {}
+                if tombstones or previous.get("retired_keys"):
+                    extra["retired_keys"] = sorted(tombstones)
+                    extra["persist_tombstones"] = getattr(args, "shard_count", 1) > 1
                 previous = publish_checkpoint(args.bucket, f"{root}/{index_name}", previous,
                                               entries, failures, uploads, checkpoint_dir, token,
-                                              apply=args.apply, kind="media-stream-index")
+                                              apply=args.apply, kind="media-stream-index", **extra)
                 print(f"checkpoint={root}/{index_name} converted={converted} failures={failed}", flush=True)
                 shutil.rmtree(checkpoint_dir, ignore_errors=True)
             for index, _item in chunk:
@@ -277,9 +315,12 @@ def main() -> int:
     _validate_args(args)
     token = os.environ.get("HF_TOKEN")
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(args.search_data)
     root = f"media/{args.kind}"
     index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
-    previous = _shard_index(args.bucket, token, root, index_name, args.shard_count, args.shard_index)
+    canonical = existing_index(args.bucket, token, root, "index.json") if args.shard_count > 1 else None
+    previous = _shard_index(args.bucket, token, root, index_name, args.shard_count, args.shard_index,
+                            canonical=canonical)
     selected, unchanged = _pending_items(args, revisions, previous, token)
     print(f"unchanged_by_source_sha={len(unchanged)} pending={len(selected)}", flush=True)
     if args.limit:
@@ -287,7 +328,9 @@ def main() -> int:
     if not selected:
         print(f"no pending {args.kind} media sources")
         return 0
-    failed = _publish_selected(args, selected, previous, root, index_name, token)
+    failed = _publish_selected(args, selected, previous, root, index_name, token,
+                               lookup=canonical if canonical is not None else previous,
+                               retired_keys=retired_keys, relocations=relocations)
     return 1 if args.strict and failed else 0
 
 

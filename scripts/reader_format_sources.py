@@ -150,6 +150,52 @@ def _validate_pinned_identities(api, selected, details, web, budget, profile_upg
             size = backlog._item_field(value, 'size')
             if type(size) is not int or size != record['bytes']:
                 raise ValueError('selected source size differs from pinned file metadata: ' + request[2])
+    return metadata
+
+
+def _source_extension_for_key(key):
+    if not isinstance(key, str) or key.count('\0') != 1:
+        return ''
+    name = key.split('\0', 1)[1].rsplit('/', 1)[-1]
+    return name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+
+
+def _family_retired_keys(details, extension):
+    family = backlog.FAMILIES[backlog.EXTENSIONS[extension][0]][0]
+    wanted = set(family)
+    return {key for key in details.get('retired_keys', [])
+            if _source_extension_for_key(key) in wanted}
+
+
+def _relocation_hints(selected, details, metadata, retired_keys):
+    """Bind verified LFS identities of moved sources to their old Reader keys."""
+    digests = details.get('index_digests', {})
+    rows = details.get('rows', {})
+    hints = {}
+    for record in selected:
+        key = record['key']
+        if rows.get(key, {}).get('state') != 'not_mapped':
+            continue
+        value = metadata.get((record['repo'], record['revision'], record['path']))
+        if value is None:
+            continue
+        digest = backlog._lfs_identity(value)
+        if not digest:
+            continue
+        candidates = []
+        for old_key, old_digest in digests.items():
+            if old_key == key or old_digest != digest:
+                continue
+            if not isinstance(old_key, str) or old_key.count('\0') != 1:
+                continue
+            repo, _path = old_key.split('\0', 1)
+            if repo != record['repo'] or _source_extension_for_key(old_key) != record['extension']:
+                continue
+            candidates.append(old_key)
+        if candidates:
+            candidates.sort(key=lambda old: (old not in retired_keys, old))
+            hints[key] = {'source': candidates[0], 'source_sha256': digest}
+    return hints
 
 
 def _validate_inspected_corpus(summary, details, generation, source_revisions, records):
@@ -230,12 +276,18 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
         # Use exactly the sizes the producer will see in its plan artifact.
         selected, skipped = _boosted_prefix([details['records'][row['key']] for row in selected],
                                             extension, boost_limit, budget)
-    _validate_pinned_identities(api, selected, details, web, budget, profile_upgrade)
+    metadata = _validate_pinned_identities(api, selected, details, web, budget, profile_upgrade)
 
     selected_by_key = {record['key']: record for record in selected}
     # Preserve dictionaries and row order; never re-encode/split away repositories
     # needed by the full revision guard. source_records preserves decoder order.
     filtered = _filtered_payload(payload, records, selected_by_key, budget)
+    retired_keys = _family_retired_keys(details, extension)
+    relocations = _relocation_hints(selected, details, metadata, retired_keys)
+    if retired_keys:
+        filtered['reader_retired_keys'] = sorted(retired_keys)
+    if relocations:
+        filtered['reader_relocations'] = relocations
     if profile_proof is not None:
         _write_profile_proof(profile_proof, details, selected_by_key, web,
                              generation, summary, extension)

@@ -12,12 +12,14 @@ import boto3
 from botocore.config import Config
 
 try:
-    from .reader_stream_index import merge_shards, validate_index
+    from .reader_stream_index import (clean_index_tombstones, index_tombstones,
+                                      merge_shards, validate_index)
     from .pilot_media_stream import MEDIA_EXTENSIONS
     from .reader_assets import bucket_conversion_contract
     from .reader_bucket_store import retry_s3
 except ImportError:
-    from reader_stream_index import merge_shards, validate_index
+    from reader_stream_index import (clean_index_tombstones, index_tombstones,
+                                     merge_shards, validate_index)
     from pilot_media_stream import MEDIA_EXTENSIONS
     from reader_assets import bucket_conversion_contract
     from reader_bucket_store import retry_s3
@@ -64,10 +66,24 @@ def main() -> int:
         canonical = read(f"{root}/index.json")
         shards = []
         for key in sorted(keys):
-            shards.append((int(key.rsplit("-", 1)[1].split(".")[0]), read(key)))
+            shards.append((int(key.rsplit("-", 1)[1].split(".")[0]), key, read(key)))
+        retired = index_tombstones(canonical)
+        for _number, _key, payload in shards:
+            retired |= index_tombstones(payload)
+        cleaned_canonical = clean_index_tombstones(canonical, retired)
+        cleaned_shards = []
+        for number, key, payload in shards:
+            cleaned = clean_index_tombstones(payload, retired)
+            if cleaned != payload:
+                body = (json.dumps(cleaned, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+                retry_s3(lambda key=key, body=body: client.put_object(
+                    Bucket=bucket, Key=key, Body=body, ContentType="application/json"))
+                if read(key) != cleaned:
+                    raise ValueError(f"shard index readback failed: {key}")
+            cleaned_shards.append((number, cleaned))
         extensions = {ext for ext in MEDIA_EXTENSIONS
                       if (bucket_conversion_contract("", "", ext) or (None, None))[1] == kind}
-        merged = merge_shards(canonical, shards, "media-stream-index", extensions)
+        merged = merge_shards(cleaned_canonical, cleaned_shards, "media-stream-index", extensions, tombstones=retired)
         body = (json.dumps(merged, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
         retry_s3(lambda: client.put_object(Bucket=bucket, Key=f"{root}/index.json", Body=body,
                                           ContentType="application/json"))

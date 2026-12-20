@@ -42,7 +42,9 @@ try:
         bucket_conversion_contract, decode_search_payload, relative_path, source_password, source_url,
     )
     from .shared import batch_bucket_files_with_retry
-    from .reader_stream_index import publish_checkpoint, unchanged_sources
+    from .reader_stream_index import (matching_relocation, matching_retired_keys,
+                                      publish_checkpoint, relocated_entry, retired_index_keys,
+                                      source_change_metadata, unchanged_sources)
 except ImportError:
     from convert_reader_assets import convert_item, decode_html_source, sanitize_html
     from epub_chapters import build_bundle, bundle_version
@@ -58,7 +60,9 @@ except ImportError:
         bucket_conversion_contract, decode_search_payload, relative_path, source_password, source_url,
     )
     from shared import batch_bucket_files_with_retry
-    from reader_stream_index import publish_checkpoint, unchanged_sources
+    from reader_stream_index import (matching_relocation, matching_retired_keys,
+                                     publish_checkpoint, relocated_entry, retired_index_keys,
+                                     source_change_metadata, unchanged_sources)
 
 
 TARGET_BUCKET = "vomebook/reader-assets-v2"
@@ -733,12 +737,16 @@ def _bundle_uploads(bundle, root):
 
 def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
               kindle_unpacker: Path | None = None, native_epub_profile: bool = False,
-              profile_upgrade: bool = False) -> tuple[dict, dict[str, str]]:
+              profile_upgrade: bool = False, relocate=None) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     extension = item["extension"]
     source = work / f"source.{extension}"
     pinned_digest = item.get('source_sha256')
     source_digest, source_size = _download_build_source(item, source, token)
+    if relocate is not None:
+        relocated = relocate(item, source_digest)
+        if relocated is not None:
+            return relocated, {}
     profile = _build_profile(extension, pinned_digest, native_epub_profile, profile_upgrade)
     bundle = work / "bundle"
     root_extension = extension
@@ -798,10 +806,10 @@ def _validate_work_limits(args):
         raise ValueError("invalid shard")
 
 
-def _previous_index(args, token, extension, root_prefix, index_name):
+def _previous_index(args, token, extension, root_prefix, index_name, *, canonical=None):
     previous = existing_index(args.bucket, token, root_prefix, index_name)
     if args.shard_count > 1:
-        canonical = existing_index(args.bucket, token, root_prefix)
+        canonical = existing_index(args.bucket, token, root_prefix) if canonical is None else canonical
         try:
             from .reader_stream_index import merge_indexes
         except ImportError:
@@ -866,18 +874,43 @@ def _bind_profile_sources(selected, profile_keys):
     return bound
 
 
-def _publish_selected(args, selected, previous, extension, expected_profile, profile_keys, token, index_path):
+def _publish_selected(args, selected, previous, extension, expected_profile, profile_keys, token, index_path,
+                      *, lookup=None, retired_keys=(), relocations=None):
     converted, failed, hard_failed = 0, 0, 0
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    tombstones = (retired_index_keys(lookup, retirements)
+                  | retired_index_keys(previous, retirements))
+
+    def accept(entry):
+        return (entry.get('profile') == expected_profile
+                and bool(entry.get('root')) and bool(entry.get('manifest')))
+
     with tempfile.TemporaryDirectory(prefix="reader-epub-") as directory:
         root = Path(directory)
 
         def build_selected(pair):
             index, item = pair
             item["extension"] = extension
+            key = f"{item['repo']}\0{item['path']}"
+            base_index = lookup if lookup is not None else previous
             try:
-                entry, uploads = build_one(item, root / str(index), token, args.bucket,
-                                           profile_upgrade=getattr(args, 'profile_upgrade', False),
-                                           kindle_unpacker=getattr(args, 'kindle_unpacker', None))
+                old = matching_relocation(base_index, item, hint=hints.get(key),
+                                          retired_keys=retirements, accept=accept)
+                if old is not None:
+                    entry, uploads = relocated_entry(old, item), {}
+                else:
+                    def relocate(_item, digest):
+                        match = matching_relocation(base_index, _item, digest=digest,
+                                                    retired_keys=retirements, accept=accept)
+                        return relocated_entry(match, _item) if match is not None else None
+                    options = {}
+                    if retirements or hints:
+                        options["relocate"] = relocate
+                    entry, uploads = build_one(item, root / str(index), token, args.bucket,
+                                               profile_upgrade=getattr(args, 'profile_upgrade', False),
+                                               kindle_unpacker=getattr(args, 'kindle_unpacker', None),
+                                               **options)
                 if ((getattr(args, 'profile_upgrade', False) or extension == 'chm')
                         and entry.get('profile') != expected_profile):
                     raise ValueError('converted chapter profile differs from the pinned target')
@@ -886,7 +919,7 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                 return item, entry, uploads, None
             except Exception as error:
                 failure = {
-                    "key": f"{item['repo']}\0{item['path']}",
+                    "key": key,
                     "repo": item["repo"], "path": item["path"],
                     "source_revision": item["revision"],
                     "source_extension": extension,
@@ -917,11 +950,18 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                         entries.append(entry)
                         uploads.update(files)
                         converted += 1
+                        base_index = lookup if lookup is not None else previous
+                        tombstones.update(matching_retired_keys(
+                            base_index, item, entry.get('source_sha256'), retirements))
             checkpoint_work = root / f"checkpoint-{start}"
             checkpoint_work.mkdir()
+            extra = {}
+            if tombstones or previous.get('retired_keys'):
+                extra['retired_keys'] = sorted(tombstones)
+                extra['persist_tombstones'] = getattr(args, 'shard_count', 1) > 1
             previous = publish_checkpoint(args.bucket, index_path, previous,
                                           entries, failures, uploads, checkpoint_work, token,
-                                          apply=args.apply, kind="ebook-chapter-stream-index")
+                                          apply=args.apply, kind="ebook-chapter-stream-index", **extra)
             print(f"checkpoint={index_path} converted={converted} failures={failed}", flush=True)
             for index, _ in pairs:
                 shutil.rmtree(root / str(index), ignore_errors=True)
@@ -957,9 +997,13 @@ def main() -> int:
         if kindle_unpacker is None:
             raise ValueError('native MOBI/AZW3 profile upgrade requires --kindle-unpacker')
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(args.search_data)
     root_prefix = OFFICE_ROOT if extension in OFFICE_EXTENSIONS else f"chapters/ebook/{extension}"
     index_name = "index.json" if args.shard_count == 1 else f"index-{args.shard_index:02d}.json"
-    previous = _previous_index(args, token, extension, root_prefix, index_name)
+    canonical = (existing_index(args.bucket, token, root_prefix)
+                 if args.shard_count > 1 else None)
+    previous = _previous_index(args, token, extension, root_prefix, index_name, canonical=canonical)
+    lookup = canonical if canonical is not None else previous
     if args.failed_only and not args.retry_failures:
         raise ValueError("--failed-only requires --retry-failures")
     expected_profile = chapter_profile(extension, profile_upgrade)
@@ -980,7 +1024,9 @@ def main() -> int:
         print("no pending chapter sources")
         return 0
     failed, hard_failed = _publish_selected(args, selected, previous, extension, expected_profile,
-                                             profile_keys, token, f"{root_prefix}/{index_name}")
+                                             profile_keys, token, f"{root_prefix}/{index_name}",
+                                             lookup=lookup, retired_keys=retired_keys,
+                                             relocations=relocations)
     return 1 if args.strict and (hard_failed if profile_upgrade and args.apply else failed) else 0
 
 

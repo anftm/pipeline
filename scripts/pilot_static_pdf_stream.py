@@ -20,14 +20,20 @@ try:
     from .convert_reader_assets import validate_pdf_content
     from .pilot_office_stream import converted_output, run_libreoffice
     from .reader_assets import decode_search_payload, relative_path, source_url
-    from .reader_stream_index import publish_checkpoint, read_index, unchanged_sources
+    from .reader_stream_index import (matching_relocation, matching_retired_keys,
+                                      publish_checkpoint, read_index, relocated_entry,
+                                      retired_index_keys, source_change_metadata,
+                                      unchanged_sources)
     from .shared import hash_file as stream_file_hash
     from . import office_symbol_fonts
 except ImportError:
     from convert_reader_assets import validate_pdf_content
     from pilot_office_stream import converted_output, run_libreoffice
     from reader_assets import decode_search_payload, relative_path, source_url
-    from reader_stream_index import publish_checkpoint, read_index, unchanged_sources
+    from reader_stream_index import (matching_relocation, matching_retired_keys,
+                                     publish_checkpoint, read_index, relocated_entry,
+                                     retired_index_keys, source_change_metadata,
+                                     unchanged_sources)
     from shared import hash_file as stream_file_hash
     import office_symbol_fonts
 
@@ -155,11 +161,15 @@ def records(path: Path, revisions: dict, extension: str) -> list[dict]:
     return sorted(result, key=lambda item: (item["extension"], item["repo"], item["path"]))
 
 
-def build(item: dict, work: Path, token: str | None) -> tuple[dict, dict[str, str]]:
+def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     source = work / f"source.{item['extension']}"
     download(source_url(item["repo"], item["revision"], item["path"]), source, token)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    if relocate is not None:
+        relocated = relocate(item, source_hash)
+        if relocated is not None:
+            return relocated, {}
     conversion = None
     office_source = source
     if item['extension'] == 'pptx':
@@ -250,8 +260,25 @@ def remember_uploads(owned, files):
         owned[remote] = local
 
 
-def build_pending(selected, pending_keys, args, root, token, entries, failures, by_category, category_uploads):
+def _pdf_relocation_accept(extension, category):
+    def accept(entry):
+        if entry.get("extension") != extension or not reusable_entry(entry, set(), extension):
+            return False
+        try:
+            checkpoint_owner(category, entry)
+        except ValueError:
+            return False
+        return True
+    return accept
+
+
+def build_pending(selected, pending_keys, args, root, token, entries, failures, by_category, category_uploads,
+                  *, planned=None, retired_keys=(), relocations=None):
     attempted = 0
+    retirements = set(retired_keys or ())
+    hints = relocations or {}
+    relocation_enabled = bool(retirements or hints)
+    category_tombstones = {}
     for number, item in enumerate(selected):
         category = f"documents/pdf/{item['extension']}"
         key = f"{item['repo']}\0{item['path']}"
@@ -263,8 +290,26 @@ def build_pending(selected, pending_keys, args, root, token, entries, failures, 
             break
         attempted += 1
         attempted_at = datetime.now(timezone.utc).isoformat()
+        previous_index = (planned or {}).get(category, {"files": [], "failures": []})
+        category_tombstones.setdefault(category, set()).update(
+            retired_index_keys(previous_index, retirements))
         try:
-            entry, files = build(item, root / str(number), token)
+            entry = None
+            files = {}
+            if relocation_enabled:
+                accept = _pdf_relocation_accept(item["extension"], category)
+                old = matching_relocation(previous_index, item, hint=hints.get(key),
+                                          retired_keys=retirements, accept=accept)
+                if old is not None:
+                    entry, files = relocated_entry(old, item), {}
+                else:
+                    def relocate(_item, digest, base=previous_index, accept=accept):
+                        match = matching_relocation(base, _item, digest=digest,
+                                                    retired_keys=retirements, accept=accept)
+                        return relocated_entry(match, _item) if match is not None else None
+                    entry, files = build(item, root / str(number), token, relocate=relocate)
+            else:
+                entry, files = build(item, root / str(number), token)
         except Exception as error:
             record_failure(failures, item, key, attempted_at, error)
             continue
@@ -272,10 +317,13 @@ def build_pending(selected, pending_keys, args, root, token, entries, failures, 
         entries.append(entry); by_category.setdefault(category, []).append(entry)
         owned = category_uploads.setdefault(category, {})
         remember_uploads(owned, files)
-    return attempted
+        previous_index = (planned or {}).get(category, {})
+        category_tombstones.setdefault(category, set()).update(matching_retired_keys(
+            previous_index, item, entry.get('source_sha256'), retirements))
+    return attempted, category_tombstones
 
 
-def publish_entry(args, token, root, category, old, entries, uploads, number):
+def publish_entry(args, token, root, category, old, entries, uploads, number, *, retired_keys=()):
     for field in ('files', 'failures'):
         current = [item for item in old.get(field, []) if item.get('key') == entries['key']]
         if any(item.get('checkpointed_at', '') > entries['checkpointed_at'] for item in current):
@@ -285,26 +333,35 @@ def publish_entry(args, token, root, category, old, entries, uploads, number):
     owner = checkpoint_owner(category, entries)
     owned_uploads = {remote: local for remote, local in uploads.items()
                      if str(Path(remote).parent) == owner}
-    if object_path not in owned_uploads or manifest_path not in owned_uploads:
+    existing_object = any(
+        item.get('object') == object_path and item.get('manifest') == manifest_path
+        and item.get('sha256') == entries.get('sha256')
+        for field in ('files', 'failures') for item in old.get(field, []))
+    if ((object_path not in owned_uploads or manifest_path not in owned_uploads)
+            and not existing_object):
         raise ValueError('static PDF source checkpoint is incomplete')
     work = root / category.replace("/", "_") / str(number)
     work.mkdir(parents=True, exist_ok=True)
+    extra = {'retired_keys': sorted(retired_keys)} if retired_keys else {}
     return publish_checkpoint(args.bucket, f"{category}/index.json", old, [entries], [],
                               owned_uploads, work, token, apply=args.apply,
-                              kind="static-pdf-stream-index")
+                              kind="static-pdf-stream-index", **extra)
 
 
-def publish_category(args, token, root, category, added, failures, uploads):
+def publish_category(args, token, root, category, added, failures, uploads, *, retired_keys=()):
     old = existing_index(args.bucket, token, category)
     category_failures = [value for value in failures.values()
                          if f"documents/pdf/{value['extension']}" == category]
     for number, entry in enumerate(added):
-        old = publish_entry(args, token, root, category, old, entry, uploads, number)
+        old = publish_entry(args, token, root, category, old, entry, uploads, number,
+                            retired_keys=retired_keys)
     if category_failures:
         work = root / category.replace("/", "_") / 'failures'
         work.mkdir(parents=True, exist_ok=True)
+        extra = {'retired_keys': sorted(retired_keys)} if retired_keys else {}
         publish_checkpoint(args.bucket, f"{category}/index.json", old, [], category_failures,
-                           {}, work, token, apply=args.apply, kind="static-pdf-stream-index")
+                           {}, work, token, apply=args.apply, kind="static-pdf-stream-index",
+                           **extra)
 
 
 def main() -> int:
@@ -316,6 +373,7 @@ def main() -> int:
         raise ValueError(f"unsupported static PDF extension: {extension}")
     token = os.environ.get("HF_TOKEN")
     revisions = json.loads(args.revisions.read_text(encoding="utf-8"))
+    retired_keys, relocations = source_change_metadata(args.search_data)
     selected = records(args.search_data, revisions, extension)
     entries, failures = [], {}
     with tempfile.TemporaryDirectory(prefix="reader-static-pdf-") as directory:
@@ -324,8 +382,10 @@ def main() -> int:
         planned = planned_indexes(selected, args.bucket, token)
         pending_keys, reused = pending_categories(selected, planned, args.bucket, token, args.retry_failures)
         print(f"unchanged_by_source_sha={len(reused)} pending={len(pending_keys)}", flush=True)
-        attempted = build_pending(selected, pending_keys, args, root, token, entries, failures,
-                                  by_category, category_uploads)
+        attempted, category_tombstones = build_pending(
+            selected, pending_keys, args, root, token, entries, failures,
+            by_category, category_uploads, planned=planned,
+            retired_keys=retired_keys, relocations=relocations)
         for failure in failures.values():
             by_category.setdefault(f"documents/pdf/{failure['extension']}", [])
         if not entries and not failures:
@@ -333,7 +393,8 @@ def main() -> int:
             return 0
         for category, added in by_category.items():
             publish_category(args, token, root, category, added, failures,
-                             category_uploads.get(category, {}))
+                             category_uploads.get(category, {}),
+                             retired_keys=category_tombstones.get(category, ()))
         print(f"attempted={attempted} processed={len(entries)} failures={len(failures)} "
               f"objects={sum(len(files) for files in category_uploads.values())} apply={args.apply}")
         if args.strict and failures:

@@ -671,5 +671,42 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual(report['remote_writes'], 0)
 
 
+    def test_renamed_source_carries_retired_key_and_lfs_relocation_hint(self):
+        old_key = REPO + '\0old.docx'
+        old_entry = {'key': old_key, 'repo': REPO, 'source_revision': OLD,
+                     'source_sha256': SHA_A, 'source_extension': 'docx',
+                     'profile': chapters.OFFICE_PROFILE}
+        self.indexes['chapters/ebook/epub/index.json']['files'].append(old_entry)
+        new_key = self.add('new', 'docx', 'new')
+        self.metadata[(REPO, NEW, 'new.docx')].lfs = {'sha256': SHA_A}
+        self.write_source()
+        report = self.prepare('docx')
+        self.assertEqual(report['selected_records'], 1)
+        payload = json.loads(self.output.read_text())
+        self.assertIn(old_key, payload['reader_retired_keys'])
+        self.assertEqual(payload['reader_relocations'][new_key],
+                         {'source': old_key, 'source_sha256': SHA_A})
+        self.assertEqual(set(backlog.source_records(payload, self.pins)), {new_key})
+
+    def test_office_index_old_path_is_retired_and_reused_for_renamed_source(self):
+        old_key = REPO + '\0old.docx'
+        self.indexes['documents/office/docx/index.json'] = {
+            'version': 1, 'kind': 'office-document-stream-index',
+            'files': [{'key': old_key, 'source_revision': OLD, 'source_sha256': SHA_A,
+                       'source_extension': 'docx', 'mode': 'document-stream',
+                       'bucket': backlog.READER_BUCKET,
+                       'object': 'documents/office/docx/hash/document.html',
+                       'manifest': 'documents/office/docx/hash/document-manifest.json'}],
+            'failures': []}
+        new_key = self.add('new', 'docx', 'new')
+        self.metadata[(REPO, NEW, 'new.docx')].lfs = {'sha256': SHA_A}
+        self.write_source()
+        self.prepare('docx')
+        payload = json.loads(self.output.read_text())
+        self.assertIn(old_key, payload['reader_retired_keys'])
+        self.assertEqual(payload['reader_relocations'][new_key],
+                         {'source': old_key, 'source_sha256': SHA_A})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -744,8 +744,15 @@ def _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_e
         checked_extensions.update(extensions)
     web = _inspect_web(fs, api, records, routes, checked, checked_extensions,
                        include_web_profile_upgrades)
+    office = {}
+    for extension in FAMILIES['office-chapters'][0]:
+        path = f'documents/office/{extension}/index.json'
+        index = matrix.read_json(fs, READER_BUCKET, path)
+        if index:
+            office[path] = index
     return {'ebooks': ebooks, 'ebook_shards': ebook_shards, 'image': image, 'image_shards': image_shards,
-            'media': media, 'media_shards': media_shards, 'documents': documents, 'text': text, 'web': web}
+            'media': media, 'media_shards': media_shards, 'documents': documents, 'office': office,
+            'text': text, 'web': web}
 
 
 def _check_shards(fs, root, shards, message, template='index-{number:02d}.json'):
@@ -765,6 +772,9 @@ def _check_all_indexes(fs, captured):
     for path, expected in captured.get('documents', {}).items():
         if matrix.read_json(fs, READER_BUCKET, path) != expected:
             raise ValueError('Reader document index changed during backlog inspection')
+    for path, expected in captured.get('office', {}).items():
+        if matrix.read_json(fs, READER_BUCKET, path) != expected:
+            raise ValueError('Reader office index changed during backlog inspection')
     if 'text' in captured and matrix.read_json(fs, READER_BUCKET, 'documents/text/index.json') != captured['text']:
         raise ValueError('Reader text index changed during backlog inspection')
     if 'image' in captured and matrix.read_json(fs, READER_BUCKET, 'pages/image/index-v2.json') != captured['image']:
@@ -830,6 +840,37 @@ def _check_inspection_roots(hub, pointer_raw, manifest_raw, reader_pointer, fs, 
         if matrix.read_json(fs, READER_BUCKET, root + '/index.json') != canonical:
             raise ValueError('EPUB canonical index changed during backlog inspection')
         _check_shards(fs, root, dict(shards), 'EPUB shard index changed during backlog inspection')
+
+
+def _collect_index_identities(canonical, shards, captured):
+    """Collect existing Reader keys and successful source digests for moves."""
+    digests = {}
+    keys = set()
+
+    def walk(value):
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            key = value.get('key')
+            if (isinstance(key, str) and key and key.count('\0') == 1
+                    and all(key.split('\0', 1))):
+                keys.add(key)
+                digest = value.get('source_sha256')
+                if isinstance(digest, str) and SHA.fullmatch(digest):
+                    stamp = value.get('checkpointed_at', '')
+                    stamp = stamp if isinstance(stamp, str) else ''
+                    current = digests.get(key)
+                    if current is None or (stamp and stamp >= current[1]):
+                        digests[key] = (digest, stamp)
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    walk(child)
+
+    walk(canonical)
+    walk(shards)
+    walk(captured)
+    return {key: value[0] for key, value in digests.items()}, keys
 
 
 def _epub_backlog_details(epub, search_generation, reader_generation):
@@ -930,7 +971,10 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
                          'HTML/Markdown dependencies may change independently and are not checked')}
     details = _epub_backlog_details(epub, summary['search_generation'], summary['reader_generation'])
     if details_out is not None:
-        details_out.update(corpus=corpus, source_revisions=revisions, records=all_records, rows=checked)
+        index_digests, indexed_keys = _collect_index_identities(canonical, shards, captured)
+        retired = sorted(key for key in indexed_keys if key not in all_records)
+        details_out.update(corpus=corpus, source_revisions=revisions, records=all_records, rows=checked,
+                           index_digests=index_digests, retired_keys=retired)
     return summary, details
 
 

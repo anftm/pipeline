@@ -13,22 +13,24 @@ from botocore.config import Config
 try:
     from .reader_image_avif import keeps_existing_profile
     from .reader_bucket_store import retry_s3
-    from .reader_stream_index import (shard_for, source_entry_is_current,
+    from .reader_stream_index import (clean_index_tombstones, index_tombstones,
+                                      shard_for, source_entry_is_current,
                                       source_revisions_authority, validate_index)
 except ImportError:
     from reader_image_avif import keeps_existing_profile
     from reader_bucket_store import retry_s3
-    from reader_stream_index import (shard_for, source_entry_is_current,
+    from reader_stream_index import (clean_index_tombstones, index_tombstones,
+                                     shard_for, source_entry_is_current,
                                      source_revisions_authority, validate_index)
 
 ROOT = 'pages/image'
 CANONICAL = ROOT + '/index-v2.json'
 
 
-def _canonical_entries(canonical):
+def _canonical_entries(canonical, *, allow_empty=False):
     validate_index(canonical, CANONICAL)
     current = {entry['key']: entry for entry in canonical['files']}
-    if not current:
+    if not current and not allow_empty:
         raise ValueError('canonical image index is empty')
     if len(current) != len(canonical['files']):
         raise ValueError('duplicate canonical image key')
@@ -79,14 +81,22 @@ def _merge_shard(current, number, shard, shard_count, source_revisions=None):
             current[key] = entry
 
 
-def merge(canonical, shards, shard_count=8, *, source_revisions=None):
+def merge(canonical, shards, shard_count=8, *, source_revisions=None, tombstones=None):
     """Only newer, shard-owned checkpoints may replace a canonical mapping."""
     source_revisions = source_revisions_authority(source_revisions)
-    current = _canonical_entries(canonical)
+    retired = set(tombstones or ()) | index_tombstones(canonical)
+    for number, shard in shards:
+        _validate_shard(number, shard, shard_count, set())
+        retired |= index_tombstones(shard)
+    current = _canonical_entries(clean_index_tombstones(canonical, retired),
+                                 allow_empty=bool(retired))
     seen_shards = set()
     for number, shard in sorted(shards):
         _validate_shard(number, shard, shard_count, seen_shards)
-        _merge_shard(current, number, shard, shard_count, source_revisions)
+        _merge_shard(current, number, clean_index_tombstones(shard, retired),
+                     shard_count, source_revisions)
+    if not current:
+        raise ValueError('canonical image index is empty')
     return {'version': 1, 'kind': 'image-stream-index',
             'files': [current[key] for key in sorted(current)]}
 
@@ -118,8 +128,21 @@ def main():
     for page in client.get_paginator('list_objects_v2').paginate(Bucket=bucket, Prefix=ROOT + '/index-v2-'):
         keys.extend(item['Key'] for item in page.get('Contents', [])
                     if re.fullmatch(re.escape(ROOT) + r'/index-v2-0[0-7]\.json', item['Key']))
-    shards = [(int(key.rsplit('-', 1)[1].split('.')[0]), read(key)) for key in sorted(keys)]
-    result = merge(canonical, shards)
+    shards = [(int(key.rsplit('-', 1)[1].split('.')[0]), key, read(key)) for key in sorted(keys)]
+    retired = index_tombstones(canonical)
+    for _number, _key, payload in shards:
+        retired |= index_tombstones(payload)
+    cleaned_shards = []
+    for number, key, payload in shards:
+        cleaned = clean_index_tombstones(payload, retired)
+        if args.apply and cleaned != payload:
+            body = (json.dumps(cleaned, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+            retry_s3(lambda key=key, body=body: client.put_object(Bucket=bucket, Key=key, Body=body,
+                                                                  ContentType='application/json'))
+            if read(key) != cleaned:
+                raise ValueError(f'image shard index readback failed: {key}')
+        cleaned_shards.append((number, cleaned))
+    result = merge(clean_index_tombstones(canonical, retired), cleaned_shards, tombstones=retired)
     print(f"image mappings={len(result['files'])} shard_indexes={len(shards)} apply={args.apply}")
     if args.apply and result != canonical:
         body = (json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
