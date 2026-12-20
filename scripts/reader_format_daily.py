@@ -49,10 +49,19 @@ WEB_PROFILE_BATCH_ROWS = 200
 EBOOK_PROFILE_BATCH_LIMIT = 200
 EBOOK_PROFILE_WORKERS = 4
 # Ordinary automatic batches amortize the fixed plan/sidecar/unify cost over
-# many per-shard attempts. Keep video bounded because each item can be large.
+# many attempts. Text uses one serial worker, so it can take much larger
+# batches; the other low-limit families get bounded increases per shard.
 IMAGE_BATCH_LIMIT = 200
 AUDIO_BATCH_LIMIT = 200
-VIDEO_BATCH_LIMIT = 4
+VIDEO_BATCH_LIMIT = 10
+SWF_BATCH_LIMIT = 50
+EBOOK_BATCH_LIMIT = 20
+OFFICE_BATCH_LIMIT = 50
+WEB_BATCH_LIMIT = 50
+SPREADSHEET_BATCH_LIMIT = 50
+STATIC_PDF_BATCH_LIMIT = 50
+CHM_BATCH_LIMIT = 50
+TEXT_BATCH_LIMIT = 500
 AUDIO_MEDIA_EXTENSIONS = frozenset('mp3 wav m4a flac mpga ape wma amr aac'.split())
 VIDEO_MEDIA_EXTENSIONS = frozenset('mp4 mov asx flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv'.split())
 PUBLICATION_ARTIFACT = 'v3-publication-report'
@@ -84,10 +93,27 @@ def producer_limit(extension):
     family = FORMATS[extension][0]
     if family == 'image':
         return IMAGE_BATCH_LIMIT
-    if family == 'media' and extension in AUDIO_MEDIA_EXTENSIONS:
-        return AUDIO_BATCH_LIMIT
-    if family == 'media' and extension in VIDEO_MEDIA_EXTENSIONS:
-        return VIDEO_BATCH_LIMIT
+    if family == 'media':
+        if extension in AUDIO_MEDIA_EXTENSIONS:
+            return AUDIO_BATCH_LIMIT
+        if extension in VIDEO_MEDIA_EXTENSIONS:
+            return VIDEO_BATCH_LIMIT
+        if extension == 'swf':
+            return SWF_BATCH_LIMIT
+    if family == 'ebook':
+        return EBOOK_BATCH_LIMIT
+    if family == 'office-chapters':
+        return OFFICE_BATCH_LIMIT
+    if family == 'web':
+        return WEB_BATCH_LIMIT
+    if family == 'spreadsheet':
+        return SPREADSHEET_BATCH_LIMIT
+    if family == 'static-pdf':
+        return STATIC_PDF_BATCH_LIMIT
+    if family == 'chm':
+        return CHM_BATCH_LIMIT
+    if family == 'text':
+        return TEXT_BATCH_LIMIT
     return FORMATS[extension][2]
 COUNTS = ('sources', 'not_mapped', 'source_content_changed', 'source_content_unchanged',
           'native_direct', 'source_identity_unknown', 'mapped_content_not_checked', 'recorded_failure_current',

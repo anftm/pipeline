@@ -611,5 +611,49 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertNotIn("!= 'cancelled'", workflow['jobs']['finalize']['if'])
 
 
+    def test_automatic_low_volume_batches_allow_larger_limits_without_opening_manual_limits(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        cases = (
+            ('text', 'reader-text-stream.yml', 'plan', 'text-stream', 500, 10, 'markdown'),
+            ('office-chapters', 'reader-office-chapters.yml', 'plan', 'build', 50, 5, 'docx'),
+            ('web', 'reader-web-stream.yml', 'plan', 'web-stream', 50, 10, 'html'),
+            ('spreadsheet', 'reader-spreadsheet-stream.yml', 'plan', 'spreadsheet-stream', 50, 10, 'xlsx'),
+            ('static-pdf', 'reader-static-pdf-stream.yml', 'plan', 'stream', 50, 10, 'pptx'),
+            ('ebook', 'reader-ebook-stream.yml', 'plan', 'ebook-stream', 20, 3, 'epub'),
+        )
+        for family, filename, plan_job, build_job, auto_max, manual_max, extension in cases:
+            workflow = yaml.safe_load((root / filename).read_text())
+            plan_run = next(step['run'] for step in workflow['jobs'][plan_job]['steps']
+                            if ('plan_reader_stream_matrix.py' in step.get('run', '')
+                                or 'pilot_text_stream.py' in step.get('run', '')))
+            build_run = next(step['run'] for step in workflow['jobs'][build_job]['steps']
+                             if ('pilot_' in step.get('run', '') and '--apply' in step.get('run', '')))
+            if family == 'office-chapters':
+                plan_guard = plan_run.split('retry_args=()', 1)[0]
+                build_guard = build_run.split('retry_args=()', 1)[0]
+            elif family == 'ebook':
+                plan_guard = plan_run.split('args=(', 1)[0]
+                build_guard = build_run.split('SHARD_COUNT=8', 1)[0]
+            else:
+                plan_guard = plan_run.split('args=(', 1)[0]
+                build_guard = build_run.split('args=(', 1)[0]
+            base = {'APPLY': 'true', 'RETRY_FAILURES': 'false', 'EXTENSION': extension,
+                    'MAX_SOURCE_BYTES': '0', 'WORKERS': '1', 'SHARD': '0'}
+            for job, guard in (('plan', plan_guard), ('build', build_guard)):
+                checks = (
+                    ('auto-max', {'LIMIT': str(auto_max), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'true'}, True),
+                    ('auto-over', {'LIMIT': str(auto_max + 1), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'true'}, False),
+                    ('auto-no-id', {'LIMIT': str(auto_max), 'DEFER_UNIFY': 'true'}, False),
+                    ('auto-no-defer', {'LIMIT': str(auto_max), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'false'}, False),
+                    ('manual-max', {'LIMIT': str(manual_max)}, True),
+                    ('manual-over', {'LIMIT': str(manual_max + 1)}, False),
+                )
+                for name, changes, valid in checks:
+                    with self.subTest(family=family, job=job, case=name):
+                        result = subprocess.run(['bash', '-e', '-c', guard], env={**base, **changes},
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, valid, result.stderr)
+
 if __name__ == "__main__":
     unittest.main()

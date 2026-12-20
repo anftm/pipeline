@@ -31,7 +31,7 @@ on:
         type: choice
         options: [all, txt, md, markdown, vcf, ini]
       limit:
-        description: Maximum attempts; apply requires 1-10, plan allows 0
+        description: Maximum attempts; manual apply requires 1-10, automatic batch allows 1-500, plan allows 0
         required: true
         default: "1"
         type: string
@@ -129,11 +129,15 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           APPLY: ${{ inputs.apply }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          AUTOMATION_ID: ${{ inputs.automation_id }}
+          DEFER_UNIFY: ${{ inputs.defer_unify }}
         run: |
           set -euo pipefail
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo 'limit must be non-negative' >&2; exit 1; }
-          if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ ]]; then
-            echo 'apply requires 1-10 attempts' >&2; exit 1
+          bulk_ok=false
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 500 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
+            echo 'apply requires 1-10 attempts (automatic batch allows 1-500)' >&2; exit 1
           fi
           args=(--extension "$EXTENSION" --limit "$LIMIT" --all-markdown-repos --plan-only)
           if [[ "$RETRY_FAILURES" == 'true' ]]; then args+=(--retry-failures); fi
@@ -176,9 +180,15 @@ jobs:
           EXTENSION: ${{ inputs.extension || 'all' }}
           LIMIT: ${{ inputs.limit || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          AUTOMATION_ID: ${{ inputs.automation_id }}
+          DEFER_UNIFY: ${{ inputs.defer_unify }}
         run: |
           set -euo pipefail
-          [[ "$LIMIT" =~ ^([1-9]|10)$ ]] || { echo 'apply requires 1-10 attempts' >&2; exit 1; }
+          bulk_ok=false
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 500 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
+            echo 'apply requires 1-10 attempts (automatic batch allows 1-500)' >&2; exit 1
+          fi
           args=(--extension "$EXTENSION" --limit "$LIMIT" --all-markdown-repos --apply)
           if [[ "$RETRY_FAILURES" == 'true' ]]; then args+=(--retry-failures); fi
           python scripts/pilot_text_stream.py "${args[@]}"

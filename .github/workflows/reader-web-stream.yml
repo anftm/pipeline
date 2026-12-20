@@ -32,7 +32,7 @@ on:
         type: choice
         options: [all, html, htm, mht, mhtml]
       limit:
-        description: Maximum attempts per extension; apply requires 1-10, plan allows 0
+        description: Maximum attempts per extension; manual apply requires 1-10, automatic batch allows 1-50, plan allows 0
         required: true
         default: "1"
         type: string
@@ -130,10 +130,14 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           APPLY: ${{ inputs.apply }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          AUTOMATION_ID: ${{ inputs.automation_id }}
+          DEFER_UNIFY: ${{ inputs.defer_unify }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo 'limit must be non-negative' >&2; exit 1; }
-          if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ ]]; then
-            echo 'apply requires 1-10 attempts per extension' >&2; exit 1
+          bulk_ok=false
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
+            echo 'apply requires 1-10 attempts per extension (automatic batch allows 1-50)' >&2; exit 1
           fi
           args=(--kind web --extension "$EXTENSION" --output output/web-matrix.json --report output/web-report.json)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
@@ -184,8 +188,14 @@ jobs:
           EXTENSION: ${{ matrix.extension }}
           LIMIT: ${{ inputs.limit || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          AUTOMATION_ID: ${{ inputs.automation_id }}
+          DEFER_UNIFY: ${{ inputs.defer_unify }}
         run: |
-          [[ "$LIMIT" =~ ^([1-9]|10)$ ]] || { echo 'apply requires 1-10 attempts per extension' >&2; exit 1; }
+          bulk_ok=false
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
+            echo 'apply requires 1-10 attempts per extension (automatic batch allows 1-50)' >&2; exit 1
+          fi
           args=(--extension "$EXTENSION" --limit "$LIMIT" --apply --strict)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
           python scripts/pilot_web_stream.py "${args[@]}"
