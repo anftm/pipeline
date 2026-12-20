@@ -91,9 +91,47 @@ def _preserves_epub_profile(old, entry, kind):
             and ebook_profile_upgrade('epub', entry.get('profile')) == EPUB_PROFILE)
 
 
-def _merge_success_entry(files, errors, entry, kind):
+def source_revisions_authority(source_revisions=None):
+    if source_revisions is not None:
+        return source_revisions
+    if os.environ.get('READER_MERGE_SOURCE_GUARD') == 'true':
+        try:
+            from . import reader_format_backlog as backlog
+        except ImportError:
+            import reader_format_backlog as backlog
+        return backlog.current_source_revisions()
+    return None
+
+
+def source_entry_is_current(entry, source_revisions):
+    if source_revisions is None:
+        return True
+    repo = entry.get('repo')
+    if not repo and isinstance(entry.get('key'), str) and '\0' in entry['key']:
+        repo = entry['key'].split('\0', 1)[0]
+    return repo in source_revisions and entry.get('source_revision') == source_revisions[repo]
+
+
+def _same_source_content(left, right):
+    return (left.get('source_revision') == right.get('source_revision')
+            and left.get('source_sha256') == right.get('source_sha256'))
+
+
+def stale_source_update(current, entry, source_revisions=None):
+    """A stale generation result must not replace different newer content."""
+    revisions = source_revisions_authority(source_revisions)
+    return bool(revisions is not None and current
+                and not _same_source_content(current, entry)
+                and not source_entry_is_current(entry, revisions))
+
+
+def _merge_success_entry(files, errors, entry, kind, source_revisions=None):
     old = files.get(entry["key"], {})
     if _preserves_epub_profile(old, entry, kind):
+        return
+    # Current published-revision results remain authoritative; stale results
+    # may only fill missing keys or update identical source content.
+    if stale_source_update(old, entry, source_revisions):
         return
     if old.get("checkpointed_at", "") > entry.get("checkpointed_at", ""):
         return
@@ -112,9 +150,13 @@ def _success_blocks_failure(current, failure, failure_time, current_time, kind):
             and (not failure.get("profile") or current.get("profile") == failure["profile"]))
 
 
-def _merge_failure_entry(files, errors, failure, kind):
+def _merge_failure_entry(files, errors, failure, kind, source_revisions=None):
     key = failure["key"]
     current = files.get(key, {})
+    if (source_revisions is not None and current
+            and current.get('source_revision') != failure.get('source_revision')
+            and not source_entry_is_current(failure, source_revisions)):
+        return
     failure_time, current_time = failure.get('checkpointed_at', ''), current.get('checkpointed_at', '')
     # For image checkpoints, record a failed explicit retry even when an
     # older route for that same source remains usable. Other stream types
@@ -125,13 +167,15 @@ def _merge_failure_entry(files, errors, failure, kind):
         errors[key] = failure
 
 
-def merge_indexes(previous: dict, entries: list[dict], failures: list[dict], kind: str) -> dict:
+def merge_indexes(previous: dict, entries: list[dict], failures: list[dict], kind: str, *,
+                  source_revisions=None) -> dict:
+    source_revisions = source_revisions_authority(source_revisions)
     files = {entry["key"]: entry for entry in previous.get("files", [])}
     errors = {entry["key"]: entry for entry in previous.get("failures", [])}
     for entry in entries:
-        _merge_success_entry(files, errors, entry, kind)
+        _merge_success_entry(files, errors, entry, kind, source_revisions)
     for failure in failures:
-        _merge_failure_entry(files, errors, failure, kind)
+        _merge_failure_entry(files, errors, failure, kind, source_revisions)
     return {"version": 1, "kind": kind,
             "files": [files[key] for key in sorted(files)],
             "failures": [errors[key] for key in sorted(errors)]}
@@ -374,7 +418,7 @@ def _commit_checkpoint(bucket, path, checkpoint, payload, token, kind):
 
 def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dict],
                        failures: list[dict], uploads: dict[str, str], work: Path,
-                       token: str | None, *, apply: bool, kind: str) -> dict:
+                       token: str | None, *, apply: bool, kind: str, source_revisions=None) -> dict:
     """Protect/upload content before the index; even all-failed batches persist."""
     # No chapter producer, including repair jobs, may recreate the retired
     # CHM full-book EPUB namespace. Check before writing processing roots or
@@ -383,7 +427,7 @@ def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dic
     _prohibit_chm_upload(uploads)
     _stamp_failures(failures)
     roots = _stage_entries(bucket, entries, kind, work)
-    payload = merge_indexes(previous, entries, failures, kind)
+    payload = merge_indexes(previous, entries, failures, kind, source_revisions=source_revisions)
     checkpoint = work / "checkpoint.json"
     checkpoint.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     if apply:
@@ -420,7 +464,8 @@ def _sanitize_chm_entry(kind, previous, entry):
     return entry
 
 
-def _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_count):
+def _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_count,
+                         source_revisions=None):
     current_files = {entry['key']: entry for entry in result.get('files', [])}
     selected = []
     for entry in payload.get('files', []):
@@ -430,16 +475,20 @@ def _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_
         selected.append(_sanitize_chm_entry(kind, previous, entry))
     return merge_indexes(result, selected,
                          [e for e in payload.get("failures", [])
-                          if _owned_shard_entry(e, source_extensions, shard_count, shard)], kind)
+                          if _owned_shard_entry(e, source_extensions, shard_count, shard)], kind,
+                         source_revisions=source_revisions)
 
 
 def merge_shards(canonical: dict, shards: list[tuple[int, dict]], kind: str,
-                 source_extensions: set[str], shard_count: int = 8) -> dict:
+                 source_extensions: set[str], shard_count: int = 8, *,
+                 source_revisions=None) -> dict:
     """Ignore stale full-index copies belonging to other extensions/shards."""
+    source_revisions = source_revisions_authority(source_revisions)
     result = canonical
     for shard, payload in shards:
         validate_index(payload, f"shard {shard}")
-        result = _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_count)
+        result = _merge_shard_payload(kind, result, payload, shard, source_extensions,
+                                      shard_count, source_revisions)
     return result
 
 

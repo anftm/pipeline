@@ -96,6 +96,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           FORCE_SYNC: "true"
           SKIP_SIZES: "true"
+          SEARCH_GENERATION: ${{ inputs.search_generation }}
         run: python scripts/fetch_and_parse.py
       - &source-guard
         name: Bind automatic batch to published search sources
@@ -133,6 +134,7 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           RETRY_FAILED: ${{ inputs.retry_failed || 'false' }}
           FAILED_ONLY: ${{ inputs.failed_only || 'false' }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 200 ]] || { echo 'limit must be 1-200' >&2; exit 1; }
           args=(--extension chm --limit "$LIMIT" --shard-count 1 --shard-index 0 --plan-only)
@@ -212,6 +214,7 @@ jobs:
           WORKERS: ${{ inputs.workers || '2' }}
           RETRY_FAILED: ${{ inputs.retry_failed || 'false' }}
           FAILED_ONLY: ${{ inputs.failed_only || 'false' }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 200 ]] || { echo 'limit must be 1-200' >&2; exit 1; }
           [[ "$WORKERS" =~ ^[1-4]$ ]] || { echo 'workers must be 1-4' >&2; exit 1; }

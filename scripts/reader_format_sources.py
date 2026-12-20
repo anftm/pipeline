@@ -215,7 +215,7 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
     details = {}
     scope = _inspection_scope(extension, web)
     summary, _epub = backlog.inspect(hub=hub, api=api, fs=fs, client=client,
-                                     scope=scope, details_out=details,
+                                     scope=scope, details_out=details, generation=generation,
                                      include_profile_upgrades=include_profile_upgrades,
                                      include_web_profile_upgrades=web and include_web_profile_upgrades,
                                      include_ebook_profile_upgrades=include_ebook_profile_upgrades)

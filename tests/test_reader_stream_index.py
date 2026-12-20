@@ -1,6 +1,7 @@
 import io
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +101,62 @@ class ReaderStreamCheckpointTests(unittest.TestCase):
             with self.subTest(incoming=incoming):
                 self.assertEqual(index.merge_shards({'files': [upgraded]}, [(shard, {'files': [incoming]})],
                                                     kind, {'epub'})['files'], [incoming])
+
+    def test_source_authority_is_only_read_when_merge_guard_is_enabled(self):
+        from scripts import reader_format_backlog as backlog
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(index.source_revisions_authority())
+        with patch.dict(os.environ, {'READER_MERGE_SOURCE_GUARD': 'true'}, clear=True), \
+                patch.object(backlog, 'current_source_revisions',
+                             return_value={'repo': 'revision'}) as current:
+            self.assertEqual(index.source_revisions_authority(), {'repo': 'revision'})
+        current.assert_called_once_with()
+        self.assertTrue(index.stale_source_update(
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'source_revision': 'old', 'source_sha256': 'a' * 64},
+            {'repo': 'new'}))
+        self.assertFalse(index.stale_source_update(
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'repo': 'new'}))
+
+    def test_stale_generation_results_never_replace_current_source_content(self):
+        key = 'repo\0book.epub'
+        old = {'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64,
+               'checkpointed_at': '2026-11-01T00:00:00+00:00'}
+        new = {'key': key, 'source_revision': 'new', 'source_sha256': 'b' * 64,
+               'checkpointed_at': '2026-11-02T00:00:00+00:00'}
+        stale_newer_timestamp = {**old, 'checkpointed_at': '2026-11-03T00:00:00+00:00'}
+        authority = {'repo': 'new'}
+        result = index.merge_indexes({'files': [new]}, [stale_newer_timestamp], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+        result = index.merge_indexes({'files': [old]}, [new], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+        # Stale results may fill an absent key, but not overwrite newer content.
+        result = index.merge_indexes({'files': []}, [stale_newer_timestamp], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [stale_newer_timestamp])
+        shard = index.shard_for(key, 8)
+        result = index.merge_shards({'files': [new]}, [(shard, {'files': [stale_newer_timestamp]})],
+                                    'ebook-chapter-stream-index', {'epub'}, source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+
+    def test_image_merge_rejects_stale_generation_over_newer_content(self):
+        from scripts import finalize_image_index
+        key = 'repo\0page.jpg'
+        old = {'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64,
+               'checkpointed_at': '2026-11-01T00:00:00+00:00'}
+        new = {'key': key, 'source_revision': 'new', 'source_sha256': 'b' * 64,
+               'checkpointed_at': '2026-11-02T00:00:00+00:00'}
+        stale = {**old, 'checkpointed_at': '2026-11-03T00:00:00+00:00'}
+        shard = index.shard_for(key, 8)
+        result = finalize_image_index.merge(
+            {'version': 1, 'kind': 'image-stream-index', 'files': [new]},
+            [(shard, {'version': 1, 'kind': 'image-stream-index', 'files': [stale]})],
+            source_revisions={'repo': 'new'})
+        self.assertEqual(result['files'], [new])
 
     def test_content_is_protected_and_uploaded_before_checkpoint(self):
         events = []

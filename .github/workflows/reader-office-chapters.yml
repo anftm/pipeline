@@ -91,6 +91,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           FORCE_SYNC: "true"
           SKIP_SIZES: "true"
+          SEARCH_GENERATION: ${{ inputs.search_generation }}
         run: python scripts/fetch_and_parse.py
       - &source-guard
         name: Bind automatic batch to published search sources
@@ -192,6 +193,7 @@ jobs:
           RETRY_FAILURES: ${{ inputs.retry_failures }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           [[ "$EXTENSION" =~ ^(doc|docx|odt|rtf)$ ]] || exit 1
           bulk_ok=false

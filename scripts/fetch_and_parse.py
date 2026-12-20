@@ -716,6 +716,25 @@ def _load_old_state(baseline):
     return old_state,0
 
 
+def _published_generation_revisions(generation):
+    """Read source revisions pinned by one immutable published Search generation."""
+    if not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{64}', generation):
+        raise ValueError('invalid published search generation')
+    try:
+        from scripts import reader_format_backlog as backlog
+    except ModuleNotFoundError as error:
+        if error.name != 'scripts':
+            raise
+        import reader_format_backlog as backlog
+    store = backlog.HubBucketStore()
+    manifest_raw = store.read_bytes(backlog.SEARCH_BUCKET, f'generations/{generation}/manifest.json')
+    manifest = backlog._search_manifest(manifest_raw, generation)
+    revisions = manifest.get('source_revisions')
+    if not valid_revisions(revisions, REPOS):
+        raise ValueError('published search generation source revisions are invalid')
+    return dict(revisions)
+
+
 def _check_repository_states(old_state,verified_revisions,token):
     new_state={};changed_repos=[];failed_repos=[]
     for repo in REPOS:
@@ -840,8 +859,14 @@ def main():
     force_sync = os.environ.get("FORCE_SYNC", "false").lower() == "true"
     skip_sizes = os.environ.get("SKIP_SIZES", "false").lower() == "true"
     verified_file=os.environ.get("DIRECTORY_REVISIONS_FILE","")
+    pinned_generation=os.environ.get("SEARCH_GENERATION","").strip()
     try:
         verified_revisions=_load_verified_revisions(verified_file)
+        if pinned_generation:
+            pinned_revisions=_published_generation_revisions(pinned_generation)
+            if verified_revisions is not None and verified_revisions != pinned_revisions:
+                raise ValueError("published generation differs from verified directory revisions")
+            verified_revisions=pinned_revisions
     except (OSError,ValueError,UnicodeError) as error:
         print(f"❌ 无法读取已验证的目录版本: {error}")
         write_action_output("data_changed","false")
@@ -857,8 +882,13 @@ def main():
     if state_error:
         return state_error
 
-    # ── 2. 检查每个仓库的最新 commit SHA ───────────────
-    new_state,changed_repos,failed_repos=_check_repository_states(old_state,verified_revisions,token)
+    # ── 2. 读取固定版本；自动批次不要求数据集 HEAD 等于已发布版本 ───────────────
+    if pinned_generation:
+        new_state=dict(verified_revisions)
+        changed_repos=[repo for repo in REPOS if new_state[repo]!=old_state.get(repo)]
+        failed_repos=[]
+    else:
+        new_state,changed_repos,failed_repos=_check_repository_states(old_state,verified_revisions,token)
 
     # ── 3. 判断是否需要重新生成 ─────────────────────────
     if failed_repos:

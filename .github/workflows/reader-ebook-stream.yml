@@ -171,6 +171,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           FORCE_SYNC: "true"
           SKIP_SIZES: ${{ inputs.max_source_bytes != '' && inputs.max_source_bytes != '0' && 'false' || 'true' }}
+          SEARCH_GENERATION: ${{ inputs.search_generation }}
         run: python scripts/fetch_and_parse.py
       - &source-guard
         name: Bind automatic batch to published search sources
@@ -486,6 +487,7 @@ jobs:
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           LIMIT_OK=0
           bulk_ok=false
@@ -532,6 +534,8 @@ jobs:
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
           HF_S3_BUCKET: vomebook/reader-assets-v2
           EXTENSION: ${{ inputs.extension || 'all' }}
+          READER_MERGE_SOURCE_GUARD: 'true'
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           args=()
           if [[ "$EXTENSION" == "all" ]]; then

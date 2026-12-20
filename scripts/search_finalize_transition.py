@@ -20,10 +20,10 @@ try:
     from . import search_pages_deploy as pages
     from . import search_space_deploy as space
     from . import search_transition as tx
-    from .reader_bucket_store import HubBucketStore
+    from .reader_bucket_store import HubBucketStore, retry_read
     from .search_daily import bounded_get
     from .search_publication_pointer import S3SearchPointerStore, make_pointer
-    from .search_space_transition import _verify_candidate_sources
+    from .search_space_transition import _candidate_source_revisions
 except ImportError:
     import fetch_and_parse as fetch
     import search_adopt as adoption
@@ -32,10 +32,10 @@ except ImportError:
     import search_pages_deploy as pages
     import search_space_deploy as space
     import search_transition as tx
-    from reader_bucket_store import HubBucketStore
+    from reader_bucket_store import HubBucketStore, retry_read
     from search_daily import bounded_get
     from search_publication_pointer import S3SearchPointerStore, make_pointer
-    from search_space_transition import _verify_candidate_sources
+    from search_space_transition import _candidate_source_revisions
 
 
 VARIABLE = defaults.VARIABLE
@@ -49,13 +49,20 @@ def _current(store, state: str) -> tx.Current:
     return current
 
 
+def _verify_pinned_revisions(api, revisions):
+    # Dataset branches advance independently. Promotion binds the immutable
+    # source revisions recorded in the verified generation and only checks that
+    # those exact revisions remain readable with identical identity.
+    for repo, expected in sorted(revisions.items()):
+        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', revision=expected, timeout=30))
+        if getattr(info, 'sha', None) != expected:
+            raise ValueError('pinned search source revision is unavailable or differs: ' + repo)
+
+
 def _actual(current: tx.Current, *, hub, api, session, get, revision) -> tuple[bytes, bytes]:
     candidate = current.record['candidate']; manifest = adoption.validate_generation(hub, candidate)
-    revisions = manifest.get('source_revisions')
-    _verify_candidate_sources(manifest, current.record['source_revisions_sha256'])
-    token = os.environ.get('HF_TOKEN', '')
-    if {repo: revision(repo, token) for repo in fetch.REPOS} != revisions:
-        raise ValueError('search source revisions changed before promotion')
+    revisions = _candidate_source_revisions(manifest, current.record['source_revisions_sha256'])
+    _verify_pinned_revisions(api, revisions)
     configured, _ = space.variable(api)
     if configured != candidate:
         raise ValueError('Space default is not the candidate')
@@ -66,8 +73,7 @@ def _actual(current: tx.Current, *, hub, api, session, get, revision) -> tuple[b
     pages.assert_idle(session)
     first = consumers.observe('pages', candidate, manifest, get=get)
     second = consumers.observe('space', candidate, manifest, get=get)
-    if {repo: revision(repo, token) for repo in fetch.REPOS} != revisions:
-        raise ValueError('search source revisions changed during promotion')
+    _verify_pinned_revisions(api, revisions)
     if space.variable(api)[0] != candidate:
         raise ValueError('Space configuration changed during promotion')
     pages.assert_idle(session)

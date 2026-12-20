@@ -278,6 +278,34 @@ class FetchAndParseTests(unittest.TestCase):
             files = [item[1] for item in payload["rc"]]
             self.assertIn("第一卷", files)
 
+    def test_pinned_generation_uses_exact_published_revisions_without_head_lookup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state, output = root / 'state.json', root / 'action-output'
+            pinned = {repo: ('b' if index % 2 else 'c') * 40
+                      for index, repo in enumerate(self.module.REPOS)}
+            catalog_urls = []
+            def get_text(url, _token):
+                catalog_urls.append(url)
+                return "Book.docx\n"
+            with patch.object(self.module, 'STATE_FILE', state), \
+                    patch.object(self.module, 'OUTPUT_DIR', root), \
+                    patch.object(self.module, 'OUTPUT_FILE', root / 'corpus.json'), \
+                    patch.object(self.module, 'FOLDER_TREE_FILE', root / 'tree.json'), \
+                    patch.object(self.module, 'FOLDER_BROWSER_FILE', root / 'browser.json'), \
+                    patch.object(self.module, '_published_generation_revisions', return_value=pinned), \
+                    patch.object(self.module, 'get_repo_sha', side_effect=AssertionError('must not read heads')), \
+                    patch.object(self.module, 'http_get_text', side_effect=get_text), \
+                    patch.object(self.module, 'mzdbl_records', return_value=[]), \
+                    patch.object(self.module, 'batch_get_sizes', return_value={}), \
+                    patch.object(self.module.time, 'sleep'), \
+                    patch.dict(os.environ, {'SEARCH_GENERATION': 'd' * 64, 'FORCE_SYNC': 'true',
+                                            'GITHUB_OUTPUT': str(output)}, clear=True):
+                self.assertEqual(self.module.main(), 0)
+            self.assertEqual(json.loads(state.read_text()), pinned)
+            for repo, revision in pinned.items():
+                self.assertTrue(any(f'/datasets/{repo}/resolve/{revision}/' in url for url in catalog_urls), repo)
+
     def test_catalog_and_sizes_are_fetched_from_the_captured_revision(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary_path = Path(temporary)

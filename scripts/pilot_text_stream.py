@@ -419,15 +419,30 @@ def _update_utf8_ledger(payload, previous, entries, failures, checked):
 
 
 def _merge_checkpoint(previous, entries, failures, unchanged_utf8):
+    try:
+        from .reader_stream_index import source_revisions_authority, stale_source_update
+    except ImportError:
+        from reader_stream_index import source_revisions_authority, stale_source_update
+    source_revisions = source_revisions_authority()
     checked = [{**entry, "profile": PROFILE} for entry in unchanged_utf8]
     if any(not valid_utf8_checkpoint(entry) for entry in checked):
         raise ValueError("unchanged UTF-8 source lacks a complete verification identity")
     merged = {entry["key"]: entry for entry in previous["files"]}
-    merged.update({entry["key"]: entry for entry in entries})
     failed = {entry["key"]: entry for entry in previous.get("failures", [])}
-    for entry in [*entries, *checked]:
+    for entry in entries:
+        if stale_source_update(merged.get(entry["key"]), entry, source_revisions):
+            continue
+        merged[entry["key"]] = entry
         failed.pop(entry["key"], None)
-    failed.update({entry["key"]: entry for entry in failures})
+    for entry in checked:
+        if not stale_source_update(merged.get(entry["key"]), entry, source_revisions):
+            failed.pop(entry["key"], None)
+    for failure in failures:
+        if stale_source_update(merged.get(failure["key"]), failure, source_revisions):
+            continue
+        if stale_source_update(failed.get(failure["key"]), failure, source_revisions):
+            continue
+        failed[failure["key"]] = failure
     payload = {**previous, "files": [merged[key] for key in sorted(merged)],
                "failures": [failed[key] for key in sorted(failed)]}
     _update_utf8_ledger(payload, previous, entries, failures, checked)

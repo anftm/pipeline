@@ -986,19 +986,43 @@ class Controller:
         self.checkpoint()
         return self.wait(operation)
 
-    def fresh(self, baseline):
+    def fresh(self, baseline=None):
         self.remaining()
         summary = self.refresh()
         self.remaining()
-        rows = validate_summary(summary)
-        original = validate_summary(baseline)
-        if summary['search_generation'] != baseline['search_generation']:
-            raise RuntimeError('search generation changed')
-        if summary.get('source_revisions') != baseline.get('source_revisions'):
-            raise RuntimeError('source revisions changed')
-        if set(rows) != set(original) or any(rows[ext].get('sources') != original[ext].get('sources') for ext in rows):
-            raise RuntimeError('source inventory changed')
+        validate_summary(summary)
         return summary
+
+    @staticmethod
+    def baseline_changed(baseline, current):
+        rows = validate_summary(current)
+        original = validate_summary(baseline)
+        return (current['search_generation'] != baseline['search_generation']
+                or current.get('source_revisions') != baseline.get('source_revisions')
+                or set(rows) != set(original)
+                or any(rows[ext].get('sources') != original[ext].get('sources') for ext in rows))
+
+    def replan(self, current, *, preserve_triggered=()):
+        """Stop the old plan and continue from the refreshed immutable baseline."""
+        original = self.result.get('formats', {})
+        aggregates = {ext: decision['web_profile'] for ext, decision in original.items()
+                      if isinstance(decision, dict) and 'web_profile' in decision}
+        latest = plan(current, boost_canary=self.boost_canary,
+                      ebook_profile_only=self.ebook_profile_only)
+        self.result['search_generation'] = current['search_generation']
+        self.result['reader_generation'] = current['reader_generation']
+        self.result['formats'] = latest['formats']
+        self.result['blocked'] = dict(latest['blocked'])
+        triggered, queue = self._initial_queue(current)
+        for ext in preserve_triggered:
+            if ext in self.result['formats'] and ext not in triggered:
+                triggered.append(ext)
+        self.result['triggered_formats'] = triggered
+        self.update_counts(current, triggered)
+        for ext, aggregate in aggregates.items():
+            if ext in self.result['formats']:
+                self.result['formats'][ext]['web_profile'] = aggregate
+        return triggered, queue
 
     def update_counts(self, summary, triggered):
         latest = plan(summary, boost_canary=self.boost_canary,
@@ -1059,9 +1083,15 @@ class Controller:
             self.result['web_profile_only'] = True
         if self.ebook_profile_only:
             self.result['ebook_profile_only'] = True
-        for field in ('search_generation', 'reader_generation'):
-            if current[field] != previous[field]:
-                raise RuntimeError('continuation ' + field + ' changed')
+        if current['reader_generation'] != previous['reader_generation']:
+            raise RuntimeError('continuation reader_generation changed')
+        if (current['search_generation'] != previous['search_generation']
+                or current.get('source_revisions') != previous.get('source_revisions')):
+            # A new Search generation ends the old plan; continue on the new
+            # immutable baseline instead of failing the continuation.
+            self.result['continued_from_run_id'] = previous['parent_run_id']
+            self.result['accepted_continuation_id'] = previous['continuation']['id']
+            return self.replan(current)
         baseline = validate_summary(previous['current_summary'])
         rows = validate_summary(current)
         compared = (ext for ext in rows if (not self.web_profile_only or FORMATS[ext][0] == 'web')
@@ -1078,7 +1108,7 @@ class Controller:
         self.result['accepted_continuation_id'] = previous['continuation']['id']
         return triggered, queue
 
-    def _dispatch_batch(self, summary, ext, row, boost_limit):
+    def _dispatch_batch(self, baseline, ext, row, boost_limit):
         if FORMATS[ext][0] == 'web' and row['profile_outdated']:
             if self.boost_canary is not None:
                 raise RuntimeError('ordinary canary cannot publish profile work')
@@ -1086,20 +1116,20 @@ class Controller:
                                     'automation_id': self.new_id(),
                                     'resource_json': json.dumps({
                                         'extension': ext,
-                                        'search_generation': summary['search_generation'],
+                                        'search_generation': baseline['search_generation'],
                                         'parent_run_id': int(self.parent_run_id)}, separators=(',', ':'))},
                           ext, 'web-profile')
             return
         producer_id = self.new_id()
         self.dispatch(FORMATS[ext][1], producer_inputs(
             ext, producer_id, expected_sha=self.expected_sha,
-            search_generation=summary['search_generation'], boost_limit=boost_limit,
+            search_generation=baseline['search_generation'], boost_limit=boost_limit,
             profile_upgrade=self.ebook_profile_only), ext, 'producer')
         self.dispatch(PUBLISH, {'operation': 'unify', 'apply': 'true',
                                 'automation_id': self.new_id()}, ext, 'unify')
 
-    def _publish_batch(self, summary, ext, row, boost_limit):
-        self._dispatch_batch(summary, ext, row, boost_limit)
+    def _publish_batch(self, baseline, ext, row, boost_limit):
+        self._dispatch_batch(baseline, ext, row, boost_limit)
         operation = self.result['operations'][-1]
         evidence = self.api.publication_report(operation, self.expected_sha)
         generation = evidence['generation']
@@ -1109,7 +1139,7 @@ class Controller:
         receipt = self.verify(generation, self.remaining())
         self.remaining()
         validate_verification(receipt, generation)
-        current = self.fresh(summary)
+        current = self.fresh(baseline)
         if current['reader_generation'] != generation:
             raise RuntimeError('Reader generation changed after verification')
         return current, operation, receipt
@@ -1150,7 +1180,8 @@ class Controller:
             decision['state'] = 'complete'
         return False
 
-    def _run_batch(self, summary, current, triggered, queue):
+    def _run_batch(self, current, triggered, queue):
+        baseline = current
         ext = queue.pop(0)
         row = validate_summary(current)[ext]
         decision = self.result['formats'][ext]
@@ -1174,17 +1205,26 @@ class Controller:
             return current, False
         started = self.clock()
         self.result['batches'] += 1
-        current, operation, receipt = self._publish_batch(summary, ext, row, boost_limit)
+        current, operation, receipt = self._publish_batch(baseline, ext, row, boost_limit)
+        changed = self.baseline_changed(baseline, current)
         after = validate_summary(current)[ext]
-        if operation['phase'] == 'web-profile':
+        if not changed and operation['phase'] == 'web-profile':
             self._record_web_profile(decision, row, after, operation['publication_artifact'])
+        operation['verification'] = receipt
+        self.checkpoint()
+        self.batch_durations.append(self.clock() - started)
+        if changed:
+            # The batch committed under the previous Search generation. Stop
+            # that plan and reuse the refreshed baseline instead of failing.
+            new_triggered, new_queue = self.replan(current, preserve_triggered=triggered)
+            triggered[:] = new_triggered
+            queue[:] = new_queue
+            return current, False
         decision['counts'] = {key: after[key] for key in COUNTS}
         self.update_counts(current, triggered)
-        operation['verification'] = receipt
         self.checkpoint()
         if after['definite_backlog'] >= row['definite_backlog']:
             raise RuntimeError('zero progress: conversion backlog did not decrease for ' + ext)
-        self.batch_durations.append(self.clock() - started)
         finished = self._update_batch_state(ext, decision, after, queue)
         return current, finished
 
@@ -1220,9 +1260,12 @@ class Controller:
 
     def _run_conversion(self, summary):
         current = self._initial_summary(summary)
-        triggered, queue = self._initial_queue(current)
         if self.continuation is not None:
             triggered, queue = self._resume_queue(current)
+        elif self.baseline_changed(summary, current):
+            triggered, queue = self.replan(current)
+        else:
+            triggered, queue = self._initial_queue(current)
         self.result['triggered_formats'] = triggered
         self.update_counts(current, triggered)
         if self.boost_canary is not None and not queue:
@@ -1235,7 +1278,7 @@ class Controller:
                                            or self.remaining() <= reserve):
                 self.prepare_continuation(current, queue)
                 return self.result
-            current, finished = self._run_batch(summary, current, triggered, queue)
+            current, finished = self._run_batch(current, triggered, queue)
             if finished:
                 return self.result
         self._check_final_formats(current, triggered)
@@ -1340,21 +1383,21 @@ def _verify_pinned_sources(hub, api, generation, revisions, capture):
         from . import reader_format_backlog as backlog
     except ImportError:
         import reader_format_backlog as backlog
-    pointer_raw = hub.read_bytes(backlog.SEARCH_BUCKET, backlog.CURRENT)
-    if backlog.search_publication_pointer.decode_pointer(pointer_raw)['desired'] != generation:
-        raise ValueError('published search generation differs from producer pin')
-    captured_pointer, manifest_raw, _corpus, pinned_revisions, _observed = (capture or backlog.capture_search)(hub)
-    if captured_pointer != pointer_raw:
-        raise ValueError('published search pointer changed during source capture')
+    if capture is None:
+        manifest_raw, _corpus, pinned_revisions = backlog.capture_generation(hub, generation)
+    else:
+        manifest_raw, _corpus, pinned_revisions = capture(generation)
     if revisions != pinned_revisions:
         raise ValueError('fetched state/commits.json differs from published source revisions')
+    # Dataset branches may advance while a batch is in flight. The pinned
+    # immutable revision must remain readable with its exact identity instead.
     for repo, expected in sorted(revisions.items()):
-        info = backlog.retry_read(lambda: api.repo_info(repo, repo_type='dataset', timeout=30))
+        info = backlog.retry_read(
+            lambda: api.repo_info(repo, repo_type='dataset', revision=expected, timeout=30))
         if getattr(info, 'sha', None) != expected:
-            raise ValueError('current source head differs from published revision: ' + repo)
-    if (hub.read_bytes(backlog.SEARCH_BUCKET, backlog.CURRENT) != pointer_raw
-            or hub.read_bytes(backlog.SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw):
-        raise ValueError('published search pointer or manifest changed during source guard')
+            raise ValueError('pinned source revision is unavailable or differs: ' + repo)
+    if hub.read_bytes(backlog.SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw:
+        raise ValueError('published search manifest changed during source guard')
 
 
 def guard_source(*, generation, expected_sha, revisions, hub, api, github,
@@ -1377,7 +1420,7 @@ def guard_source(*, generation, expected_sha, revisions, hub, api, github,
         raise ValueError('pipeline checkout changed during source guard')
     return {'version': 1, 'kind': 'reader-format-source-guard', 'search_generation': generation,
             'expected_sha': expected_sha, 'source_revisions': revisions,
-            'current_source_heads_checked': True, 'remote_writes': 0}
+            'pinned_source_revisions_checked': True, 'remote_writes': 0}
 
 
 def local_head():

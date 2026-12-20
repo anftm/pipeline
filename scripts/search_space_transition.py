@@ -107,12 +107,17 @@ def _source_sha(sha: object) -> bool:
     return isinstance(sha, str) and SHA.fullmatch(sha) is not None and sha != '0' * 40
 
 
-def _verify_candidate_sources(manifest, expected_digest, *, revision=None):
+def _candidate_source_revisions(manifest, expected_digest):
     revisions = manifest.get('source_revisions') if isinstance(manifest, dict) else None
     if (not isinstance(revisions, dict) or set(revisions) != set(fetch.REPOS)
             or any(not _source_sha(sha) for sha in revisions.values())
             or hashlib.sha256(search_snapshot.canonical(revisions)).hexdigest() != expected_digest):
         raise ValueError('Space candidate source identity differs from the durable intent')
+    return revisions
+
+
+def _verify_candidate_sources(manifest, expected_digest, *, revision=None):
+    revisions = _candidate_source_revisions(manifest, expected_digest)
     token = os.environ.get('HF_TOKEN', '')
     revision = fetch.get_repo_sha if revision is None else revision
     live = {repo: revision(repo, token) for repo in fetch.REPOS}

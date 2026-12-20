@@ -75,6 +75,9 @@ class Remote:
         stage = self.stages[0] if self.stages else 'RUNNING'
         return SimpleNamespace(stage=stage, raw={'sha': self.runtime_sha})
 
+    def repo_info(self, repo, **kwargs):
+        return SimpleNamespace(sha=kwargs.get('revision', 'a' * 40))
+
     def add_space_variable(self, _space, *, key, value):
         self.calls.append('space-write')
         pending = tx.load(self.store).record['pending']

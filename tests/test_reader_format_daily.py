@@ -490,22 +490,37 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(result['formats']['epub']['state'], 'blocked')
         self.assertEqual(result['operations'][-1]['publication_artifact']['generation'], READER)
 
-    def test_drift_and_zero_progress_stop(self):
-        cases = []
-        after = summary(9); after['search_generation'] = NEXT; cases.append((after, 'search generation'))
-        after = summary(9); after['source_revisions'] = {'repo': HEAD}; cases.append((after, 'source revisions'))
-        after = summary(9, sources=31, source_content_unchanged=22); cases.append((after, 'source inventory'))
-        cases.append((summary(10), 'zero progress'))
-        cases.append((summary(11), 'zero progress'))
-        for index, (after, message) in enumerate(cases):
-            with self.subTest(message=message):
+    def test_zero_progress_stops(self):
+        for index, after in enumerate((summary(10), summary(11))):
+            with self.subTest(after=after['formats'][0]['definite_backlog']):
                 self.journal = Path(self.temp.name) / str(index)
                 self.api = FakeAPI(self.journal)
                 self.refresh.side_effect = [summary(10), after]
                 result = self.controller().run(summary())
-                self.assertIn(message, result['error'])
+                self.assertIn('zero progress', result['error'])
                 self.assertEqual(len(self.api.posts), 2)
                 self.assertEqual(result['formats']['epub']['state'], 'blocked')
+
+    def test_search_generation_change_replans_and_continues_in_new_baseline(self):
+        changed = summary(3); changed['search_generation'] = NEXT
+        done = summary(0); done['search_generation'] = NEXT
+        self.refresh.side_effect = [summary(10), changed, done]
+        result = self.controller().run(summary())
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(result['search_generation'], NEXT)
+        self.assertEqual(result['batches'], 2)
+        self.assertEqual(self.api.posts[0][1]['search_generation'], SEARCH)
+        self.assertEqual(self.api.posts[2][1]['search_generation'], NEXT)
+        self.assertEqual(result['formats']['epub']['state'], 'complete')
+
+    def test_source_inventory_change_replans_without_blocking_run(self):
+        changed = summary(2, sources=31, source_content_unchanged=29)
+        done = summary(0, sources=31, source_content_unchanged=31)
+        self.refresh.side_effect = [summary(10), changed, done]
+        result = self.controller().run(summary())
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(result['batches'], 2)
+        self.assertEqual(self.api.posts[2][1]['search_generation'], SEARCH)
 
     def test_pending_after_publish_cannot_be_complete_or_retried(self):
         self.refresh.side_effect = [summary(10), summary(0, pending_shard_checkpoint=1)]
@@ -738,12 +753,15 @@ class ContinuationTests(unittest.TestCase):
             data = copy.deepcopy(previous); edit(data)
             with self.assertRaises((ValueError, RuntimeError)): subject.validate_continuation(data, HEAD, 100)
         self.journal = Path(self.temp.name) / 'next-journal'; self.api = FakeAPI(self.journal)
-        changed = summary(9); changed['search_generation'] = NEXT
-        self.refresh.side_effect = [changed]
+        changed = summary(1); changed['search_generation'] = NEXT
+        done = summary(0); done['search_generation'] = NEXT
+        self.refresh.side_effect = [changed, done]
         result = self.controller(parent_run_id='101', continuation=previous).run(changed)
-        self.assertEqual(result['status'], 'blocked')
-        self.assertIn('search_generation changed', result['error'])
-        self.assertFalse(self.api.posts)
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(result['search_generation'], NEXT)
+        self.assertEqual(result['accepted_continuation_id'], previous['continuation']['id'])
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.posts[0][1]['search_generation'], NEXT)
 
     def test_pending_elsewhere_blocks_safe_continuation(self):
         before = summary(10); after = summary(9)
@@ -1043,7 +1061,7 @@ class SourceGuardTests(unittest.TestCase):
         self.hub.read_bytes.side_effect = lambda _bucket, path: self.pointer if path == backlog.CURRENT else b'manifest'
         self.api = Mock(); self.api.repo_info.return_value = SimpleNamespace(sha=HEAD)
         self.github = Mock()
-        self.capture = Mock(return_value=(self.pointer, b'manifest', {}, self.revisions, {}))
+        self.capture = Mock(return_value=(b'manifest', {}, self.revisions))
 
     def guard(self, **changes):
         args = dict(generation=SEARCH, expected_sha=HEAD, revisions=self.revisions,
@@ -1051,37 +1069,45 @@ class SourceGuardTests(unittest.TestCase):
         args.update(changes)
         return subject.guard_source(**args)
 
-    def test_guard_checks_heads_and_fetched_revisions_without_writes(self):
+    def test_guard_checks_pinned_revisions_and_fetched_revisions_without_writes(self):
         result = self.guard()
-        self.assertTrue(result['current_source_heads_checked'])
+        self.assertTrue(result['pinned_source_revisions_checked'])
         self.assertEqual(result['remote_writes'], 0)
-        self.api.repo_info.assert_called_once_with('VoiceOfML/Teachers', repo_type='dataset', timeout=30)
+        self.api.repo_info.assert_called_once_with(
+            'VoiceOfML/Teachers', repo_type='dataset', revision=HEAD, timeout=30)
         self.assertEqual(self.github.check_main.call_count, 2)
-        self.assertEqual(self.hub.read_bytes.call_count, 3)
+        self.assertEqual(self.hub.read_bytes.call_count, 1)
 
-    def test_guard_rejects_teacher_drift_and_fetched_state_mismatch(self):
+    def test_guard_rejects_pinned_revision_failure_and_fetched_state_mismatch(self):
         self.api.repo_info.return_value = SimpleNamespace(sha='b'*40)
-        with self.assertRaisesRegex(ValueError, 'current source head'): self.guard()
+        with self.assertRaisesRegex(ValueError, 'pinned source revision'): self.guard()
         self.api.repo_info.return_value = SimpleNamespace(sha=HEAD)
         with self.assertRaisesRegex(ValueError, 'fetched state'):
             self.guard(revisions={'VoiceOfML/Teachers': 'b'*40})
         with self.assertRaisesRegex(ValueError, 'mapping'): self.guard(revisions={'repo': 'main'})
         with self.assertRaisesRegex(ValueError, 'checkout'): self.guard(head=lambda: 'b'*40)
-        with self.assertRaisesRegex(ValueError, 'generation differs'): self.guard(generation=NEXT)
 
-    def test_guard_rejects_pointer_manifest_drift_and_capture_failure(self):
-        self.hub.read_bytes.side_effect = [self.pointer, b'changed']
-        with self.assertRaisesRegex(ValueError, 'changed during source guard'): self.guard()
-        self.hub.read_bytes.side_effect = [self.pointer, self.pointer, b'changed manifest']
-        with self.assertRaisesRegex(ValueError, 'changed during source guard'): self.guard()
-        self.hub.read_bytes.side_effect = None; self.hub.read_bytes.return_value = self.pointer
+    def test_guard_rejects_manifest_drift_and_default_capture_generation(self):
+        self.hub.read_bytes.side_effect = None
+        self.hub.read_bytes.return_value = b'changed manifest'
+        with self.assertRaisesRegex(ValueError, 'manifest changed during source guard'): self.guard()
+        self.hub.read_bytes.side_effect = lambda _bucket, path: self.pointer if path == self.backlog.CURRENT else b'manifest'
         self.capture.side_effect = ValueError('manifest identity differs')
         with self.assertRaisesRegex(ValueError, 'manifest identity'): self.guard()
-
-    def test_default_capture_is_strict_backlog_capture(self):
-        with patch.object(self.backlog, 'capture_search', self.capture):
+        self.capture.side_effect = None
+        self.capture.reset_mock()
+        self.capture.return_value = (b'manifest', {}, self.revisions)
+        with patch.object(self.backlog, 'capture_generation', self.capture):
             self.guard(capture=None)
-        self.capture.assert_called_once_with(self.hub)
+        self.capture.assert_called_once_with(self.hub, SEARCH)
+
+    def test_guard_does_not_require_current_generation_or_dataset_head(self):
+        # An older published generation stays valid after a newer one is
+        # published and after dataset branches advance.
+        self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha=kw['revision'])
+        result = self.guard()
+        self.assertEqual(result['search_generation'], SEARCH)
+        self.api.repo_info.assert_called_once()
 
 
 class GitHubTests(unittest.TestCase):

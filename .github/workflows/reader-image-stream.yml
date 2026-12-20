@@ -171,6 +171,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           FORCE_SYNC: "true"
+          SEARCH_GENERATION: ${{ inputs.search_generation }}
         run: python scripts/fetch_and_parse.py
       - &source-guard
         name: Bind automatic batch to published search sources
@@ -284,6 +285,7 @@ jobs:
           UPGRADE_PROFILES: ${{ inputs.upgrade_profiles }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           bulk_ok=false
           if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 200 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
@@ -323,6 +325,8 @@ jobs:
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
           HF_S3_BUCKET: vomebook/reader-assets-v2
+          READER_MERGE_SOURCE_GUARD: 'true'
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python scripts/finalize_image_index.py --apply
       - name: Rebuild canonical Reader sidecar
         env:

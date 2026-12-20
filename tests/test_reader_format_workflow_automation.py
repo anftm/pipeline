@@ -279,6 +279,7 @@ gh() {
             config = workflow(name)
             steps = config['jobs']['plan']['steps']
             fetch = next(i for i, step in enumerate(steps) if 'fetch_and_parse.py' in step.get('run', ''))
+            self.assertEqual(steps[fetch]['env']['SEARCH_GENERATION'], '${{ inputs.search_generation }}')
             guard = steps[fetch + 1]
             self.assertEqual(guard['name'], 'Bind automatic batch to published search sources')
             self.assertFalse(expression(guard['if'], inputs=inputs_for(config)))
@@ -300,6 +301,20 @@ gh() {
                 expected = ['scripts/reader_format_daily.py', 'guard-source', '--generation', GENERATION,
                             '--expected-sha', SHA, '--revisions', 'state/commits.json']
                 self.assertEqual(result.stdout.splitlines(), expected + (['snapshot-allowed'] if status == '0' else []))
+
+    def test_reader_merge_steps_guard_current_source_revisions(self):
+        for name in NAMES:
+            config = workflow(name)
+            steps = [step for job in config['jobs'].values() for step in job['steps']]
+            writers = [step for step in steps if any(marker in step.get('run', '')
+                       for marker in ('scripts/pilot_', 'scripts/finalize_'))]
+            self.assertTrue(writers, name)
+            for step in writers:
+                self.assertEqual(step.get('env', {}).get('READER_MERGE_SOURCE_GUARD'), 'true',
+                                 (name, step.get('name'), step.get('run')))
+            for step in steps:
+                if 'scripts/finalize_' in step.get('run', ''):
+                    self.assertIn('HF_TOKEN', step.get('env', {}), (name, step.get('run')))
 
     def test_actionable_filter_order_failure_and_artifact_handoff(self):
         extensions = dict(zip(NAMES, ('png', 'mp3', 'epub', 'docx', 'html', 'xlsx', 'pptx', 'chm')))

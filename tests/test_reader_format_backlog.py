@@ -443,6 +443,38 @@ class ReaderFormatBacklogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bad corpus'):
                 subject.capture_search(store, observe=lambda *_a, **_k: {})
 
+    def test_capture_generation_is_pointer_independent_and_current_revisions_use_pointer(self):
+        def fixture(revision, name):
+            raw = json.dumps(corpus([(name, 'epub')]), separators=(',', ':')).encode()
+            compressed = gzip.compress(raw, mtime=0)
+            digest = hashlib.sha256(compressed).hexdigest()
+            member = {'sha256': digest, 'bytes': len(compressed),
+                      'object': f'objects/sha256/{digest[:2]}/{digest}'}
+            manifest = {'version': 1, 'kind': 'search-snapshot-local', 'record_count': 1,
+                        'source_revisions': {REPO: revision},
+                        'files': {'pages': {'search_data.json.gz': {'sha256': digest, 'bytes': len(compressed)}}}}
+            generation = hashlib.sha256(search_snapshot.canonical(manifest)).hexdigest()
+            manifest.update(generation=generation, object_layout='objects/sha256/<first-two>/<sha256>',
+                            objects={'pages': {'search_data.json.gz': member}},
+                            remote_writes='none', publication_ready=False)
+            return generation, search_snapshot.canonical(manifest), compressed
+        old_gen, old_manifest, old_compressed = fixture(OLD, 'old')
+        new_gen, new_manifest, new_compressed = fixture(NEW, 'new')
+        current = search_publication_pointer.make_pointer(new_gen, None, '1' * 32)
+        objects = {f'generations/{old_gen}/manifest.json': old_manifest,
+                   f'generations/{new_gen}/manifest.json': new_manifest,
+                   f'objects/sha256/{hashlib.sha256(old_compressed).hexdigest()[:2]}/'
+                   f'{hashlib.sha256(old_compressed).hexdigest()}': old_compressed}
+        class Store:
+            def read_bytes(self, bucket, path):
+                return current if path == subject.CURRENT else objects[path]
+        store = Store()
+        manifest_raw, decoded, revisions = subject.capture_generation(store, old_gen)
+        self.assertEqual(manifest_raw, old_manifest)
+        self.assertEqual(decoded, corpus([('old', 'epub')]))
+        self.assertEqual(revisions, {REPO: OLD})
+        self.assertEqual(subject.current_source_revisions(store), {REPO: NEW})
+
     def test_monitor_is_read_only_and_never_dispatches_or_deletes(self):
         import yaml
         path = Path(__file__).resolve().parents[1] / '.github/workflows/reader-backlog-monitor.yml'

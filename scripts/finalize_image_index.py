@@ -13,11 +13,13 @@ from botocore.config import Config
 try:
     from .reader_image_avif import keeps_existing_profile
     from .reader_bucket_store import retry_s3
-    from .reader_stream_index import shard_for, validate_index
+    from .reader_stream_index import (shard_for, source_entry_is_current,
+                                      source_revisions_authority, validate_index)
 except ImportError:
     from reader_image_avif import keeps_existing_profile
     from reader_bucket_store import retry_s3
-    from reader_stream_index import shard_for, validate_index
+    from reader_stream_index import (shard_for, source_entry_is_current,
+                                     source_revisions_authority, validate_index)
 
 ROOT = 'pages/image'
 CANONICAL = ROOT + '/index-v2.json'
@@ -40,9 +42,15 @@ def _validate_shard(number, shard, shard_count, seen_shards):
     validate_index(shard, f'image shard {number}')
 
 
-def _entry_supersedes(prior, entry):
+def _entry_supersedes(prior, entry, source_revisions=None):
     if prior is None or prior == entry:
         return True
+    # A stale generation's result cannot replace different newer source content.
+    if (source_revisions is not None
+            and (prior.get('source_revision') != entry.get('source_revision')
+                 or prior.get('source_sha256') != entry.get('source_sha256'))
+            and not source_entry_is_current(entry, source_revisions)):
+        return False
     # Never replace a canaried object with another profile for identical
     # bytes, even if an ordinary shard was re-encoded.
     if keeps_existing_profile(prior, entry):
@@ -59,7 +67,7 @@ def _entry_supersedes(prior, entry):
     return True
 
 
-def _merge_shard(current, number, shard, shard_count):
+def _merge_shard(current, number, shard, shard_count, source_revisions=None):
     seen = set()
     for entry in shard['files']:
         key = entry['key']
@@ -67,17 +75,18 @@ def _merge_shard(current, number, shard, shard_count):
             raise ValueError('duplicate or foreign key in image shard')
         seen.add(key)
         prior = current.get(key)
-        if _entry_supersedes(prior, entry):
+        if _entry_supersedes(prior, entry, source_revisions):
             current[key] = entry
 
 
-def merge(canonical, shards, shard_count=8):
+def merge(canonical, shards, shard_count=8, *, source_revisions=None):
     """Only newer, shard-owned checkpoints may replace a canonical mapping."""
+    source_revisions = source_revisions_authority(source_revisions)
     current = _canonical_entries(canonical)
     seen_shards = set()
     for number, shard in sorted(shards):
         _validate_shard(number, shard, shard_count, seen_shards)
-        _merge_shard(current, number, shard, shard_count)
+        _merge_shard(current, number, shard, shard_count, source_revisions)
     return {'version': 1, 'kind': 'image-stream-index',
             'files': [current[key] for key in sorted(current)]}
 

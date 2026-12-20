@@ -217,17 +217,27 @@ def _item_key(item):
     return f"{item['repo']}\0{item['path']}"
 
 
-def _process_item(key, item, number, root, token, bucket, merged, failures, entries, uploads):
+def _process_item(key, item, number, root, token, bucket, merged, failures, entries, uploads,
+                  source_revisions=None):
+    try:
+        from .reader_stream_index import stale_source_update
+    except ImportError:
+        from reader_stream_index import stale_source_update
     try:
         entry, files = build(item, root / str(number), token, bucket)
     except Exception as error:
-        failures[key] = {
+        failure = {
             "key": key, "repo": item["repo"], "path": item["path"],
             "source_revision": item["revision"],
             "error": f"{type(error).__name__}: {error}"[:1000],
         }
+        if (not stale_source_update(merged.get(key), failure, source_revisions)
+                and not stale_source_update(failures.get(key), failure, source_revisions)):
+            failures[key] = failure
         print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
     else:
+        if stale_source_update(merged.get(key), entry, source_revisions):
+            return
         entries.append(entry)
         merged[key] = entry
         failures.pop(key, None)
@@ -254,6 +264,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="reader-office-") as directory:
         root = Path(directory)
         category = _category(ext)
+        try:
+            from .reader_stream_index import source_revisions_authority
+        except ImportError:
+            from reader_stream_index import source_revisions_authority
+        source_revisions = source_revisions_authority()
         merged, failures = _load_published_state(a.bucket, category, token)
         checkpoint_count = 0
         for number, item in enumerate(selected):
@@ -261,7 +276,8 @@ def main():
             key = _item_key(item)
             if merged.get(key, {}).get("source_revision") == item["revision"]:
                 continue
-            _process_item(key, item, number, root, token, a.bucket, merged, failures, entries, uploads)
+            _process_item(key, item, number, root, token, a.bucket, merged, failures, entries, uploads,
+                          source_revisions)
             checkpoint_count += 1
             if checkpoint_count >= CHECKPOINT_SIZE:
                 publish_checkpoint(a.bucket, category, root, merged, failures, uploads, token, a.apply)

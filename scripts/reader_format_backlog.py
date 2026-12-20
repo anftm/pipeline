@@ -128,12 +128,46 @@ def _search_corpus(store, manifest):
     return corpus, revisions
 
 
+def _generation_revisions(manifest):
+    revisions = manifest.get('source_revisions')
+    if (not isinstance(revisions, dict) or not revisions
+            or any(not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo)
+                   or not isinstance(revision, str) or not REV.fullmatch(revision)
+                   for repo, revision in revisions.items())):
+        raise ValueError('published search source revisions are invalid')
+    return revisions
+
+
+def capture_generation(store, generation):
+    """Read one immutable published generation without depending on the pointer."""
+    if not isinstance(generation, str) or not SHA.fullmatch(generation):
+        raise ValueError('invalid published search generation')
+    manifest_raw = store.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json')
+    manifest = _search_manifest(manifest_raw, generation)
+    _generation_revisions(manifest)
+    corpus, revisions = _search_corpus(store, manifest)
+    return manifest_raw, corpus, revisions
+
+
+def current_source_revisions(store=None):
+    """Return the source revisions pinned by the currently published generation."""
+    store = HubBucketStore() if store is None else store
+    pointer_raw = store.read_bytes(SEARCH_BUCKET, CURRENT)
+    generation = search_publication_pointer.decode_pointer(pointer_raw)['desired']
+    manifest_raw = store.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json')
+    revisions = _generation_revisions(_search_manifest(manifest_raw, generation))
+    if store.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
+        raise ValueError('search pointer changed during source revision read')
+    return revisions
+
+
 def capture_search(store, *, observe=search_daily.observe_consumers, get=search_daily.bounded_get):
     pointer_raw = store.read_bytes(SEARCH_BUCKET, CURRENT)
     pointer = search_publication_pointer.decode_pointer(pointer_raw)
     generation = pointer['desired']
     manifest_raw = store.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json')
     manifest = _search_manifest(manifest_raw, generation)
+    _generation_revisions(manifest)
     corpus, revisions = _search_corpus(store, manifest)
     observed = observe(generation, manifest, get=get)
     if store.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
@@ -750,8 +784,10 @@ def _check_all_indexes(fs, captured):
 
 
 def _check_source_heads(api, revisions, message):
+    # A dataset branch may advance independently. Verify that the generation's
+    # exact immutable revision remains readable and resolves to its pinned SHA.
     for repo, expected in sorted(revisions.items()):
-        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', timeout=30))
+        info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', revision=expected, timeout=30))
         if getattr(info, 'sha', None) != expected:
             raise ValueError(message + repo)
 
@@ -778,10 +814,13 @@ def _check_reader_consumers(hub, client, reader_pointer, message):
 
 
 def _check_inspection_roots(hub, pointer_raw, manifest_raw, reader_pointer, fs, canonical, shards,
-                            check_epub=True):
-    if hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
-        raise ValueError('search pointer changed during backlog inspection')
-    generation = search_publication_pointer.decode_pointer(pointer_raw)['desired']
+                            check_epub=True, pinned_generation=None):
+    if pinned_generation is None:
+        if hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
+            raise ValueError('search pointer changed during backlog inspection')
+        generation = search_publication_pointer.decode_pointer(pointer_raw)['desired']
+    else:
+        generation = pinned_generation
     if hub.read_bytes(SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw:
         raise ValueError('search manifest changed during backlog inspection')
     if publication.current(hub)[0] != reader_pointer:
@@ -804,7 +843,7 @@ def _epub_backlog_details(epub, search_generation, reader_generation):
 
 def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.observe_consumers,
             get=search_daily.bounded_get, scope='all', details_out=None, include_profile_upgrades=True,
-            include_web_profile_upgrades=False, include_ebook_profile_upgrades=False):
+            include_web_profile_upgrades=False, include_ebook_profile_upgrades=False, generation=None):
     """Return the legacy pair; optionally expose the accepted full capture.
 
     details_out is populated only after all final pin checks succeed. Its rows
@@ -813,9 +852,18 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
     """
     if scope not in {'all', 'epub', 'ebook', 'web'}:
         raise ValueError('invalid Reader backlog inspection scope')
-    pointer_raw, manifest_raw, corpus, revisions, _observed = capture_search(hub, observe=observe_search, get=get)
+    if generation is None:
+        pointer_raw, manifest_raw, corpus, revisions, _observed = capture_search(
+            hub, observe=observe_search, get=get)
+        search_generation_id = search_publication_pointer.decode_pointer(pointer_raw)['desired']
+    else:
+        # A pinned generation is immutable and independent of the mutable
+        # current pointer, so an in-flight publication cannot invalidate it.
+        search_generation_id = generation
+        manifest_raw, corpus, revisions = capture_generation(hub, generation)
+        pointer_raw = None
     records = source_records(corpus, revisions)
-    _check_source_heads(api, revisions, 'published source revision is not the current dataset head: ')
+    _check_source_heads(api, revisions, 'pinned source revision is unavailable or differs: ')
     reader_pointer, catalog = publication.current(hub)
     if reader_pointer is None or not catalog.get('base_sidecar'):
         raise ValueError('Reader has no pinned v3 sidecar')
@@ -854,15 +902,20 @@ def inspect(*, hub, api, fs, client, threshold=10, observe_search=search_daily.o
     # Fail closed if the exact shared inputs changed. This is a point-in-time
     # observation only: it cannot fence independent writers or ABA changes.
     _check_inspection_roots(hub, pointer_raw, manifest_raw, reader_pointer, fs, canonical, shards,
-                            check_epub=scope != 'web')
+                            check_epub=scope != 'web', pinned_generation=generation)
     if captured is not None:
         _check_all_indexes(fs, captured)
-    _check_source_heads(api, revisions, 'dataset head changed during backlog inspection: ')
+    _check_source_heads(api, revisions, 'pinned source revision changed during backlog inspection: ')
     _check_reader_consumers(hub, client, reader_pointer, 'Reader consumer changed during backlog inspection')
-    if publication.current(hub)[0] != reader_pointer or hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
+    if publication.current(hub)[0] != reader_pointer:
+        raise ValueError('Reader pointer changed at final acceptance')
+    if generation is None and hub.read_bytes(SEARCH_BUCKET, CURRENT) != pointer_raw:
         raise ValueError('Reader or search pointer changed at final acceptance')
+    if generation is not None and hub.read_bytes(
+            SEARCH_BUCKET, f'generations/{generation}/manifest.json') != manifest_raw:
+        raise ValueError('search manifest changed at final acceptance')
     summary = {'version': 1, 'kind': 'reader-format-backlog',
-               'search_generation': search_publication_pointer.decode_pointer(pointer_raw)['desired'],
+               'search_generation': search_generation_id,
                'reader_generation': reader_pointer['generation'], 'threshold': threshold,
                'reader_consumers': receipts, 'formats': summaries, 'remote_writes': 0,
                'dispatches': 0, 'publication_ready': False, 'external_writers_verified': False,

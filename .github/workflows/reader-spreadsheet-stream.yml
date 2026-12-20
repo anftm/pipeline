@@ -96,6 +96,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           FORCE_SYNC: "true"
           SKIP_SIZES: "true"
+          SEARCH_GENERATION: ${{ inputs.search_generation }}
         run: python scripts/fetch_and_parse.py
       - &source-guard
         name: Bind automatic batch to published search sources
@@ -195,6 +196,7 @@ jobs:
           RETRY_FAILURES: ${{ inputs.retry_failures }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
+          READER_MERGE_SOURCE_GUARD: 'true'
         run: |
           bulk_ok=false
           if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi

@@ -53,6 +53,12 @@ class SourcesTests(unittest.TestCase):
             **self.reader_pointer, 'projection_verified': True}))
         self.stack.enter_context(patch.object(backlog.matrix, 'read_json', side_effect=lambda fs, bucket, path: self.indexes.get(path, {})))
         self.capture = self.stack.enter_context(patch.object(backlog, 'capture_search', side_effect=self.capture_search))
+        def capture_generation(_hub, generation):
+            if generation != GENERATION:
+                raise ValueError('published search manifest identity differs')
+            return b'manifest', self.published, self.pins
+        self.capture_generation = self.stack.enter_context(
+            patch.object(backlog, 'capture_generation', side_effect=capture_generation))
 
     @staticmethod
     def index(kind):
@@ -332,7 +338,8 @@ class SourcesTests(unittest.TestCase):
                 self.assertEqual(len(planned), 11)
                 self.assertTrue(all(r['revision'] == NEW for r in planned))
                 self.assertFalse(any('a-unchanged-' in r['key'] for r in planned))
-        self.assertEqual(self.capture.call_count, 2)  # Exactly one full inspect per prepare.
+        self.assertEqual(self.capture_generation.call_count, 2)  # Exactly one pinned capture per prepare.
+        self.capture.assert_not_called()
         self.assertEqual(json.loads(self.revisions.read_text()), self.pins)
         self.assertEqual(json.loads(self.source.read_text()), self.payload)
 
@@ -454,7 +461,7 @@ class SourcesTests(unittest.TestCase):
         self.add('other-format', 'xlsx')
         self.write_source()
         original = self.source.read_bytes()
-        for mutation in ('missing', 'extra', 'path', 'revision', 'generation', 'head'):
+        for mutation in ('missing', 'extra', 'path', 'revision', 'generation'):
             with self.subTest(mutation=mutation):
                 payload = copy.deepcopy(self.payload)
                 if mutation == 'missing': payload['rc'].pop()
@@ -462,11 +469,29 @@ class SourcesTests(unittest.TestCase):
                 if mutation == 'path': payload['fd'][0] = ['different']
                 self.source.write_text(json.dumps(payload))
                 self.revisions.write_text(json.dumps({**self.pins, REPO: OLD} if mutation == 'revision' else self.pins))
-                self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha=OLD if mutation == 'head' else self.pins[repo])
                 with self.assertRaises(ValueError):
                     self.prepare(generation='f' * 64 if mutation == 'generation' else GENERATION)
                 self.assertFalse(self.output.exists())
         self.source.write_bytes(original)
+
+    def test_dataset_head_advance_preserves_pinned_revision_prepare(self):
+        key = self.add('new')
+        self.write_source()
+        calls = []
+        def repo_info(repo, **kw):
+            calls.append((repo, kw))
+            return SimpleNamespace(sha=kw.get('revision', 'f' * 40))
+        self.api.repo_info.side_effect = repo_info
+        report = self.prepare()
+        self.assertEqual(report['selected_records'], 1)
+        self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {key})
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(kw['revision'] == self.pins[repo] for repo, kw in calls))
+        self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha=OLD)
+        self.output = self.root / 'stale-pin.json'
+        with self.assertRaisesRegex(ValueError, 'pinned source revision'):
+            self.prepare()
+        self.assertFalse(self.output.exists())
 
     def boost_source(self, name_prefix, number, ext, state, size, shard):
         for candidate in range(1000):
@@ -528,6 +553,18 @@ class SourcesTests(unittest.TestCase):
                                                           'mp3' if extension == 'mp3' else 'all')
                 self.assertEqual({row['key'] for row in planned}, {key_for(row) for row in workers})
 
+    def test_pinned_generation_prepare_survives_pointer_advancing_to_new_generation(self):
+        key = self.add('new')
+        self.write_source()
+        self.pointer = search_publication_pointer.make_pointer('9' * 64, None, '4' * 32)
+        self.capture.reset_mock()
+        self.capture_generation.reset_mock()
+        report = self.prepare()
+        self.capture_generation.assert_called_once_with(self.hub, GENERATION)
+        self.capture.assert_not_called()
+        self.assertEqual(report['selected_records'], 1)
+        self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {key})
+
     def test_boost_fails_closed_on_missing_or_mismatched_budget_metadata_without_legacy_fallback(self):
         self.boost_source('candidate', 0, 'jpg', 'new', 2 * 1024 * 1024 + 1, 3)
         self.write_source()
@@ -585,6 +622,7 @@ class SourcesTests(unittest.TestCase):
             with self.assertRaises(ValueError): self.prepare()
         self.assertFalse(self.output.exists())
         self.capture.assert_not_called()
+        self.capture_generation.assert_not_called()
 
     def test_ebook_profile_upgrade_requires_proof_and_emits_prior_source_pin(self):
         key = self.add('upgraded', 'epub', 'unchanged', profile='epub-chapters-v9-cover-toc')
