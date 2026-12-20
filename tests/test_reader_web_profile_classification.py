@@ -159,6 +159,7 @@ class WebProfileSourceSelectionTests(unittest.TestCase):
         self.api.get_paths_info.side_effect = lambda _repo, paths, **_kw: [
             metadata(path, self.digests.get(path, SOURCE)) for path in paths]
         stack.enter_context(patch.object(backlog, 'capture_search', return_value=(pointer, b'manifest', corpus, self.pins, {})))
+        stack.enter_context(patch.object(backlog, 'capture_generation', return_value=(b'manifest', corpus, self.pins)))
         stack.enter_context(patch.object(backlog.publication, 'current', return_value=(
             {'generation': READER}, {'base_sidecar': True})))
         stack.enter_context(patch.object(backlog.publication, 'pinned_base', return_value=routes))
