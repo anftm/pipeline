@@ -414,10 +414,27 @@ def _classify_ebook_profiles(source, routes, rows, entries, failure_rows, old):
     for item in source:
         key, ext = item['key'], item['extension']
         row, entry = rows[key], entries.get(key)
-        if row['state'] not in {'same_revision', 'content_unchanged'} or entry is None:
+        if row['state'] not in {'same_revision', 'content_unchanged', 'content_changed'} or entry is None:
             continue
         target = ebook_profile_upgrade(ext, entry.get('profile'))
         if target is None:
+            continue
+        if row['state'] == 'content_changed':
+            # A replaced source still has an upgradeable prior profile. Build
+            # the target profile from the pinned new bytes in the reviewed
+            # profile lane instead of writing a legacy profile first. The old
+            # failure checkpoint belongs to the old bytes and must not defer it.
+            digest = row.get('current_source_sha256')
+            if not isinstance(digest, str) or not SHA.fullmatch(digest):
+                continue
+            if any(f.get('profile') == target and f.get('source_sha256') == digest
+                   for f in failure_rows.get(key, [])):
+                row.update(profile_upgrade_deferred=True,
+                           profile_upgrade_deferred_reason='current_ebook_profile_failed')
+                continue
+            row.update(state='profile_outdated', previous_profile=entry.get('profile'),
+                       previous_manifest=entry.get('manifest'),
+                       previous_source_sha256=entry.get('source_sha256'), target_profile=target)
             continue
         route = routes[key]
         digest = entry.get('source_sha256')

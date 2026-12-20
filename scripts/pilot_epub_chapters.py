@@ -815,12 +815,15 @@ def _previous_index(args, token, extension, root_prefix, index_name):
     return previous
 
 
-def _verify_prior_chm_profiles(previous, profile_keys, extension):
+def _verify_prior_chm_profiles(previous, profile_keys, extension, previous_profile_keys=None):
     prior = {entry['key']: entry for entry in previous['files']}
     prior_check = (chm_profile_upgrade if extension == 'chm'
                    else lambda value: ebook_profile_upgrade(extension, value) is not None)
+    previous_profile_keys = previous_profile_keys or {}
+    if not set(previous_profile_keys) <= set(profile_keys):
+        raise ValueError('canonical profile proof changed before conversion')
     if any(not prior_check(prior.get(key, {}).get('profile'))
-           or prior[key].get('source_sha256') != sha
+           or prior[key].get('source_sha256') != previous_profile_keys.get(key, sha)
            or prior[key].get('fallback') or prior[key].get('object') for key, sha in profile_keys.items()):
         raise ValueError('canonical profile proof changed before conversion')
 
@@ -836,10 +839,16 @@ def _chm_profile_keys(args, extension, previous):
     if not isinstance(profile_keys, dict) or any(not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
                                                 for sha in profile_keys.values()):
         raise ValueError('invalid CHM profile proof')
+    previous_keys = proof.get('previous_profile_keys', {})
+    if (not isinstance(previous_keys, dict)
+            or any(key not in profile_keys or not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
+                   for key, sha in previous_keys.items())):
+        raise ValueError('invalid CHM profile proof')
     if args.shard_count > 1:
         profile_keys = {key: digest for key, digest in profile_keys.items()
                         if shard_for(key, args.shard_count) == args.shard_index}
-    _verify_prior_chm_profiles(previous, profile_keys, extension)
+        previous_keys = {key: digest for key, digest in previous_keys.items() if key in profile_keys}
+    _verify_prior_chm_profiles(previous, profile_keys, extension, previous_keys)
     return profile_keys
 
 

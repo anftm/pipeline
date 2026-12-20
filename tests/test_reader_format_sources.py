@@ -605,6 +605,18 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual([r['File'] for r in reader_assets.decode_search_payload(
             json.loads(self.output.read_text()))], ['upgraded'])
 
+    def test_ebook_profile_upgrade_pins_replaced_source_current_digest(self):
+        key = self.add('replaced', 'epub', 'changed', profile='epub-chapters-v9-cover-toc')
+        self.write_source()
+        proof = self.root / 'ebook-proof-current.json'
+        self.output = self.root / 'ebook-filtered-current.json'
+        report = self.prepare('epub', profile_upgrade=True, include_ebook_profile_upgrades=True,
+                              profile_proof=proof)
+        self.assertEqual(report['selected_records'], 1)
+        written = json.loads(proof.read_text())
+        self.assertEqual(written['profile_keys'], {key: SHA_B})
+        self.assertEqual(written['previous_profile_keys'], {key: SHA_A})
+
     def test_cli_writes_report_and_converter_input(self):
         self.add('new')
         self.write_source()

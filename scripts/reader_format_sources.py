@@ -142,8 +142,9 @@ def _validate_pinned_identities(api, selected, details, web, budget, profile_upg
         value = metadata.get(request)
         lfs = _validate_source_identity(value, request)
         row = details['rows'][record['key']]
+        expected = row.get('current_source_sha256') or row.get('previous_source_sha256')
         if ((web or profile_upgrade) and row['state'] == 'profile_outdated'
-                and lfs and lfs != row.get('previous_source_sha256')):
+                and lfs and lfs != expected):
             raise ValueError('profile rebuild differs from pinned source SHA-256: ' + request[2])
         if budget is not None:
             size = backlog._item_field(value, 'size')
@@ -181,7 +182,8 @@ def _profile_proof_rows(details, selected_by_key, web):
         return {key: {field: row['previous_' + field]
                       for field in ('source_sha256', 'object', 'manifest', 'sha256', 'bytes')}
                 for key, row in profile_rows.items()}
-    return {key: row['previous_source_sha256'] for key, row in profile_rows.items()}
+    return {key: row.get('current_source_sha256') or row['previous_source_sha256']
+            for key, row in profile_rows.items()}
 
 
 def _write_profile_proof(profile_proof, details, selected_by_key, web,
@@ -192,6 +194,8 @@ def _write_profile_proof(profile_proof, details, selected_by_key, web,
         proof.update(version=1, extension=extension, profile_keys=profile_keys)
     else:
         proof['profile_keys'] = profile_keys
+        proof['previous_profile_keys'] = {
+            key: details['rows'][key]['previous_source_sha256'] for key in profile_keys}
     profile_proof.parent.mkdir(parents=True, exist_ok=True)
     with profile_proof.open('x', encoding='utf8') as stream:
         json.dump(proof, stream, ensure_ascii=False, sort_keys=True)

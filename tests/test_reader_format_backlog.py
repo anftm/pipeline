@@ -164,6 +164,38 @@ class ReaderFormatBacklogTests(unittest.TestCase):
                     else:
                         self.assertEqual(res['state'], 'same_revision')
 
+    def test_changed_legacy_ebook_source_is_profile_upgrade_with_current_digest(self):
+        source = item('mobi-book', 'mobi'); key = source['key']
+        entry = dict(key=key, repo=source['repo'], path=source['path'], source_revision=OLD,
+                     source_sha256=SHA_A, source_extension='mobi', profile='epub-chapters-v9-cover-toc',
+                     bucket=subject.READER_BUCKET,
+                     manifest=f'chapters/ebook/mobi/{SHA_A}/' + 'd' * 16 + '/chapter-manifest.json')
+        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
+        routes = {key: {'s': 2, 'm': 'e', 'b': subject.READER_BUCKET, 'p': entry['manifest']}}
+        api = Metadata({(NEW, source['path']): file(source['path'], lfs=SHA_B)})
+        def classify(enabled=True):
+            return subject.classify_indexed({key: source}, routes, index, [], api,
+                extensions={'mobi'}, kind=index['kind'], route_modes={'e'},
+                include_ebook_profile_upgrades=enabled)[key]
+        self.assertEqual(classify(False)['state'], 'content_changed')
+        row = classify(True)
+        self.assertEqual(row['state'], 'profile_outdated')
+        self.assertEqual(row['target_profile'], 'kindle-chapters-v10-native-navigation')
+        self.assertEqual((row['previous_source_sha256'], row['current_source_sha256']), (SHA_A, SHA_B))
+        report = next(r for r in subject.summarize({key: source}, routes, {key: row}, threshold=1,
+                                                   checked_extensions={'mobi'}) if r['extension'] == 'mobi')
+        self.assertEqual((report['source_content_changed'], report['profile_outdated'],
+                          report['definite_backlog']), (0, 1, 1))
+        index['failures'] = [dict(key=key, source_revision=OLD, source_sha256=SHA_A,
+                                  profile='kindle-chapters-v10-native-navigation')]
+        self.assertEqual(classify(True)['state'], 'profile_outdated')
+        self.assertFalse(classify(True).get('profile_upgrade_deferred'))
+        index['failures'] = [dict(key=key, source_revision=NEW, source_sha256=SHA_B,
+                                  profile='kindle-chapters-v10-native-navigation')]
+        deferred = classify(True)
+        self.assertEqual(deferred['state'], 'content_changed')
+        self.assertTrue(deferred['profile_upgrade_deferred'])
+
     def test_switching_lfs_to_git_does_not_infer_content_change(self):
         records = {item('book')['key']: item('book')}; entry = row('book')
         index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}

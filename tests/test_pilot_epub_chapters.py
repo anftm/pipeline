@@ -158,6 +158,29 @@ class ChmChapterPilotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "profile proof requires"):
                 pilot_epub_chapters._chm_profile_keys(args, "epub", previous)
 
+    def test_profile_proof_binds_replaced_source_to_proven_prior_sha(self):
+        import tempfile
+        key = "VoiceOfML/Test\0replaced.mobi"
+        old, new = "a" * 64, "b" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            proof = Path(temporary) / "proof.json"
+            args = SimpleNamespace(chm_profile_proof=proof, shard_count=1, shard_index=0,
+                                   apply=True, strict=True, retry_failures=False, failed_only=False)
+            previous = {"files": [{"key": key, "profile": pilot_epub_chapters.LEGACY_EBOOK_PROFILE,
+                                   "source_sha256": old}]}
+            proof.write_text(json.dumps({"profile_keys": {key: new},
+                                         "previous_profile_keys": {key: old}}))
+            self.assertEqual(pilot_epub_chapters._chm_profile_keys(args, "mobi", previous), {key: new})
+            for prior in (new, "c" * 64):
+                proof.write_text(json.dumps({"profile_keys": {key: new},
+                                             "previous_profile_keys": {key: prior}}))
+                with self.assertRaisesRegex(ValueError, "canonical profile proof changed"):
+                    pilot_epub_chapters._chm_profile_keys(args, "mobi", previous)
+            proof.write_text(json.dumps({"profile_keys": {key: new},
+                                         "previous_profile_keys": {"other": old}}))
+            with self.assertRaisesRegex(ValueError, "invalid CHM profile proof"):
+                pilot_epub_chapters._chm_profile_keys(args, "mobi", previous)
+
     def test_download_build_source_accepts_pinned_digest_with_unknown_size(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as temporary:
