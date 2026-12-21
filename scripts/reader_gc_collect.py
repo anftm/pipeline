@@ -1085,7 +1085,7 @@ def main():
             retirement.save_collection(store, run, result)
             if args.auto_resume:
                 reader_gc_chm_window.require_clear(store)
-                retirement.save_cursor(store, run, scope, result, result.get('complete', False))
+                retirement.save_cursor(store, run, result.get('scope', scope), result, result.get('complete', False))
             last_checkpoint[0] = time.monotonic()
     last_progress = 0
     def progress(stage, **counts):
