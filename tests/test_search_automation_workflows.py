@@ -67,20 +67,19 @@ class AutomationWorkflowTests(unittest.TestCase):
                     self.assertNotIn('workflow run', step.get('run', ''))
                     self.assertNotIn('/dispatches', step.get('run', ''))
 
-    def test_daily_freshness_guards_reject_old_checkout_ref_and_rerun(self):
-        for name in ('Require current main workflow and checkout',
-                     'Recheck current main immediately before publication'):
-            script = self.steps[name]['run']
-            self.assertEqual(self.shell(script).returncode, 0)
-            for env in ({'GITHUB_REF': 'refs/heads/old'}, {'REMOTE_SHA': OTHER},
-                        {'LOCAL_SHA': OTHER}, {'GITHUB_WORKFLOW_SHA': OTHER},
-                        {'GITHUB_WORKFLOW_REF': 'anftm/pipeline/.github/workflows/search-daily-sync.yml@refs/tags/old'}):
-                with self.subTest(name=name, env=env):
-                    self.assertNotEqual(self.shell(script, **env).returncode, 0)
+    def test_daily_freshness_guard_rejects_old_checkout_ref_and_rerun(self):
+        script = self.steps['Require current main workflow and checkout']['run']
+        self.assertEqual(self.shell(script).returncode, 0)
+        for env in ({'GITHUB_REF': 'refs/heads/old'}, {'REMOTE_SHA': OTHER},
+                    {'LOCAL_SHA': OTHER}, {'GITHUB_WORKFLOW_SHA': OTHER},
+                    {'GITHUB_WORKFLOW_REF': 'anftm/pipeline/.github/workflows/search-daily-sync.yml@refs/tags/old'}):
+            with self.subTest(env=env):
+                self.assertNotEqual(self.shell(script, **env).returncode, 0)
         order = list(self.steps)
         self.assertLess(order.index('Require current main workflow and checkout'),
                         order.index('Capture immutable source snapshot'))
-        self.assertLess(order.index('Recheck current main immediately before publication'),
+        self.assertNotIn('Recheck current main immediately before publication', self.steps)
+        self.assertLess(order.index('Stage immutable search generation'),
                         order.index('Publish staged generation in this job'))
 
     def test_daily_authorization_fails_staging_only_and_calls_exact_cli(self):

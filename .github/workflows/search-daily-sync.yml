@@ -152,17 +152,8 @@ jobs:
             exit 1
           fi
 
-      - name: Recheck current main immediately before publication
-        if: steps.fetch.outputs.data_changed == 'true' && steps.stage.outputs.generation != steps.published.outputs.generation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF" == 'refs/heads/main' ]]
-          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/search-daily-sync.yml@refs/heads/main" ]]
-          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
+      # Publication uses this run's pinned checkout and staged snapshot.
+      # Unrelated pipeline commits may advance main during the long staging run.
 
       - name: Resolve exact Pages main and running Space revisions
         id: revisions
