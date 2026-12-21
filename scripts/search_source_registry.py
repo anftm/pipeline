@@ -30,3 +30,8 @@ def accepts_baseline(value, expected):
     return tuple(expected) == SOURCES and any(
         valid_revisions(value, baseline) for baseline in PUBLISHED_BASELINES
     )
+
+
+def snapshot_catalog_name(repo):
+    """Stable local filename for a read-only source directory snapshot."""
+    return repo.replace('/', '__') + '.txt'

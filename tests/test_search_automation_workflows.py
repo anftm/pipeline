@@ -77,11 +77,9 @@ class AutomationWorkflowTests(unittest.TestCase):
                         {'GITHUB_WORKFLOW_REF': 'anftm/pipeline/.github/workflows/search-daily-sync.yml@refs/tags/old'}):
                 with self.subTest(name=name, env=env):
                     self.assertNotEqual(self.shell(script, **env).returncode, 0)
-        jobs = self.daily['jobs']
-        self.assertEqual(jobs['directories']['steps'][2], self.steps['Require current main workflow and checkout'])
         order = list(self.steps)
         self.assertLess(order.index('Require current main workflow and checkout'),
-                        order.index('Generate and verify source directories'))
+                        order.index('Capture immutable source snapshot'))
         self.assertLess(order.index('Recheck current main immediately before publication'),
                         order.index('Publish staged generation in this job'))
 
@@ -232,7 +230,7 @@ class AutomationWorkflowTests(unittest.TestCase):
         for config, job_name, safety_name, modules, first_write in (
                 (self.daily, 'sync', 'Verify automation and transition safety before writes',
                  ('tests.test_search_automation_workflows', 'tests.test_search_daily_publish',
-                  'tests.test_search_transition'), 'Generate and verify source directories'),
+                  'tests.test_search_transition'), 'Capture immutable source snapshot'),
                 (self.gc, 'gc', 'Verify GC and automation safety before writes',
                  ('tests.test_search_gc', 'tests.test_search_gc_s3', 'tests.test_search_automation_workflows'),
                  'Require opt-in and current main before GC writes')):
@@ -254,8 +252,10 @@ class AutomationWorkflowTests(unittest.TestCase):
     def test_automation_tests_are_in_ci_paths_and_command(self):
         ci = workflow('search-directory-tests.yml')
         paths = ci['on']['push']['paths']
-        for path in ('.github/workflows/search-daily-sync.yml', '.github/workflows/search-bucket-gc.yml',
+        for path in ('.github/workflows/search-daily-sync.yml', '.github/workflows/search-update-directories.yml',
+                     '.github/workflows/search-bucket-gc.yml',
                      '.github/workflows/search-bucket-probe.yml', 'scripts/search_daily_publish.py',
+                     'scripts/search_source_snapshot.py',
                      'scripts/search_gc.py', 'scripts/search_gc_s3.py', 'tests/test_search_automation_workflows.py',
                      'tests/test_search_daily_publish.py', 'tests/test_search_gc.py', 'tests/test_search_gc_s3.py'):
             self.assertIn(path, paths)

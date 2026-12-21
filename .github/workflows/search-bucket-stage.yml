@@ -35,16 +35,18 @@ jobs:
             tests.test_search_snapshot tests.test_search_generation \
             tests.test_search_artifact_store tests.test_search_artifact_s3 \
             tests.test_search_artifact_readback tests.test_search_stage_cli
-      - name: Generate and verify source directories
-        run: python -u scripts/update_dirs.py
+      - name: Capture immutable source snapshot
+        run: python -u scripts/search_source_snapshot.py
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           DIRECTORY_REVISIONS_FILE: ${{ runner.temp }}/search-directory-revisions.json
+          SOURCE_CATALOGS_DIR: ${{ runner.temp }}/search-source-catalogs
       - name: Fetch complete pinned source corpus
         run: python -u scripts/fetch_and_parse.py
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           DIRECTORY_REVISIONS_FILE: ${{ runner.temp }}/search-directory-revisions.json
+          SOURCE_CATALOGS_DIR: ${{ runner.temp }}/search-source-catalogs
           FORCE_SYNC: 'true'
       - name: Build and optionally stage immutable generation
         env:

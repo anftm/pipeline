@@ -31,6 +31,7 @@ class DirectorySnapshotTests(unittest.TestCase):
     def setUpClass(cls):
         cls.update = load_script("update_dirs")
         cls.fetch = load_script("fetch_and_parse")
+        cls.snapshot = load_script("search_source_snapshot")
 
     def make_remote(self, base, *, lfs=False):
         remote, seed = base / "remote.git", base / "seed"
@@ -138,7 +139,7 @@ class DirectorySnapshotTests(unittest.TestCase):
                 self.assertEqual(self.update.main(), 0)
             self.assertEqual(json.loads(output.read_text()), {"A/one": "a" * 40, "A/two": "b" * 40})
 
-    def test_fetch_rejects_changed_revision_without_writing_state(self):
+    def test_pinned_snapshot_ignores_moved_live_head_and_uses_verified_revision(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             state, versions, output = base / "state.json", base / "versions.json", base / "actions.txt"
@@ -146,14 +147,22 @@ class DirectorySnapshotTests(unittest.TestCase):
             versions.write_text(json.dumps({"A/one": "a" * 40}))
             with patch.object(self.fetch, "REPOS", ["A/one"]), \
                     patch.object(self.fetch, "STATE_FILE", state), \
-                    patch.object(self.fetch, "get_repo_sha", return_value="b" * 40), \
-                    patch.object(self.fetch, "http_get_text") as download, \
+                    patch.object(self.fetch, "OUTPUT_DIR", base), \
+                    patch.object(self.fetch, "OUTPUT_FILE", base / "search.json"), \
+                    patch.object(self.fetch, "FOLDER_TREE_FILE", base / "folder_tree.json"), \
+                    patch.object(self.fetch, "FOLDER_BROWSER_FILE", base / "folder_browser.json"), \
+                    patch.object(self.fetch, "get_repo_sha",
+                                 side_effect=AssertionError("live heads must not be read")) as head, \
+                    patch.object(self.fetch, "http_get_text", return_value="./Books/new.pdf\n") as download, \
+                    patch.object(self.fetch, "batch_get_sizes", return_value={}), \
+                    patch.object(self.fetch.time, "sleep"), \
                     patch.dict(os.environ, {"DIRECTORY_REVISIONS_FILE": str(versions),
                                             "GITHUB_OUTPUT": str(output)}, clear=True):
-                self.assertEqual(self.fetch.main(), 1)
-            download.assert_not_called()
-            self.assertEqual(json.loads(state.read_text()), {"A/one": "c" * 40})
-            self.assertEqual(output.read_text(), "data_changed=false\n")
+                self.assertEqual(self.fetch.main(), 0)
+            head.assert_not_called()
+            self.assertIn("/resolve/" + "a" * 40 + "/", download.call_args.args[0])
+            self.assertEqual(json.loads(state.read_text()), {"A/one": "a" * 40})
+            self.assertEqual(output.read_text(), "data_changed=true\n")
 
     def test_fetch_rejects_missing_incomplete_or_malformed_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -170,6 +179,167 @@ class DirectorySnapshotTests(unittest.TestCase):
                             patch.dict(os.environ, {"DIRECTORY_REVISIONS_FILE": str(versions)}, clear=True):
                         self.assertEqual(self.fetch.main(), 1)
                     get_sha.assert_not_called()
+
+    def test_read_only_snapshot_captures_catalogue_without_touching_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            remote, _seed = self.make_remote(base)
+            url = remote.as_uri()
+            catalog_dir = base / "catalogs"
+            with patch.object(self.snapshot.update_dirs, "HF_TOKEN", ""):
+                revision = self.snapshot.capture_repo("A/one", catalog_dir, clone_url=url)
+            self.assertTrue(revision)
+            self.assertEqual(revision, git("rev-parse", "main", cwd=remote))
+            self.assertEqual(
+                (catalog_dir / "A__one.txt").read_text(), "./old.pdf\n")
+            self.assertNotIn("直接目录.txt", git("ls-tree", "--name-only", "main", cwd=remote))
+
+    def test_tree_sources_capture_head_without_cloning_or_writing_catalogues(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            remote, _seed = self.make_remote(base)
+            revision = git("rev-parse", "main", cwd=remote)
+            result = subprocess.CompletedProcess(
+                ["git", "ls-remote", remote.as_uri(), "HEAD"], 0,
+                f"{revision}\tHEAD\n", "")
+            catalog_dir = base / "catalogs"
+            with patch.object(self.snapshot, "TREE_SOURCES", ("A/tree",)), \
+                    patch.object(self.snapshot.update_dirs, "run_cmd", return_value=result) as run:
+                captured = self.snapshot.capture_repo("A/tree", catalog_dir,
+                                                      clone_url=remote.as_uri())
+            self.assertEqual(captured, revision)
+            run.assert_called_once_with(["git", "ls-remote", remote.as_uri(), "HEAD"])
+            self.assertFalse(catalog_dir.exists())
+
+    def test_snapshot_main_emits_complete_revisions_and_rejects_partial_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            revisions = base / "versions.json"
+            catalogs = base / "catalogs"
+            catalogs.mkdir()
+            (catalogs / "stale.txt").write_text("old")
+            seen = []
+            def capture(repo, directory):
+                seen.append(repo)
+                (directory / (repo.replace("/", "__") + ".txt")).write_text("./Book.pdf\n")
+                return ("a" if repo == "A/one" else None if repo == "A/bad" else "b") * 40
+            with patch.object(self.snapshot, "SOURCES", ["A/one", "A/bad"]), \
+                    patch.object(self.snapshot, "capture_repo", side_effect=capture), \
+                    patch.dict(os.environ, {"HF_TOKEN": "test-only",
+                                            "DIRECTORY_REVISIONS_FILE": str(revisions),
+                                            "SOURCE_CATALOGS_DIR": str(catalogs)}, clear=True):
+                self.assertEqual(self.snapshot.main(), 1)
+            self.assertEqual(seen, ["A/one", "A/bad"])
+            self.assertFalse(revisions.exists())
+            self.assertFalse((catalogs / "stale.txt").exists())
+            seen.clear()
+            with patch.object(self.snapshot, "SOURCES", ["A/one", "A/two"]), \
+                    patch.object(self.snapshot, "capture_repo", side_effect=capture), \
+                    patch.dict(os.environ, {"HF_TOKEN": "test-only",
+                                            "DIRECTORY_REVISIONS_FILE": str(revisions),
+                                            "SOURCE_CATALOGS_DIR": str(catalogs)}, clear=True):
+                self.assertEqual(self.snapshot.main(), 0)
+            self.assertEqual(json.loads(revisions.read_text()),
+                             {"A/one": "a" * 40, "A/two": "b" * 40})
+            self.assertEqual((catalogs / "A__one.txt").read_text(), "./Book.pdf\n")
+
+    def test_snapshot_catalogues_are_read_without_live_head_lookup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            revision = "a" * 40
+            versions, state, output = base / "versions.json", base / "state.json", base / "actions.txt"
+            catalogs = base / "catalogs"
+            catalogs.mkdir()
+            (catalogs / "A__one.txt").write_text("./Books/new.pdf\n")
+            versions.write_text(json.dumps({"A/one": revision}))
+            state.write_text(json.dumps({"A/one": "b" * 40}))
+            sizes = []
+            with patch.object(self.fetch, "REPOS", ["A/one"]), \
+                    patch.object(self.fetch, "STATE_FILE", state), \
+                    patch.object(self.fetch, "OUTPUT_DIR", base), \
+                    patch.object(self.fetch, "OUTPUT_FILE", base / "search.json"), \
+                    patch.object(self.fetch, "FOLDER_TREE_FILE", base / "folder_tree.json"), \
+                    patch.object(self.fetch, "FOLDER_BROWSER_FILE", base / "folder_browser.json"), \
+                    patch.object(self.fetch, "get_repo_sha",
+                                 side_effect=AssertionError("live heads must not be read")) as head, \
+                    patch.object(self.fetch, "http_get_text",
+                                 side_effect=AssertionError("snapshot must use local catalogue")) as download, \
+                    patch.object(self.fetch, "batch_get_sizes",
+                                 side_effect=lambda repo, rev, paths, token: sizes.append((repo, rev, paths)) or {"Books/new.pdf": 123}), \
+                    patch.object(self.fetch.time, "sleep"), \
+                    patch.dict(os.environ, {"DIRECTORY_REVISIONS_FILE": str(versions),
+                                            "SOURCE_CATALOGS_DIR": str(catalogs),
+                                            "GITHUB_OUTPUT": str(output)}, clear=True):
+                self.assertEqual(self.fetch.main(), 0)
+            head.assert_not_called()
+            download.assert_not_called()
+            self.assertEqual(sizes, [("A/one", revision, ["Books/new.pdf"])])
+            self.assertEqual(json.loads(state.read_text()), {"A/one": revision})
+            self.assertEqual(output.read_text(), "data_changed=true\n")
+            payload = json.loads((base / "search.json").read_text())
+            self.assertEqual(payload["rc"][0][1:3], ["new", "pdf"])
+
+    def test_snapshot_catalogues_allow_tree_sources_without_local_catalogue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            versions, state, output = base / "versions.json", base / "state.json", base / "actions.txt"
+            catalogs = base / "catalogs"
+            catalogs.mkdir()
+            (catalogs / "A__one.txt").write_text("./Books/new.pdf\n")
+            revisions = {"A/one": "a" * 40, "A/tree": "b" * 40}
+            versions.write_text(json.dumps(revisions))
+            state.write_text(json.dumps({"A/one": "c" * 40, "A/tree": "d" * 40}))
+            sizes = []
+            with patch.object(self.fetch, "REPOS", ["A/one", "A/tree"]), \
+                    patch.object(self.fetch, "TREE_SOURCES", ("A/tree",)), \
+                    patch.object(self.fetch, "STATE_FILE", state), \
+                    patch.object(self.fetch, "OUTPUT_DIR", base), \
+                    patch.object(self.fetch, "OUTPUT_FILE", base / "search.json"), \
+                    patch.object(self.fetch, "FOLDER_TREE_FILE", base / "folder_tree.json"), \
+                    patch.object(self.fetch, "FOLDER_BROWSER_FILE", base / "folder_browser.json"), \
+                    patch.object(self.fetch, "get_repo_sha",
+                                 side_effect=AssertionError("live heads must not be read")) as head, \
+                    patch.object(self.fetch, "http_get_text", return_value="./Tree.pdf\n") as download, \
+                    patch.object(self.fetch, "batch_get_sizes",
+                                 side_effect=lambda repo, rev, paths, token: sizes.append((repo, rev, paths)) or {p: 1 for p in paths}), \
+                    patch.object(self.fetch.time, "sleep"), \
+                    patch.dict(os.environ, {"DIRECTORY_REVISIONS_FILE": str(versions),
+                                            "SOURCE_CATALOGS_DIR": str(catalogs),
+                                            "GITHUB_OUTPUT": str(output)}, clear=True):
+                self.assertEqual(self.fetch.main(), 0)
+            head.assert_not_called()
+            self.assertEqual(download.call_count, 1)
+            self.assertIn("/resolve/" + "b" * 40 + "/", download.call_args.args[0])
+            self.assertEqual(sizes, [("A/one", "a" * 40, ["Books/new.pdf"]),
+                                     ("A/tree", "b" * 40, ["Tree.pdf"])])
+            self.assertEqual(json.loads(state.read_text()), revisions)
+            payload = json.loads((base / "search.json").read_text())
+            self.assertEqual(payload["rp"], ["A/one", "A/tree"])
+
+    def test_snapshot_directory_requires_local_catalogue_without_live_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            revision = "a" * 40
+            versions, state, output = base / "versions.json", base / "state.json", base / "actions.txt"
+            catalogs = base / "catalogs"
+            catalogs.mkdir()
+            versions.write_text(json.dumps({"A/one": revision}))
+            state.write_text(json.dumps({"A/one": "b" * 40}))
+            with patch.object(self.fetch, "REPOS", ["A/one"]), \
+                    patch.object(self.fetch, "STATE_FILE", state), \
+                    patch.object(self.fetch, "OUTPUT_FILE", base / "search.json"), \
+                    patch.object(self.fetch, "get_repo_sha",
+                                 side_effect=AssertionError("live heads must not be read")) as head, \
+                    patch.object(self.fetch, "http_get_text") as download, \
+                    patch.dict(os.environ, {"DIRECTORY_REVISIONS_FILE": str(versions),
+                                            "SOURCE_CATALOGS_DIR": str(catalogs),
+                                            "GITHUB_OUTPUT": str(output)}, clear=True):
+                self.assertEqual(self.fetch.main(), 1)
+            head.assert_not_called()
+            download.assert_not_called()
+            self.assertEqual(json.loads(state.read_text()), {"A/one": "b" * 40})
+            self.assertFalse((base / "search.json").exists())
+            self.assertEqual(output.read_text(), "data_changed=false\n")
 
     def test_matching_snapshot_allows_normal_change_detection(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -228,15 +398,17 @@ class DirectorySnapshotTests(unittest.TestCase):
                 patch.object(self.update.subprocess, "run", side_effect=generate):
             self.assertIsNone(self.update.process_repo("datasets/test/book", clone_url="test://remote"))
 
-    def test_daily_workflow_serializes_and_requires_generation_first(self):
+    def test_daily_workflow_captures_snapshot_and_serializes_publication(self):
         daily = (ROOT / ".github/workflows/search-daily-sync.yml").read_text()
         import yaml
         daily_config = yaml.load(daily, Loader=yaml.BaseLoader)
         self.assertEqual(daily_config.get('permissions'), {'contents': 'write'})
         self.assertEqual(daily_config['jobs']['sync']['steps'][0]['uses'], 'actions/checkout@v7')
-        self.assertLess(daily.index("- name: Generate and verify source directories"),
+        self.assertLess(daily.index("- name: Capture immutable source snapshot"),
                         daily.index("- name: Fetch and parse"))
+        self.assertNotIn("scripts/update_dirs.py", daily)
         self.assertEqual(daily.count("DIRECTORY_REVISIONS_FILE:"), 2)
+        self.assertEqual(daily.count("SOURCE_CATALOGS_DIR:"), 2)
         self.assertIn("group: daily-sync", daily)
         self.assertIn("cancel-in-progress: false", daily)
         self.assertIn("queue: max", daily)
@@ -245,36 +417,47 @@ class DirectorySnapshotTests(unittest.TestCase):
         runs = '\n'.join(step.get('run', '') for step in ci['jobs']['tests']['steps'])
         self.assertIn('jieba==0.42.1', runs)
         self.assertIn('PyYAML==6.0.3', runs)
+        paths = ci['on']['push']['paths']
+        self.assertIn('.github/workflows/search-update-directories.yml', paths)
+        self.assertIn('scripts/search_source_snapshot.py', paths)
 
-    def test_manual_directory_only_mode_cannot_publish_search_or_central_state(self):
-        """Validate actual YAML steps; this test never runs the directory producer."""
+    def test_directory_updates_are_a_separate_workflow_from_daily_sync(self):
+        """Daily sync never writes source directories; the updater stands alone."""
         import yaml
         workflow = yaml.load((ROOT / '.github/workflows/search-daily-sync.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertFalse((ROOT / '.github/workflows/search-update-directories.yml').exists())
+        directories_path = ROOT / '.github/workflows/search-update-directories.yml'
+        self.assertTrue(directories_path.exists())
+        directories = yaml.load(directories_path.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(directories['concurrency'],
+                         {'group': 'search-source-directories', 'cancel-in-progress': 'false', 'queue': 'max'})
+        self.assertEqual(directories['on']['schedule'], [{'cron': '30 0 * * *'}])
+        self.assertEqual(directories['permissions'], {'contents': 'read'})
+        self.assertEqual(set(directories['jobs']), {'update'})
+        update_job = directories['jobs']['update']
+        self.assertEqual(update_job['if'], "github.repository == 'anftm/pipeline'")
+        self.assertEqual(update_job['timeout-minutes'], '60')
+        update_steps = update_job['steps']
+        self.assertEqual([step.get('uses') for step in update_steps[:2]],
+                         ['actions/checkout@v7', 'actions/setup-python@v7'])
+        self.assertEqual(update_steps[1]['with']['python-version'], '3.11')
+        self.assertEqual(update_steps[2]['name'], 'Require current main workflow and checkout')
+        self.assertIn('GITHUB_WORKFLOW_SHA', update_steps[2]['run'])
+        self.assertIn('git/ref/heads/main', update_steps[2]['run'])
+        self.assertEqual(update_steps[3]['run'], 'python -u scripts/update_dirs.py')
+        self.assertEqual(update_steps[3]['env'], {'HF_TOKEN': '${{ secrets.HF_TOKEN }}'})
+        self.assertEqual(len(update_steps), 4)
+        self.assertFalse(any('if' in step or 'continue-on-error' in step for step in update_steps))
+
         inputs = workflow['on']['workflow_dispatch']['inputs']
         self.assertEqual(inputs['target']['default'], 'all')
-        self.assertEqual(inputs['target']['options'], ['all', 'hf-space', 'directories'])
+        self.assertEqual(inputs['target']['options'], ['all', 'hf-space'])
         self.assertEqual(workflow['on']['schedule'], [{'cron': '0 0 * * *'}])
         self.assertEqual(workflow['concurrency'], {'group': 'daily-sync', 'cancel-in-progress': 'false',
                                                     'queue': 'max'})
-        self.assertEqual(set(workflow['jobs']), {'directories', 'sync'})
-        manual = workflow['jobs']['directories']
-        self.assertEqual(manual['if'], "github.event_name == 'workflow_dispatch' && inputs.target == 'directories'")
-        self.assertEqual(manual['permissions'], {'contents': 'read'})
-        self.assertEqual(manual['timeout-minutes'], '60')
-        self.assertEqual([step.get('uses') for step in manual['steps'][:2]],
-                         ['actions/checkout@v7', 'actions/setup-python@v7'])
-        self.assertEqual(manual['steps'][1]['with']['python-version'], '3.11')
-        self.assertEqual(manual['steps'][2]['name'], 'Require current main workflow and checkout')
-        self.assertIn('GITHUB_WORKFLOW_SHA', manual['steps'][2]['run'])
-        self.assertIn('git/ref/heads/main', manual['steps'][2]['run'])
-        self.assertEqual(manual['steps'][3]['run'], 'python scripts/update_dirs.py')
-        self.assertEqual(manual['steps'][3]['env'], {'HF_TOKEN': '${{ secrets.HF_TOKEN }}'})
-        self.assertEqual(len(manual['steps']), 4)
-        self.assertFalse(any('if' in step or 'continue-on-error' in step for step in manual['steps']))
+        self.assertEqual(set(workflow['jobs']), {'sync'})
         job = workflow['jobs']['sync']
-        self.assertEqual(job['if'], "inputs.target != 'directories'")
+        self.assertNotIn('if', job)
         self.assertEqual(job['env']['TARGET'], "${{ inputs.target || 'all' }}")
         steps = {step.get('name'): step for step in job['steps'] if step.get('name')}
         install = steps['Install dependencies']
@@ -283,10 +466,15 @@ class DirectorySnapshotTests(unittest.TestCase):
         self.assertNotIn('continue-on-error', install)
         self.assertLess(job['steps'].index(install),
                         job['steps'].index(steps['Inspect newly staged candidate without publication']))
-        directory = steps['Generate and verify source directories']
-        self.assertEqual(directory['run'], 'python -u scripts/update_dirs.py')
-        self.assertNotIn('if', directory)
-        self.assertIn('DIRECTORY_REVISIONS_FILE', directory['env'])
+        snapshot = steps['Capture immutable source snapshot']
+        self.assertEqual(snapshot['run'], 'python -u scripts/search_source_snapshot.py')
+        self.assertNotIn('if', snapshot)
+        self.assertEqual(snapshot['env']['DIRECTORY_REVISIONS_FILE'],
+                         '${{ runner.temp }}/search-directory-revisions.json')
+        self.assertEqual(snapshot['env']['SOURCE_CATALOGS_DIR'],
+                         '${{ runner.temp }}/search-source-catalogs')
+        self.assertEqual(steps['Fetch and parse']['env']['SOURCE_CATALOGS_DIR'],
+                         '${{ runner.temp }}/search-source-catalogs')
         self.assertNotIn('if', steps['Fetch and parse'])
         self.assertEqual(steps['Stage immutable search generation']['if'], "steps.fetch.outputs.data_changed == 'true'")
         self.assertEqual(steps['Stage immutable search generation']['id'], 'stage')
@@ -297,8 +485,8 @@ class DirectorySnapshotTests(unittest.TestCase):
         self.assertEqual(steps['Verify published generation and both consumers']['id'], 'published')
         self.assertIn('SEARCH_BASELINE_FILE', steps['Fetch and parse']['env'])
         self.assertLess(job['steps'].index(steps['Audit terminal publication journal before fetching']),
-                        job['steps'].index(steps['Generate and verify source directories']))
-        self.assertLess(job['steps'].index(steps['Generate and verify source directories']),
+                        job['steps'].index(steps['Capture immutable source snapshot']))
+        self.assertLess(job['steps'].index(steps['Capture immutable source snapshot']),
                         job['steps'].index(steps['Verify published generation and both consumers']))
         self.assertLess(job['steps'].index(steps['Verify published generation and both consumers']),
                         job['steps'].index(steps['Fetch and parse']))
@@ -344,10 +532,9 @@ class DirectorySnapshotTests(unittest.TestCase):
             self.assertNotIn(retired, steps)
         self.assertFalse(any('sync_to_pages.py' in step.get('run', '') or 'sync_to_space.py' in step.get('run', '')
                              or 'git push' in step.get('run', '') for step in job['steps']))
-        # The entire sync job is skipped in directory-only mode; no consumer
-        # can treat an absent output as proof of synchronization.
         self.assertEqual(steps['Fetch and parse']['id'], 'fetch')
-        self.assertEqual(sum('scripts/update_dirs.py' in step.get('run', '') for step in job['steps']), 1)
+        self.assertEqual(sum('scripts/update_dirs.py' in step.get('run', '') for step in job['steps']), 0)
+        self.assertEqual(sum('scripts/search_source_snapshot.py' in step.get('run', '') for step in job['steps']), 1)
 
     def test_pushed_catalog_readback_mismatch_is_not_accepted(self):
         from types import SimpleNamespace

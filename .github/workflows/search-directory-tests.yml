@@ -8,6 +8,8 @@ on:
       - .github/workflows/search-space-build-check.yml
       - tests/test_search_space_build_workflow.py
       - .github/workflows/search-daily-sync.yml
+      - .github/workflows/search-update-directories.yml
+      - scripts/search_source_snapshot.py
       - .github/workflows/search-bucket-gc.yml
       - .github/workflows/search-bucket-probe.yml
       - scripts/search_daily_publish.py

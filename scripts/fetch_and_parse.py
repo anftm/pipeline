@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-读取配置中的 HF 仓库目录，生成 search_data.json。
-仅当有仓库 commit SHA 变化时才重新生成。
+从只读来源快照读取目录与固定版本，生成 search_data.json。
+固定快照模式不会查询或等待源仓库当前 HEAD；只有未提供快照时才检查实时 HEAD 变化。
 
 用法:
   python scripts/fetch_and_parse.py
   可选环境变量: HF_TOKEN（提升 API 频率限制）
   FORCE_SYNC=true 可在来源未变化时强制重新生成
   SEARCH_BASELINE_FILE 指定用于比较的已发布来源版本；不可写回此文件。
+  DIRECTORY_REVISIONS_FILE 指定只读快照的精确来源版本映射
+  SOURCE_CATALOGS_DIR 指定只读快照生成的本地目录文件目录
 """
 
 import json
@@ -28,14 +30,14 @@ from pathlib import Path
 try:
     from scripts.search_source_registry import (
         CATALOG_TREE_SOURCES, MZDBL, REVISION, SOURCES, TREE_SOURCES,
-        accepts_baseline, valid_revisions,
+        accepts_baseline, snapshot_catalog_name, valid_revisions,
     )
 except ModuleNotFoundError as error:
     if error.name != 'scripts':
         raise
     from search_source_registry import (
         CATALOG_TREE_SOURCES, MZDBL, REVISION, SOURCES, TREE_SOURCES,
-        accepts_baseline, valid_revisions,
+        accepts_baseline, snapshot_catalog_name, valid_revisions,
     )
 
 # ═══════════════════════════════════════════════════════════
@@ -913,7 +915,7 @@ def _published_generation_revisions(generation):
     return dict(revisions)
 
 
-def _check_repository_states(old_state,verified_revisions,token):
+def _check_repository_states(old_state,token):
     new_state={};changed_repos=[];failed_repos=[]
     for repo in REPOS:
         print(f"\n🔍 检查仓库: {repo}")
@@ -922,10 +924,6 @@ def _check_repository_states(old_state,verified_revisions,token):
         new_state[repo]=sha or old_sha
         if not sha:
             print("  ⚠ 无法获取 SHA")
-            failed_repos.append(repo)
-            continue
-        if verified_revisions is not None and sha!=verified_revisions[repo]:
-            print("  ⚠ 来源在目录生成后发生变化，停止同步以免发布旧目录")
             failed_repos.append(repo)
             continue
         if sha!=old_sha or not old_sha:
@@ -964,7 +962,7 @@ def _fill_catalog_sizes(repo,revision,token,repo_records,all_paths,skip_sizes):
     return repo_records
 
 
-def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,articles):
+def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,articles,catalog_dir=None):
     print(f"\n📥 处理仓库: {repo}")
     if repo in CATALOG_TREE_SOURCES:
         records = tree_source_records(repo, revision, token)
@@ -973,9 +971,18 @@ def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,arti
             return [], True
         print(f"   ✅ 文件树重建 {len(records)} 条记录")
         return records, False
-    txt_url=f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote('直接目录.txt')}"
-    print(f"   📄 下载: {txt_url}")
-    txt_content=http_get_text(txt_url,token)
+    if catalog_dir is not None and repo not in TREE_SOURCES:
+        catalog_path=catalog_dir/snapshot_catalog_name(repo)
+        print(f"   📄 读取快照目录: {catalog_path}")
+        try:
+            txt_content=catalog_path.read_text(encoding="utf-8")
+        except OSError as error:
+            print(f"   ❌ 无法读取快照目录: {error}")
+            return [],True
+    else:
+        txt_url=f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote('直接目录.txt')}"
+        print(f"   📄 下载: {txt_url}")
+        txt_content=http_get_text(txt_url,token)
     if not txt_content:
         if repo == MZDBL or verified_revisions is not None:
             print("   ❌ 固定版本的目录无法读取，停止同步")
@@ -1001,10 +1008,10 @@ def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,arti
     return records,False
 
 
-def _collect_repo_records(new_state,verified_revisions,skip_sizes,token,articles):
+def _collect_repo_records(new_state,verified_revisions,skip_sizes,token,articles,catalog_dir=None):
     all_records=[];failed_catalogs=[]
     for repo in REPOS:
-        records,failed=_process_repo_catalog(repo,new_state[repo],token,verified_revisions,skip_sizes,articles)
+        records,failed=_process_repo_catalog(repo,new_state[repo],token,verified_revisions,skip_sizes,articles,catalog_dir)
         if failed:
             failed_catalogs.append(repo)
         else:
@@ -1045,6 +1052,8 @@ def main():
     skip_sizes = os.environ.get("SKIP_SIZES", "false").lower() == "true"
     verified_file=os.environ.get("DIRECTORY_REVISIONS_FILE","")
     pinned_generation=os.environ.get("SEARCH_GENERATION","").strip()
+    catalogs_value=os.environ.get("SOURCE_CATALOGS_DIR","").strip()
+    catalog_dir=Path(catalogs_value) if catalogs_value else None
     try:
         verified_revisions=_load_verified_revisions(verified_file)
         if pinned_generation:
@@ -1052,6 +1061,15 @@ def main():
             if verified_revisions is not None and verified_revisions != pinned_revisions:
                 raise ValueError("published generation differs from verified directory revisions")
             verified_revisions=pinned_revisions
+        if catalog_dir is not None:
+            if verified_revisions is None:
+                raise ValueError("source catalogue snapshots require verified revisions")
+            if not catalog_dir.is_dir():
+                raise ValueError("source catalogue snapshot directory is unavailable")
+            missing=[repo for repo in REPOS if repo not in TREE_SOURCES
+                     and not (catalog_dir/snapshot_catalog_name(repo)).is_file()]
+            if missing:
+                raise ValueError("source catalogue snapshot is incomplete: " + ", ".join(missing))
     except (OSError,ValueError,UnicodeError) as error:
         print(f"❌ 无法读取已验证的目录版本: {error}")
         write_action_output("data_changed","false")
@@ -1067,13 +1085,13 @@ def main():
     if state_error:
         return state_error
 
-    # ── 2. 读取固定版本；自动批次不要求数据集 HEAD 等于已发布版本 ───────────────
-    if pinned_generation:
+    # ── 2. 固定快照与源仓库 HEAD 解耦；只有未提供快照时才查询实时 HEAD ──────────
+    if verified_revisions is not None:
         new_state=dict(verified_revisions)
         changed_repos=[repo for repo in REPOS if new_state[repo]!=old_state.get(repo)]
         failed_repos=[]
     else:
-        new_state,changed_repos,failed_repos=_check_repository_states(old_state,verified_revisions,token)
+        new_state,changed_repos,failed_repos=_check_repository_states(old_state,token)
 
     # ── 3. 判断是否需要重新生成 ─────────────────────────
     if failed_repos:
@@ -1103,7 +1121,7 @@ def main():
 
     # ── 4. 读取固定版本的来源目录 ─────────────────────────
     all_records,failed_catalogs=_collect_repo_records(
-        new_state,verified_revisions,skip_sizes,token,articles)
+        new_state,verified_revisions,skip_sizes,token,articles,catalog_dir)
     if failed_catalogs:
         print("\n❌ 无法生成完整搜索数据: "+", ".join(failed_catalogs))
         return 1
