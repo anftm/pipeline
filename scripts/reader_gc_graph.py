@@ -415,7 +415,7 @@ class ReferenceGraph:
         self._merge_retired_input_roots(state.get("retired_input_roots") or {})
         for path in state["retired_paths"]:
             if not isinstance(path, str) or not re.fullmatch(
-                    r"reader-index/(?:v3/(?:promotions/[0-9a-f]{64}\.json|generations/[0-9a-f]{64}/catalog\.json|candidates/[0-9a-f]{64}\.json|history-replacements/derived-pdf/[0-9a-f]{64}/[0-9a-f]{64}/catalog\.json)|processing/(?:v3|djvu|office-chapters)-[0-9a-f]{32}\.json)", path):
+                    r"reader-index/(?:v3/(?:promotions/[0-9a-f]{64}\.json|generations/[0-9a-f]{64}/catalog\.json|candidates/[0-9a-f]{64}\.json|history-replacements/derived-pdf/[0-9a-f]{64}/[0-9a-f]{64}/catalog\.json)|processing/[a-z0-9][a-z0-9_-]*\.json)", path):
                 self.blockers.add("invalid retired root path")
             else:
                 self.retired_roots.add((READER_ASSETS_BUCKET, path))
@@ -744,6 +744,10 @@ class ReferenceGraph:
         for path in paths:
             if (isinstance(path, str) and path.startswith("reader-index/processing/")
                     and path in self.files.get(READER_ASSETS_BUCKET, set())):
+                if (READER_ASSETS_BUCKET, path) in self.retired_roots:
+                    self.blockers.add(
+                        f"retired processing root remains referenced: {path}")
+                    continue
                 self.mark(READER_ASSETS_BUCKET, path)
 
     def _field_bucket(self, record, key, item, origin):

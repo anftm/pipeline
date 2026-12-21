@@ -23,13 +23,13 @@ except ImportError:
 
 
 ROOT = re.compile(r'(?:'
-    r'pages/image/index-v2(?:-0[0-7])?\.json|'
+    r'pages/image/index(?:-v2)?(?:-0[0-7])?\.json|'
     r'chapters/ebook/(?:epub|mobi|azw3|fb2|chm)/index(?:-0[0-7])?\.json|'
     r'media/(?:audio|video|swf)/index(?:-0[0-7])?\.json|'
     r'documents/web/(?:html|htm|mht|mhtml)/index\.json|'
     r'documents/spreadsheet/(?:xls|xlsx|csv|ods)/index\.json|'
     r'documents/office/(?:doc|docx|odt|rtf)/index\.json|'
-    r'documents/pdf/(?:ppt|pptx|pps|wps|ps)/index\.json)\Z')
+    r'documents/pdf/(?:ppt|pptx|pps|wps|ps|tif|tiff)/index\.json)\Z')
 MAX_INDEX = 64 * 1024 * 1024
 
 

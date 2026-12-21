@@ -138,7 +138,7 @@ RETIRED_PATH = re.compile(
     r"reader-index/(?:v3/(?:promotions/[0-9a-f]{64}\.json|"
     r"generations/[0-9a-f]{64}/catalog\.json|candidates/[0-9a-f]{64}\.json|"
     r"history-replacements/derived-pdf/[0-9a-f]{64}/[0-9a-f]{64}/catalog\.json)|"
-    r"processing/(?:v3|djvu|office-chapters)-[0-9a-f]{32}\.json)\Z")
+    r"processing/[a-z0-9][a-z0-9_-]*\.json)\Z")
 
 
 def _sha(raw):

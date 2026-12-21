@@ -176,7 +176,8 @@ class V3PublicationTests(unittest.TestCase):
         self.assertFalse(workflow[True]["workflow_dispatch"]["inputs"]["apply"]["default"])
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["operation"]["options"],
                          ["inspect", "unify", "ack", "retire", "retire-rollback-roots",
-                          "retire-abandoned-generations", "withdraw", "reset-documents",
+                          "retire-abandoned-generations", "detach-processing-roots",
+                          "retire-processing-roots", "withdraw", "reset-documents",
                           "reclaim-native-images",
                           "remove-route", "restore-route", "verify-route", "migrate-derived", "resume-derived",
                           "redirect-derived", "finalize-derived-redirects", "replace-derived-history",
