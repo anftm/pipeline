@@ -47,6 +47,10 @@ on:
         type: choice
         options: [s3, hub]
         default: s3
+      path_prefix:
+        description: Optional normalized directory prefix for a bounded retired-asset collection
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -105,6 +109,7 @@ jobs:
           RESUME_SCAN_RUN: ${{ inputs.resume_scan_run }}
           RESUME_RUN: ${{ inputs.resume_run }}
           AUTO_RESUME: ${{ inputs.auto_resume }}
+          PATH_PREFIX: ${{ inputs.path_prefix || '' }}
           SCHEDULED_APPLY_ENABLED: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
@@ -164,6 +169,7 @@ jobs:
           if [[ "$SCOPE" == retired-assets ]]; then args+=(--retired-assets-only); fi
           if [[ "$SCOPE" == scheduled-retired-assets ]]; then args+=(--scheduled-retired-assets); fi
           if [[ "$SCOPE" == retired-catalog-snapshots ]]; then args+=(--retired-snapshots-only); fi
+          if [[ -n "${PATH_PREFIX:-}" ]]; then args+=(--path-prefix "$PATH_PREFIX"); fi
           python -u scripts/reader_gc_collect.py "${args[@]}"
       - uses: actions/upload-artifact@v7
         if: always() && inputs.scope == 'page-plan'

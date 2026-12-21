@@ -258,12 +258,37 @@ class ReaderGcCollectTests(unittest.TestCase):
         for args in (valid + ['--auto-resume'], valid + ['--resume-run', '123'],
                      valid + ['--retired-snapshots-only'], valid + ['--retired-assets-only'],
                      valid + ['--limit', '-1'], valid + ['--grace-days', '0'],
-                     valid + ['--storage', 'hub']):
+                     valid + ['--storage', 'hub'], valid + ['--path-prefix', 'pages/image/']):
             with self.subTest(args=args), patch('sys.argv', base + args), \
                  patch.object(collector, 'assert_collector_context') as context, \
                  patch('sys.stderr'), self.assertRaises(SystemExit):
                 collector.main()
             context.assert_not_called()
+
+    def test_path_prefix_selects_only_normalized_directory_targets(self):
+        image = (ASSETS, 'pages/image/jpg/' + 'a' * 64 + '/document.webp')
+        manifest = (ASSETS, 'pages/image/jpg/' + 'a' * 64 + '/page-manifest.json')
+        other = (ASSETS, 'chapters/ebook/epub/' + 'b' * 64 + '/chapter-manifest.json')
+        graph_mock = Mock(files={ASSETS: {p for _, p in (image, manifest, other)}})
+        eligible = {image, manifest, other}
+        self.assertEqual(collector._select_targets(graph_mock, eligible, 0, None, True, 'pages/image/'),
+                         sorted([image, manifest]))
+        self.assertEqual(collector._select_targets(graph_mock, eligible, 1, None, True, 'pages/image/'),
+                         [image])
+        for invalid in ('../pages/image/', '/pages/image/', 'pages/image', 'pages//image/', 'pages/image/../'):
+            with self.subTest(prefix=invalid), self.assertRaises(ValueError):
+                collector._select_targets(graph_mock, eligible, 0, None, True, invalid)
+        resume = {'reader_only': True, 'targets': [{'bucket': ASSETS, 'path': other[1]}],
+                  'plan_sha256': hashlib.sha256(collector.encode([other])).hexdigest()}
+        with self.assertRaisesRegex(ValueError, 'differs from requested path prefix'):
+            collector._select_targets(graph_mock, eligible, 0, resume, True, 'pages/image/')
+
+    def test_explicit_path_prefix_ignores_pending_broad_auto_resume_plan(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(auto_resume=True, resume_run='', path_prefix='pages/image/')
+        with patch.object(collector.retirement, 'pending_plan', side_effect=AssertionError('must not load')):
+            self.assertEqual(collector._load_resume_plan(Mock(), args, 'retired-assets'),
+                             ('retired-assets', None))
 
     def test_nested_graph_documents_require_fresh_exact_versions(self):
         from types import SimpleNamespace

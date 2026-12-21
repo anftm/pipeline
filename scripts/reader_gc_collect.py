@@ -56,6 +56,16 @@ SCHEDULED_DERIVATIVE = re.compile(
     r'|documents/(?:web/(?:html|htm|mht|mhtml)/[0-9a-f]{64}/(?:document\.html|document-manifest\.json)'
     r'|spreadsheet/(?:xls|xlsx|csv|ods)/[0-9a-f]{64}/(?:document\.html|worksheet-manifest\.json))'
 )
+PATH_PREFIX = re.compile(
+    r'[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*/'
+)
+
+
+def validate_path_prefix(value):
+    if (not isinstance(value, str) or len(value) > 256
+            or (value and not PATH_PREFIX.fullmatch(value))):
+        raise ValueError('path prefix must be a normalized relative directory ending in /')
+    return value
 
 
 def catalog_acknowledged(store, identity):
@@ -586,7 +596,10 @@ def _manual_retention(prior_state, reference_graph, report, catalog, grace_days,
     return state, eligible, snapshots, len(excluded)
 
 
-def _select_targets(reference_graph, eligible, limit, resume, reader_only):
+def _select_targets(reference_graph, eligible, limit, resume, reader_only, path_prefix=''):
+    validate_path_prefix(path_prefix)
+    if path_prefix:
+        eligible = {ref for ref in eligible if ref[1].startswith(path_prefix)}
     selected = sorted(eligible)[:limit] if limit else sorted(eligible)
     if not resume:
         return selected
@@ -597,6 +610,8 @@ def _select_targets(reference_graph, eligible, limit, resume, reader_only):
     if (resume.get('plan_sha256') != hashlib.sha256(encode(previous)).hexdigest()
             or resume.get('reader_only') != reader_only):
         raise ValueError('saved collection plan identity mismatch')
+    if path_prefix and any(not path.startswith(path_prefix) for _, path in previous):
+        raise ValueError('saved collection plan differs from requested path prefix')
     if any(ref[1] in reference_graph.files.get(ref[0], set()) and ref not in eligible for ref in previous):
         raise RuntimeError('a saved deletion target is no longer eligible')
     return previous
@@ -623,7 +638,7 @@ def _observe_scheduled_targets(inspect, selected, state, observations, workers):
 
 
 def _collection_result(store, report, selected, excluded, *, resume, apply, reader_only,
-                       scheduled, retirement_roots):
+                       scheduled, retirement_roots, path_prefix=''):
     sizes = getattr(store, 'object_sizes', {})
     target_sizes = {f'{bucket}:{path}': sizes.get((bucket, path)) for bucket, path in selected}
     if resume:
@@ -642,6 +657,8 @@ def _collection_result(store, report, selected, excluded, *, resume, apply, read
                 "scope": graph.SCHEDULED_SCOPE if scheduled else (
                     'retired-assets' if retirement_roots is not None else 'unreferenced'),
                 "complete": False}
+    if path_prefix:
+        result['path_prefix'] = path_prefix
     if resume:
         result['batches'] = [dict(entry) for entry in resume.get('batches', [])]
     return result
@@ -793,7 +810,7 @@ def _reject_bootstrap_report(report, reference_graph):
 def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, limit=0,
              batch_size=500, apply=False, checkpoint=None, reader_only=True,
              workers=1, resume=None, retirement_roots=None, chm_guard=None,
-             scheduled=False, target_modified=None):
+             scheduled=False, target_modified=None, path_prefix=''):
     _reject_bootstrap_report(report, reference_graph)
     if not report['graph_complete']:
         raise RuntimeError('reference graph is incomplete; no object deletion is authorized')
@@ -814,7 +831,7 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
     else:
         state, eligible, snapshots, excluded = _manual_retention(
             prior_state, reference_graph, report, catalog, grace_days, retirement_roots)
-    selected = _select_targets(reference_graph, eligible, limit, resume, reader_only)
+    selected = _select_targets(reference_graph, eligible, limit, resume, reader_only, path_prefix)
     if not 1 <= workers <= 8 or not 1 <= batch_size <= 1000:
         raise ValueError('invalid deletion worker or batch limit')
 
@@ -829,7 +846,8 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
         checked = _observe_scheduled_targets(inspect, selected, state, observations, workers)
         selected = list(checked)
     result = _collection_result(store, report, selected, excluded, resume=resume, apply=apply,
-                                reader_only=reader_only, scheduled=scheduled, retirement_roots=retirement_roots)
+                                reader_only=reader_only, scheduled=scheduled, retirement_roots=retirement_roots,
+                                path_prefix=path_prefix)
     if scheduled:
         result['observations'] = observations
         if not apply:
@@ -841,7 +859,8 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
 
 def _check_scheduled_cli(parser, args):
     if (args.grace_days != 1 or args.storage != 's3' or args.retired_assets_only
-            or args.retired_snapshots_only or args.auto_resume or args.resume_run):
+            or args.retired_snapshots_only or args.auto_resume or args.resume_run
+            or args.path_prefix):
         parser.error('scheduled collection requires --grace-days 1, S3 and no other scope or resume')
 
 
@@ -860,7 +879,12 @@ def _parse_collect_args():
     parser.add_argument('--retired-assets-only', action='store_true')
     parser.add_argument('--auto-resume', action='store_true')
     parser.add_argument('--scheduled-retired-assets', action='store_true')
+    parser.add_argument('--path-prefix', default='', help='Optional normalized directory prefix for a bounded plan')
     args = parser.parse_args()
+    try:
+        validate_path_prefix(args.path_prefix)
+    except ValueError as error:
+        parser.error(str(error))
     if (args.grace_days < 0 or args.limit < 0 or not 1 <= args.workers <= 8
             or args.resume_run and not re.fullmatch(r'[1-9][0-9]*', args.resume_run)):
         parser.error("grace and limit must be non-negative")
@@ -967,6 +991,10 @@ def _scan_collection_graph(store, fence, args, report, catalog, consumers, ident
 
 def _load_resume_plan(store, args, scope):
     resume = None
+    if args.path_prefix and not args.resume_run:
+        # An explicit directory prefix starts a fresh graph-verified plan instead
+        # of auto-resuming a broader saved plan. No delete authorization is inherited.
+        return scope, None
     if args.auto_resume and not args.resume_run:
         saved, resume = retirement.pending_plan(store)
         if saved:
@@ -1004,7 +1032,8 @@ def _collect_scanned_targets(store, fence, reference_graph, scanned, catalog, ar
         checkpoint=checkpoint if args.apply else None, reader_only=args.reader_only,
         workers=args.workers, resume=resume, scheduled=scheduled,
         target_modified=(lambda bucket, path: s3_target_modified(store, bucket, path)) if scheduled else None,
-        retirement_roots=retirement.targets(hints) if hints is not None else None)
+        retirement_roots=retirement.targets(hints) if hints is not None else None,
+        path_prefix=args.path_prefix)
 
 
 def main():

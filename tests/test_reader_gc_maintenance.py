@@ -88,6 +88,11 @@ class MaintenanceTests(unittest.TestCase):
               for scope, config in (('page-plan', plan), ('page-apply', json.dumps(apply)))
               for option in ({'limit': 1}, {'limit': -1}, {'limit': False},
                              {'isolated_callback': Mock()})),
+            *({'scope': scope, 'path_prefix': value}
+              for scope in ('retired-assets', 'unreferenced')
+              for value in ('../pages/', '/pages/', 'pages/image', 'pages//image/', [])),
+            *({'scope': scope, 'path_prefix': 'pages/image/', 'resume_run': config}
+              for scope, config in (('page-plan', plan), ('page-apply', json.dumps(apply)))),
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'journal.json'
@@ -164,6 +169,22 @@ class MaintenanceTests(unittest.TestCase):
                  patch.object(maintenance.time, 'sleep'), \
                  patch.object(reader_gc_chm_window, 'require_clear') as guard:
                 yield path, state
+
+    def test_path_prefix_is_forwarded_and_scheduled_rejects_it(self):
+        with self.collector_window() as (path, state):
+            maintenance.run(path, scope='retired-assets', path_prefix='pages/image/',
+                            preserve_queued_runs=True)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved['collector_inputs']['path_prefix'], 'pages/image/')
+            self.assertEqual(state['dispatches'][0]['inputs']['path_prefix'], 'pages/image/')
+            self.assertTrue(saved['restored'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'journal.json'
+            with patch.object(maintenance, 'recover') as recover:
+                with self.assertRaisesRegex(ValueError, 'scheduled collection'):
+                    maintenance.run(path, scope='retired-assets', path_prefix='pages/image/', scheduled=True)
+                recover.assert_not_called()
+                self.assertFalse(path.exists())
 
     def test_exact_scopes_forward_one_collector_and_restore(self):
         from scripts import reader_page_delete

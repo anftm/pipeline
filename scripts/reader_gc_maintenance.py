@@ -536,7 +536,7 @@ def _validate_page_apply(config, apply):
         raise ValueError('page-apply requires a positive plan run, SHA256, stopped writers and apply=true')
 
 
-def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
+def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, path_prefix=''):
     """Reject malformed exact requests before recovery or producer isolation."""
     if scope not in {'unreferenced', 'retired-assets', 'page-plan', 'page-apply'}:
         raise ValueError('invalid automatic collection scope')
@@ -545,7 +545,14 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
     if scope not in {'page-plan', 'page-apply'}:
         if resume_run:
             raise ValueError('resume_run is only supported for exact page scopes')
+        try:
+            from .reader_gc_collect import validate_path_prefix
+        except ImportError:
+            from reader_gc_collect import validate_path_prefix
+        validate_path_prefix(path_prefix)
         return apply
+    if path_prefix:
+        raise ValueError('path_prefix is only supported for collection scopes')
     if type(limit) is not int or limit != 0 or isolated_callback is not None:
         raise ValueError('exact page scopes require limit=0 and no isolated callback')
     config = _page_configuration(resume_run)
@@ -557,7 +564,7 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback):
 
 
 def _new_maintenance_state(*, scope, limit, apply, resume_run, scheduled, isolated_callback,
-                           require_callback_commit, suppress_resume_dispatch):
+                           require_callback_commit, suppress_resume_dispatch, path_prefix=''):
     state = {"version": 1, "kind": "reader-maintenance-journal", "repositories": {},
              "maintenance_id": uuid.uuid4().hex, "started_at": datetime.now(timezone.utc).isoformat()}
     if isolated_callback is None:
@@ -568,6 +575,8 @@ def _new_maintenance_state(*, scope, limit, apply, resume_run, scheduled, isolat
             inputs.update(scope=SCHEDULED_SCOPE, grace_days='1', auto_resume='false', storage='s3')
         elif scope in {'page-plan', 'page-apply'}:
             inputs.update(resume_run=resume_run, auto_resume='false')
+        if path_prefix:
+            inputs['path_prefix'] = path_prefix
         state['collector_inputs'] = inputs
     if durable_store() is not None:
         # New durable windows record their exact v1 scope before isolation.
@@ -759,23 +768,23 @@ def _finish_window(path, state, central, original_scope, *, callback_handed_off,
 
 def run(path, *, limit=0, apply=None, scope='unreferenced', resume_run='', isolated_callback=None,
         suppress_resume_dispatch=False, preserve_queued_runs=False, require_callback_commit=False,
-        allow_staged_handoff=False, scheduled=False):
+        allow_staged_handoff=False, scheduled=False, path_prefix=''):
     if apply is None:
         apply = not scheduled
     if scheduled:
         if (scope != 'unreferenced' or limit != 0 or resume_run or type(apply) is not bool
-                or isolated_callback is not None):
+                or isolated_callback is not None or path_prefix):
             raise ValueError('scheduled collection does not accept manual scope, limit, callback or resume overrides')
         scope = 'retired-assets'  # limit=0 means all eligible objects; delete requests remain batched.
     apply = validate_collection(scope, resume_run, limit=limit, apply=apply,
-                                isolated_callback=isolated_callback)
+                                isolated_callback=isolated_callback, path_prefix=path_prefix)
     central = load_config()['publisher_repository']
     recover(path)
     if path.exists() and not json.loads(path.read_text()).get('restored'):
         raise RuntimeError('unfinished maintenance journal requires restoration first')
     state, original_scope = _new_maintenance_state(scope=scope, limit=limit, apply=apply, resume_run=resume_run,
         scheduled=scheduled, isolated_callback=isolated_callback, require_callback_commit=require_callback_commit,
-        suppress_resume_dispatch=suppress_resume_dispatch)
+        suppress_resume_dispatch=suppress_resume_dispatch, path_prefix=path_prefix)
     journal(path, state)
     callback_handed_off = False
     try:
@@ -804,6 +813,7 @@ def _parse_arguments():
     parser.add_argument('--scope', choices=['unreferenced', 'retired-assets', 'page-plan', 'page-apply'],
                         default='unreferenced')
     parser.add_argument('--resume-run', default='', help='Exact JSON configuration for page-plan/page-apply')
+    parser.add_argument('--path-prefix', default='', help='Optional normalized directory prefix for a bounded plan')
     arguments = parser.parse_args()
     if arguments.limit < 0:
         parser.error("limit must be non-negative")
@@ -834,7 +844,7 @@ if __name__ == '__main__':
         apply = arguments.scheduled_apply if arguments.scheduled else not arguments.plan_only
         run(arguments.journal, limit=arguments.limit, apply=apply,
             scope=arguments.scope, resume_run=arguments.resume_run, preserve_queued_runs=True,
-            scheduled=arguments.scheduled)
+            scheduled=arguments.scheduled, path_prefix=arguments.path_prefix)
     else:
         restore(arguments.journal, expected_owner=arguments.expected_owner,
                 expected_maintenance_id=arguments.expected_maintenance_id)

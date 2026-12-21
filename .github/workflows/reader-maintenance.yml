@@ -32,6 +32,10 @@ on:
         description: Run the daily 24h scheduled retention policy now, exactly like the cron event
         type: boolean
         default: false
+      path_prefix:
+        description: Optional normalized directory prefix for a bounded retired-asset collection
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -84,6 +88,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SCHEDULED_APPLY_ENABLED: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
           SCHEDULED_POLICY: ${{ inputs.scheduled_policy || 'false' }}
+          PATH_PREFIX: ${{ inputs.path_prefix || '' }}
           READER_GC_AUTOMATION_ENABLED: ${{ vars.READER_GC_AUTOMATION_ENABLED }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || exit 1
@@ -119,6 +124,7 @@ jobs:
             exit 0
           fi
           args=(run --journal output/maintenance/journal.json --limit "$LIMIT" --scope "$SCOPE" --resume-run "$RESUME_RUN")
+          if [[ -n "${PATH_PREFIX:-}" ]]; then args+=(--path-prefix "$PATH_PREFIX"); fi
           if [[ "$PLAN_ONLY" == "true" ]]; then args+=(--plan-only); fi
           python -u scripts/reader_gc_maintenance.py "${args[@]}"
       - name: Recover recorded producer state after an interrupted orchestration

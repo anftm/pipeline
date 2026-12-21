@@ -17,6 +17,8 @@ class MaintenanceActivationTests(unittest.TestCase):
         self.assertEqual(inputs['scope']['default'], 'retired-assets')
         self.assertEqual(inputs['resume_run']['type'], 'string')
         self.assertEqual(inputs['resume_run']['default'], '')
+        self.assertEqual(inputs['path_prefix']['type'], 'string')
+        self.assertEqual(inputs['path_prefix']['default'], '')
         step = next(s for s in workflow['jobs']['maintain']['steps']
                     if s.get('name') == 'Pause producers, collect and restore')
         self.assertEqual(step['env']['RESUME_RUN'], "${{ inputs.resume_run || '' }}")
@@ -40,7 +42,17 @@ class MaintenanceActivationTests(unittest.TestCase):
                                 '--resume-run', config]
                     if plan_only == 'true':
                         expected.append('--plan-only')
-                    self.assertEqual(result.stdout.decode().split('\0')[:-1], expected)
+                    if scope == 'retired-assets' and plan_only == 'false':
+                        with self.subTest(path_prefix=True):
+                            prefixed = subprocess.run(['bash', '-eu', '-c',
+                                'python() { printf "%s\\0" "$@"; }\n' + step['run']],
+                                env={**os.environ, 'LIMIT': '0', 'SCOPE': scope, 'RESUME_RUN': config,
+                                     'PLAN_ONLY': plan_only, 'EVENT_NAME': 'workflow_dispatch',
+                                     'PATH_PREFIX': 'pages/image/'}, capture_output=True, check=True)
+                            self.assertEqual(prefixed.stdout.decode().split('\0')[:-1],
+                                             expected + ['--path-prefix', 'pages/image/'])
+                    else:
+                        self.assertEqual(result.stdout.decode().split('\0')[:-1], expected)
         collector = yaml.safe_load(Path('.github/workflows/reader-gc-collect.yml').read_text())
         self.assertEqual(collector['concurrency']['group'], 'reader-sidecar')
         self.assertIs(collector['concurrency']['cancel-in-progress'], False)
@@ -84,6 +96,15 @@ class MaintenanceActivationTests(unittest.TestCase):
                 expected.append('--apply')
             self.assertEqual(result.stdout.decode().split('\0')[:-1],
                              expected + ['--reader-only', '--scheduled-retired-assets'])
+            if apply == 'true' and enabled == 'true':
+                prefixed = subprocess.run(['bash', '-eu', '-c', 'python() { printf "%s\\0" "$@"; };\n' + step['run']],
+                    env={**os.environ, 'APPLY': apply, 'GRACE_DAYS': '1', 'LIMIT': '0', 'STORAGE': 's3',
+                         'SCOPE': 'scheduled-retired-assets', 'READER_ONLY': 'true', 'RESUME_RUN': '',
+                         'AUTO_RESUME': 'false', 'SCHEDULED_APPLY_ENABLED': enabled,
+                         'PATH_PREFIX': 'pages/image/'}, capture_output=True, check=True)
+                self.assertEqual(prefixed.stdout.decode().split('\0')[:-1],
+                                 expected + ['--reader-only', '--scheduled-retired-assets',
+                                             '--path-prefix', 'pages/image/'])
 
     def test_obsolete_reference_operation_requires_manual_write_selection(self):
         flow = yaml.safe_load(Path('.github/workflows/reader-maintenance.yml').read_text())
