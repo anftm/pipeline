@@ -76,8 +76,8 @@ jobs:
     timeout-minutes: 350
     env:
       READER_GC_CACHE: .cache/reader-gc/reads.sqlite3
-      READER_GC_S3_RATE: '6'
-      READER_S3_LIST_WORKERS: '4'
+      READER_GC_S3_RATE: '24'
+      READER_S3_LIST_WORKERS: '16'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

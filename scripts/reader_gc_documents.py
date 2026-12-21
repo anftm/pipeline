@@ -45,8 +45,8 @@ CONTROL_KEEP = {'reader-index/v3/current.json', 'reader-index/v3/automation.json
 class Store(S3BucketStore):
     """S3 batches remove exact keys; the existing Hub writer owns control JSON."""
     def __init__(self):
-        os.environ.setdefault('READER_GC_S3_RATE', '6')
-        os.environ.setdefault('READER_S3_LIST_WORKERS', '4')
+        os.environ.setdefault('READER_GC_S3_RATE', '24')
+        os.environ.setdefault('READER_S3_LIST_WORKERS', '16')
         super().__init__()
         self.writer = HubBucketStore()
 

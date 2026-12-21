@@ -67,7 +67,7 @@ class CacheTests(unittest.TestCase):
         store._remember_etag('b','p',{})
         self.assertNotIn(('b','p'),store.read_etags)
 
-    def test_exact_version_listing_shards_ebook_hashes_not_each_source(self):
+    def test_exact_version_listing_shards_ebook_hashes_by_nibble_not_each_source(self):
         store=S3BucketStore.__new__(S3BucketStore);store.list_workers=4
         store._location=Mock(return_value=('namespace','bucket'))
         paths={f'chapters/ebook/chm/{source}/aaaaaaaaaaaaaaaa/chapter-manifest.json' for source in
@@ -79,7 +79,22 @@ class CacheTests(unittest.TestCase):
                 return [{'Contents':[{'Key':path,'ETag':'"v"'} for path in paths if path.startswith(Prefix)]}]
         client=Mock();client.get_paginator.return_value=Paginator();store._client=Mock(return_value=client)
         self.assertEqual(set(store.list_exact_versions('bucket',paths)),paths)
-        self.assertEqual(set(prefixes),{'chapters/ebook/chm/01','chapters/ebook/chm/1f','chapters/ebook/chm/ff'})
+        self.assertEqual(set(prefixes),{'chapters/ebook/chm/0','chapters/ebook/chm/1','chapters/ebook/chm/f'})
+
+    def test_exact_version_listing_merges_sibling_prefixes_before_scanning_bucket(self):
+        store=S3BucketStore.__new__(S3BucketStore);store.list_workers=4
+        store._location=Mock(return_value=('namespace','bucket'))
+        paths={f'chapters/ebook/chm/{source}/aaaaaaaaaaaaaaaa/chapter-manifest.json'
+               for source in ('01'+'a'*62,'1f'+'c'*62,'ff'+'d'*62)}
+        prefixes=[]
+        class Paginator:
+            def paginate(self, Bucket, Prefix):
+                prefixes.append(Prefix)
+                return [{'Contents':[{'Key':path,'ETag':'"v"'} for path in paths if path.startswith(Prefix)]}]
+        client=Mock();client.get_paginator.return_value=Paginator();store._client=Mock(return_value=client)
+        self.assertEqual(set(store.list_exact_versions('bucket',paths,max_prefixes=2)),paths)
+        self.assertIn('chapters/ebook/chm/',prefixes)
+        self.assertNotIn('',prefixes)
 
     def test_exact_version_listing_does_not_combine_pages_across_retries(self):
         from botocore.exceptions import EndpointConnectionError

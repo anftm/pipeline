@@ -323,11 +323,12 @@ def _validate_exact_prefix_limit(max_prefixes):
 def _exact_version_prefix(path):
     parts = path.split('/')
     # Large content-addressed ebook trees contain many chapter files
-    # between manifests. One prefix per two source-hash digits skips
-    # unrelated format namespaces while keeping requests bounded.
+    # between manifests. One prefix per source-hash nibble keeps enough
+    # independent shards for parallel verification without exceeding the
+    # bounded prefix budget across all formats.
     if (len(parts) >= 5 and parts[0:2] == ['chapters', 'ebook']
             and re.fullmatch(r'[0-9a-f]{64}', parts[3])):
-        return '/'.join(parts[:3]) + '/' + parts[3][:2]
+        return '/'.join(parts[:3]) + '/' + parts[3][:1]
     if len(parts) >= 4 and parts[0] == 'objects' and re.fullmatch(r'[0-9a-f]{2}', parts[1]):
         return '/'.join(parts[:2]) + '/'
     if len(parts) == 2:
@@ -557,8 +558,16 @@ class S3BucketStore:
         for path in paths:
             groups.setdefault(_exact_version_prefix(path), set()).add(path)
         prefixes = sorted(groups.items())
-        if len(prefixes) > max_prefixes:
-            prefixes = [(os.path.commonprefix(sorted(paths)), paths)]
+        while len(prefixes) > max_prefixes:
+            merged = {}
+            for prefix, selected in prefixes:
+                trimmed = prefix.rstrip('/')
+                parent = trimmed.rsplit('/', 1)[0] + '/' if '/' in trimmed else ''
+                merged.setdefault(parent, set()).update(selected)
+            if len(merged) >= len(prefixes):
+                prefixes = [(os.path.commonprefix(sorted(paths)), paths)]
+                break
+            prefixes = sorted(merged.items())
 
         def one(item):
             prefix, selected = item
