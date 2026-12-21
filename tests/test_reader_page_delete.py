@@ -355,7 +355,7 @@ class DeleteTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / '.github/workflows'
         workflow = yaml.load((root / 'reader-gc-collect.yml').read_text(), Loader=yaml.BaseLoader)
         inputs = workflow['on']['workflow_dispatch']['inputs']
-        self.assertEqual(len(inputs), 10)
+        self.assertEqual(len(inputs), 11)
         self.assertIn('page-plan', inputs['scope']['options'])
         self.assertIn('page-apply', inputs['scope']['options'])
         self.assertEqual(workflow['concurrency']['group'], 'reader-sidecar')
