@@ -482,9 +482,11 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
     if (len(current_raw) != current_snapshot["bytes"]
             or hashlib.sha256(current_raw).hexdigest() != current_snapshot["sha256"]):
         raise ValueError("current snapshot checksum mismatch")
+    selected = sorted((ASSETS, path) for path in present)
     result = {"scope": "retired-catalog-snapshots", "planned_objects": len(present),
               "confirmed_deleted_objects": 0, "confirmed_deleted_bytes": 0,
-              "deleted_bytes_complete": True, "applied": apply, "batches": [], 'complete': False}
+              "deleted_bytes_complete": True, "applied": apply, "batches": [], 'complete': False,
+              "plan_sha256": hashlib.sha256(encode(selected)).hexdigest()}
     if not apply or not present:
         result['complete'] = bool(apply)
         return result

@@ -597,9 +597,14 @@ class ReaderGcCollectTests(unittest.TestCase):
                    'generations': {live: {'snapshot': live_snapshot}}, 'retired_generations': {
                        old: {'snapshot': old_snapshot, 'replacement_acks': {'hf': True, 'pages': True}}}}
         store.put(ASSETS, collector.CATALOG, catalog)
-        result = collector.collect_retired_snapshots(store, Mock(), catalog, apply=True)
+        checkpoints = []
+        result = collector.collect_retired_snapshots(store, Mock(), catalog, apply=True,
+            checkpoint=lambda report: checkpoints.append(json.loads(collector.encode(report))))
         self.assertEqual(result['confirmed_deleted_objects'], 1)
         self.assertEqual(result['confirmed_deleted_bytes'], len(old_raw))
+        self.assertEqual(result['plan_sha256'],
+            hashlib.sha256(collector.encode(sorted([(ASSETS, old_v3)]))).hexdigest())
+        self.assertTrue(all('plan_sha256' in entry for entry in checkpoints))
         self.assertNotIn(old_v3, store.objects[ASSETS])
         self.assertIn(live_v3, store.objects[ASSETS])
         self.assertIn(live_path, store.objects[ASSETS])
