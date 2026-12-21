@@ -43,5 +43,5 @@ jobs:
         with:
           name: bha-readonly-build-plan
           path: output/bha/build-plan.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

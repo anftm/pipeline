@@ -49,5 +49,5 @@ jobs:
         with:
           name: bha-snapshot-readonly-inspection
           path: output/bha/snapshot-inspection.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

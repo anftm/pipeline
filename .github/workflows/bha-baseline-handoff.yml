@@ -100,5 +100,5 @@ jobs:
           path: |
             output/bha-baseline/
             ${{ runner.temp }}/bha-baseline-publication/
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

@@ -260,7 +260,7 @@ class RollbackRetirementTests(unittest.TestCase):
         promotion_path = self.old_promotion
         original = self.store.read_bytes(ASSETS, promotion_path)
         promotion = json.loads(original)
-        promotion["created_at"] = "2026-12-10T00:00:00+00:00"
+        promotion["created_at"] = "2026-12-20T12:00:00+00:00"
         self.store.put(promotion_path, promotion)
         with self.assertRaisesRegex(ValueError, "retention"):
             retirement.retire_rollback_roots(self.store, self.options, now=NOW)

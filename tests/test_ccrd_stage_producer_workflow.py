@@ -85,7 +85,7 @@ class StageProducerWorkflowTests(unittest.TestCase):
         self.assertEqual(upload['with'], {
             'name': ARTIFACT_NAME,
             'path': '${{ runner.temp }}/ccrd-stage/bundle/',
-            'retention-days': '30',
+            'retention-days': '1',
             'if-no-files-found': 'error',
         })
         publish = next(step for step in self.steps if 'scripts/ccrd_release_driver.py' in step.get('run', ''))
@@ -105,7 +105,7 @@ class StageProducerWorkflowTests(unittest.TestCase):
         self.assertEqual(report['with'], {
             'name': 'ccrd-four-source-stage-report',
             'path': '${{ runner.temp }}/ccrd-stage-report.json\n${{ runner.temp }}/ccrd-four-source-check.json\n',
-            'retention-days': '30',
+            'retention-days': '1',
             'if-no-files-found': 'error',
         })
 

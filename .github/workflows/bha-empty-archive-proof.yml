@@ -33,4 +33,4 @@ jobs:
           name: bha-empty-archive-proof
           path: output/bha-empty-archive-proof.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

@@ -48,4 +48,4 @@ jobs:
             output/epub-shadow/report.json
             output/epub-shadow/staging-preview.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

@@ -193,7 +193,7 @@ class AbandonedRetirementTests(unittest.TestCase):
         original = self.store.read_bytes(ASSETS, self.old_promotion_path)
         cases = [
             ({"acks": ACKED}, "dual acknowledgments"),
-            ({"created_at": "2026-12-10T00:00:00+00:00"}, "retention"),
+            ({"created_at": "2026-12-20T12:00:00+00:00"}, "retention"),
             ({"created_at": "2026-12-20T19:00:00+00:00"}, "timestamp"),
             ({"created_at": "2026-11-01T00:00:00"}, "timestamp"),
             ({"retention_days": -1}, "retention"),

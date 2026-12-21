@@ -90,7 +90,7 @@ def apply(store, api, plan):
     history_path = f"reader-index/v3/promotions/{plan['pointer']['generation']}.json"
     history = {'version': 1, 'kind': 'reader-reading-promotion', 'generation': plan['pointer']['generation'],
                'parent_generation': plan['old_pointer']['generation'], 'resources': [plan['pointer']['catalog']],
-               'acks': {'hf': False, 'pages': False}, 'retention_days': 30,
+               'acks': {'hf': False, 'pages': False}, 'retention_days': 1,
                'created_at': publication.reader_lifecycle.now_iso()}
     # A prior attempt may have staged this history before its pointer write.
     # It can only be reused while every target object still has this identity.

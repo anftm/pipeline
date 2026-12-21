@@ -45,4 +45,4 @@ jobs:
           name: proofreading-delivery-result
           path: output/proofread-delivery.json
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 1

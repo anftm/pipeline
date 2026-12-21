@@ -81,5 +81,5 @@ jobs:
         with:
           name: bha-parsed-candidate
           path: output/bha-candidate/
-          retention-days: 7
+          retention-days: 1
           if-no-files-found: warn

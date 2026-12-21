@@ -931,7 +931,7 @@ def _plan_replacement_receipts(overrides, receipt, old_generation, history, curr
                                parent_generation, base_generation):
     new_history = {'version': 1, 'kind': 'reader-reading-promotion', 'generation': new_pointer['generation'],
                    'parent_generation': parent_generation, 'resources': [new_pointer['catalog']],
-                   'acks': {'hf': True, 'pages': True}, 'retention_days': 30,
+                   'acks': {'hf': True, 'pages': True}, 'retention_days': 1,
                    'created_at': publication.reader_lifecycle.now_iso()}
     overrides[f"reader-index/v3/promotions/{new_pointer['generation']}.json"] = publication.encode(new_history)
     adapted_receipt = copy.deepcopy(receipt)

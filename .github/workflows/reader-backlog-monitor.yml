@@ -85,7 +85,7 @@ jobs:
           name: reader-threshold-local-builds
           path: output/reader-shadow/*/report.json
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 1
       - name: Preserve diagnostic evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -93,4 +93,4 @@ jobs:
           name: reader-format-backlog
           path: output/reader-backlog/*.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

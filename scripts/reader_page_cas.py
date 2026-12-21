@@ -73,7 +73,7 @@ def _validate_promotion(raw, promotion, json):
         return (value.get('version') == 1 and value.get('kind') == 'reader-reading-promotion'
                 and value.get('generation') == promotion.group(1)
                 and value.get('acks') == {'hf': False, 'pages': False}
-                and type(value.get('retention_days')) is int and value['retention_days'] >= 30)
+                and type(value.get('retention_days')) is int and value['retention_days'] >= 1)
     except (AttributeError, TypeError, ValueError):
         return False
 

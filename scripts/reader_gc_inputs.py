@@ -45,7 +45,7 @@ PAGE = re.compile(r"page-[0-9]{6}\.png")
 # deleting immediately forces a full re-render for any book we still need to
 # touch. The journal records released_at; older entries without it are treated
 # as long released.
-KEEP_DAYS = 30
+KEEP_DAYS = 1
 
 
 def _read_ccrd_pin(store, path, expected):

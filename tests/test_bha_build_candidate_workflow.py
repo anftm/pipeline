@@ -44,6 +44,6 @@ class CandidateWorkflowTests(unittest.TestCase):
         self.assertIn("r.get('head_sha')!=os.environ['GITHUB_SHA']",commands)
         self.assertIn(".github/workflows/bha-build-plan.yml",commands)
         artifact=next(s for s in steps if s.get('uses')=='actions/upload-artifact@v7')
-        self.assertEqual(artifact['if'],'always()');self.assertEqual(artifact['with']['retention-days'],7)
+        self.assertEqual(artifact['if'],'always()');self.assertEqual(artifact['with']['retention-days'],1)
         build=next(s for s in steps if s.get('name')=='Build local candidate without publishing')
         self.assertNotIn('${{',build['run'])

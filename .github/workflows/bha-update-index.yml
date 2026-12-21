@@ -43,5 +43,5 @@ jobs:
         with:
           name: bha-parsed-report
           path: output/bha/parsed-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

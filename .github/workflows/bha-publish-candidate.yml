@@ -81,5 +81,5 @@ jobs:
         with:
           name: bha-parsed-publication
           path: output/bha-publication/
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

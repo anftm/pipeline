@@ -14,6 +14,9 @@ except ImportError:
     import publish_reader_v3 as publication
 
 STATE = "reader-index/v3/retirement.json"
+# Promotion records are immutable historical evidence. Legacy records may carry
+# a longer recorded value, but the effective retention window is capped here.
+RETENTION_DAYS = 1
 
 
 def _load_state(store):
@@ -50,7 +53,10 @@ def _retire_promotions(store, pointer, retired, now):
         if record.get("kind") != "reader-reading-promotion" or record.get("acks") != {"hf": True, "pages": True}:
             continue
         created = datetime.fromisoformat(record["created_at"].replace("Z", "+00:00"))
-        if created.tzinfo is None or now - created < timedelta(days=record.get("retention_days", 30)):
+        days = record.get("retention_days", RETENTION_DAYS)
+        if created.tzinfo is None or type(days) is not int or days < 0:
+            continue
+        if now - created < timedelta(days=min(days, RETENTION_DAYS)):
             continue
         generation = record["generation"]
         catalog_path = f"reader-index/v3/generations/{generation}/catalog.json"
@@ -211,7 +217,7 @@ def _promotion(store, generation, ref, now):
         created = datetime.fromisoformat(str(value["created_at"]).replace("Z", "+00:00"))
     except (KeyError, ValueError) as error:
         raise ValueError("invalid rollback generation timestamp") from error
-    if created.tzinfo is None or now - created < timedelta(days=days):
+    if created.tzinfo is None or now - created < timedelta(days=min(days, RETENTION_DAYS)):
         raise ValueError("rollback generation retention has not elapsed")
     return path
 
@@ -422,7 +428,7 @@ def _abandoned_promotion(store, generation, now):
         raise ValueError("invalid abandoned generation acknowledgments")
     if acks == ACKED:
         raise ValueError("abandoned generation already has dual acknowledgments")
-    days = value.get("retention_days", 30)
+    days = value.get("retention_days", RETENTION_DAYS)
     if type(days) is not int or days < 0:
         raise ValueError("invalid abandoned generation retention")
     try:
@@ -431,7 +437,7 @@ def _abandoned_promotion(store, generation, now):
         raise ValueError("invalid abandoned generation timestamp") from error
     if created.tzinfo is None or created > now:
         raise ValueError("invalid abandoned generation timestamp")
-    if now - created < timedelta(days=days):
+    if now - created < timedelta(days=min(days, RETENTION_DAYS)):
         raise ValueError("abandoned generation retention has not elapsed")
     catalog = publication.validate_catalog(publication.read_index(store, ref))
     if catalog.get("generation") != generation:

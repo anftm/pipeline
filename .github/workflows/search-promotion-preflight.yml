@@ -53,5 +53,5 @@ jobs:
         with:
           name: search-promotion-preflight
           path: output/search/promotion-preflight.json
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error

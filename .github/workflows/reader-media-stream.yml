@@ -93,7 +93,7 @@ jobs:
         with:
           name: reader-media-codecs
           path: output/media-codecs.json
-          retention-days: 14
+          retention-days: 1
 
   plan:
     runs-on: ubuntu-24.04

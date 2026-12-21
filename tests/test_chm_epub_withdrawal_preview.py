@@ -183,7 +183,7 @@ class ChmWithdrawalPreviewTests(unittest.TestCase):
                                'acks': {'hf': True, 'pages': True}}).encode()
         objects = {
             f'reader-index/v3/promotions/{current}.json': promotion(current, '2026-10-30T00:00:00+00:00'),
-            f'reader-index/v3/promotions/{old}.json': promotion(old, '2026-10-25T17:54:07+00:00'),
+            f'reader-index/v3/promotions/{old}.json': promotion(old, '2026-10-29T12:00:00+00:00'),
         }
         class Store:
             def read_bytes(self, bucket, path):

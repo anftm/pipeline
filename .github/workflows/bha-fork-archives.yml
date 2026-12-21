@@ -38,5 +38,5 @@ jobs:
         with:
           name: bha-fork-report
           path: output/bha/fork-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

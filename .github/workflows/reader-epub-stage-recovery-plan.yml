@@ -47,4 +47,4 @@ jobs:
           name: reader-epub-stage-recovery-plan
           path: output/epub-stage-recovery.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1

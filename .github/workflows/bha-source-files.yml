@@ -41,5 +41,5 @@ jobs:
         with:
           name: bha-source-mirror-report
           path: output/bha/source-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

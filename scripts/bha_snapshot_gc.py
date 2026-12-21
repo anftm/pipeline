@@ -18,7 +18,7 @@ from .reader_bucket_store import S3BucketStore
 BUCKET='vomebook/bha-data'
 GEN=re.compile(r'bha-([0-9]{10})-[0-9a-f]{8}\Z')
 ROOT='gc/snapshots/'
-RETENTION=30*86400
+RETENTION=86400
 MARK_DELAY=86400
 MAX_OBJECTS=1000
 MAX_BYTES=40*1024**3

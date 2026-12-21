@@ -51,7 +51,7 @@ jobs:
         with:
           name: managed-web-profile-plan
           path: output/web-profile/
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
   convert-profile:
     needs: profile-plan
@@ -85,7 +85,7 @@ jobs:
         with:
           name: managed-web-profile-${{ matrix.shard }}
           path: output/managed-web/
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
   profile-summary:
     needs: [profile-plan, convert-profile]
@@ -109,7 +109,7 @@ jobs:
         with:
           name: managed-web-profile-summary
           path: output/web-summary.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error
   convert:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.all_outdated && github.repository == 'anftm/pipeline' && github.ref == 'refs/heads/main' }}
@@ -154,5 +154,5 @@ jobs:
           path: |
             output/request.json
             output/managed-web/
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error

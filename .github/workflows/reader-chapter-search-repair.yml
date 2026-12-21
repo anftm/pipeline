@@ -70,4 +70,4 @@ jobs:
             output/search-repair/selection.json
             output/search-repair/report.json
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 1

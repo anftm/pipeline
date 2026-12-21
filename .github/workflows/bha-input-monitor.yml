@@ -37,5 +37,5 @@ jobs:
         with:
           name: bha-input-readonly-report
           path: output/bha/input-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

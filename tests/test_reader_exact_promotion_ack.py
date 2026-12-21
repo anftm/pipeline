@@ -153,7 +153,7 @@ class ExactAck(unittest.TestCase):
         self.assertFalse(self.obj.puts)
 
     def test_pinned_but_invalid_history(self):
-        for changes in ({'parent_generation': 'd'*64}, {'resources': []}, {'retention_days': 29},
+        for changes in ({'parent_generation': 'd'*64}, {'resources': []}, {'retention_days': 0},
                         {'created_at': 'not UTC time'}, {'acks': dict.fromkeys(ack.URL, True)},
                         {'acks': {'pages': 0, 'hf': 0}}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

@@ -137,7 +137,7 @@ jobs:
         with:
           name: bha-fork-safe-plan
           path: output/bha/plan.json
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
       - name: Preserve synchronization result
         if: ${{ inputs.apply }}
@@ -145,5 +145,5 @@ jobs:
         with:
           name: bha-fork-safe-result
           path: output/bha/result.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

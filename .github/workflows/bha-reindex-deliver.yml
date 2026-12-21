@@ -129,7 +129,7 @@ jobs:
         with:
           name: bha-reindex-plan
           path: output/bha/plan.json
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: warn
       - name: Preserve operation and acceptance evidence
         if: always()
@@ -137,5 +137,5 @@ jobs:
         with:
           name: bha-reindex-delivery-result
           path: output/bha/*.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

@@ -62,7 +62,7 @@ jobs:
           path: output/export/epub-converted/
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
       - name: Preserve failure receipts
         if: ${{ always() && hashFiles('output/epub-batches/results.json') != '' }}
         uses: actions/upload-artifact@v7
@@ -73,4 +73,4 @@ jobs:
             output/epub-batches/plans.json
             output/epub-batches/*-failure.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

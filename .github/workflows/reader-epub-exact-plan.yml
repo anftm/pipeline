@@ -46,4 +46,4 @@ jobs:
           name: reader-epub-exact-plan
           path: output/epub-exact-plan.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

@@ -91,4 +91,4 @@ jobs:
           name: search-bucket-gc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/search-bucket-gc.json
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1

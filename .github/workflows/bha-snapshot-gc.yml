@@ -42,5 +42,5 @@ jobs:
         with:
           name: bha-snapshot-gc
           path: output/bha-snapshot-gc.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

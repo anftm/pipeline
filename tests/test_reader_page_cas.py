@@ -113,7 +113,7 @@ class PageCASTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'content addressed'):
             self.store.immutable_put(ASSETS, path.replace(identity, 'a' * 64), raw)
         promotion = {'version': 1, 'kind': 'reader-reading-promotion', 'generation': identity,
-                     'acks': {'hf': False, 'pages': False}, 'retention_days': 30}
+                     'acks': {'hf': False, 'pages': False}, 'retention_days': 1}
         p_raw = json.dumps(promotion).encode()
         p_path = f'reader-index/v3/promotions/{identity}.json'
         self.client.get_object.return_value = {'Body': io.BytesIO(p_raw), 'ContentLength': len(p_raw), 'ETag': '"p"'}

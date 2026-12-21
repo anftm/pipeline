@@ -64,7 +64,7 @@ jobs:
           path: output/export/reader-converted/
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
       - name: Preserve failure receipts
         if: ${{ always() && hashFiles('output/unmapped/results.json') != '' }}
         uses: actions/upload-artifact@v7
@@ -74,4 +74,4 @@ jobs:
             output/unmapped/plan.json
             output/unmapped/results.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

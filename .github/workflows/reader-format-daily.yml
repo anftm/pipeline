@@ -229,7 +229,7 @@ jobs:
           name: reader-format-daily-${{ github.run_id }}
           path: output/format-daily/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1
       - name: Queue verified continuation after publishing its evidence
         if: steps.convert.outputs.status == 'continuation_required'
         env:
@@ -246,4 +246,4 @@ jobs:
           name: reader-format-continuation-${{ github.run_id }}
           path: output/format-continuation-*.json
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1

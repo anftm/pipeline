@@ -434,7 +434,7 @@ class ReferenceGraph:
                 except ValueError:
                     self.blockers.add('invalid retired OCR input release time')
                     continue
-                if datetime.now(timezone.utc) - released < timedelta(days=30):
+                if datetime.now(timezone.utc) - released < timedelta(days=1):
                     continue
             self.retired_input_roots.add(root)
 

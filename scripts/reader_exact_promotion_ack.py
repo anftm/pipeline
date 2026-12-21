@@ -135,7 +135,7 @@ def run(pins, *, hub, s3, http, apply=False, guard=writer_guard):
     require((parent is None or v3.text.sha(parent) != gen) and h['parent_generation'] == parent
             and type(h['version']) is int and h['version'] == 1 and h['kind'] == 'reader-reading-promotion'
             and h['generation'] == gen and v3.encode(h['resources']) == v3.encode([ref])
-            and type(h['retention_days']) is int and h['retention_days'] >= 30, 'promotion history identity differs')
+            and type(h['retention_days']) is int and h['retention_days'] >= 1, 'promotion history identity differs')
     created = timestamp(h['created_at'])
     acks = h['acks']
     require(isinstance(acks, dict) and acks.keys() == URL.keys() and all(type(v) is bool for v in acks.values()),

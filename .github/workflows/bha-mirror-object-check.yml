@@ -56,5 +56,5 @@ jobs:
         with:
           name: bha-mirror-object-report
           path: output/bha/mirror-object-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

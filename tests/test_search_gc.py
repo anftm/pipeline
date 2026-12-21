@@ -114,11 +114,11 @@ class MemoryStore:
 class SearchGCTests(unittest.TestCase):
     def setUp(self):
         self.s = MemoryStore()
-        self.old = self.s.generation('old', 30 * gc.DAY, shared=(b'shared',))
-        self.previous = self.s.generation('previous', 20 * gc.DAY)
-        self.current = self.s.generation('current', 19 * gc.DAY, shared=(b'shared',))
-        self.staged = self.s.generation('staged', 10 * gc.DAY)
-        self.newest = self.s.generation('newest', 9 * gc.DAY)
+        self.old = self.s.generation('old', 5 * gc.DAY, shared=(b'shared',))
+        self.previous = self.s.generation('previous', 4 * gc.DAY)
+        self.current = self.s.generation('current', 3 * gc.DAY, shared=(b'shared',))
+        self.staged = self.s.generation('staged', 2 * gc.DAY)
+        self.newest = self.s.generation('newest', 36 * 3600)
         self.journal = self.s.publish(self.current, self.previous)
 
     def mark(self, run='100'):
@@ -129,9 +129,9 @@ class SearchGCTests(unittest.TestCase):
         return gc.sweep(self.s, plan_key=key, run_id=run, now=self.s.now, known_writers_coordinated=True)
 
     def test_retention_current_previous_newest_two_and_young(self):
-        young = self.s.generation('young', gc.DAY)
-        young2 = self.s.generation('young2', 2 * gc.DAY)
-        young3 = self.s.generation('young3', 3 * gc.DAY)
+        young = self.s.generation('young', gc.DAY / 6)
+        young2 = self.s.generation('young2', gc.DAY / 3)
+        young3 = self.s.generation('young3', gc.DAY / 2)
         value = gc.plan(self.s, run_id='100', now=NOW)
         self.assertEqual(set(value['manifests']), {self.old, self.staged})
         self.assertTrue({self.current, self.previous, young, young2, young3}.isdisjoint(value['manifests']))
@@ -301,12 +301,12 @@ class SearchGCTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gc.validate_plan(tampered)
 
-    def test_exact_seven_days_and_tied_newest(self):
-        self.s.meta[self.old]['mtime'] = NOW - 7 * gc.DAY
+    def test_exact_one_day_and_tied_newest(self):
+        self.s.meta[self.old]['mtime'] = NOW - gc.DAY
         # Other unprotected generations can now be retired, but old is newest.
         self.assertNotIn(self.old, gc.plan(self.s, run_id='100', now=NOW)['manifests'])
-        self.s.generation('fresh1', gc.DAY)
-        self.s.generation('fresh2', gc.DAY)
+        self.s.generation('fresh1', 0)
+        self.s.generation('fresh2', 0)
         self.assertIn(self.old, gc.graph(self.s, NOW)['manifests'])
         self.assertIn(self.old, gc.graph(self.s, NOW)['protected'])
         self.assertIn(self.old, gc.graph(self.s, NOW + 0.999)['protected'])
@@ -410,7 +410,7 @@ class SearchGCTests(unittest.TestCase):
     def test_orphan_retention_and_mark_selection_include_precision_margin(self):
         raw = b'boundary-orphan'
         key = object_key(hashlib.sha256(raw).hexdigest())
-        self.s.put(key, raw, 7 * gc.DAY)
+        self.s.put(key, raw, gc.DAY)
         for now in (NOW, NOW + 0.999):
             self.assertNotIn(key, gc.plan(self.s, run_id='100', now=now)['objects'])
         value = gc.plan(self.s, run_id='100', now=NOW + 1)
@@ -438,7 +438,7 @@ class SearchGCTests(unittest.TestCase):
         self.assertIn('current-previous', retained[previous])
         self.assertIn('current-desired', retained[current])
         self.assertIn('newest-at-least-two-including-ties', retained[current])
-        self.assertIn('age-less-than-seven-days-plus-one-second-margin', retained[newest])
+        self.assertIn('age-less-than-one-day-plus-one-second-margin', retained[newest])
         self.assertEqual(result['plan']['objects'], {})
 
     def test_orphan_unknown_partial_next_run_absent_and_recreated_identity(self):

@@ -76,5 +76,5 @@ jobs:
         with:
           name: reader-gc-report
           path: output/gc/reader-gc-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

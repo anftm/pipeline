@@ -48,4 +48,4 @@ jobs:
           name: reader-epub-stage-inspection
           path: output/epub-stage-inspection.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1

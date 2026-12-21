@@ -47,5 +47,5 @@ jobs:
         with:
           name: proofreading-upstream-result
           path: output/proofreading-upstream.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

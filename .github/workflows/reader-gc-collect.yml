@@ -170,7 +170,7 @@ jobs:
         with:
           name: page-exact-plan
           path: output/gc/page-plan/plan.json
-          retention-days: 2
+          retention-days: 1
           if-no-files-found: warn
       - uses: actions/cache/save@v4
         if: always()
@@ -182,5 +182,5 @@ jobs:
         with:
           name: reader-gc-collection
           path: output/gc/*
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

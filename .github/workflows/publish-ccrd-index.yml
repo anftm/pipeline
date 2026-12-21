@@ -63,7 +63,7 @@ jobs:
         with:
           name: ccrd-staged-candidate
           path: ${{ runner.temp }}/ccrd-stage/bundle/
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error
       - name: Publish verified staged update when automation is enabled
         if: steps.stage.outputs.status == 'staged' && vars.CCRD_AUTOMATION_ENABLED == 'true'
@@ -85,5 +85,5 @@ jobs:
           path: |
             ${{ runner.temp }}/ccrd-stage-report.json
             ${{ runner.temp }}/ccrd-four-source-check.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

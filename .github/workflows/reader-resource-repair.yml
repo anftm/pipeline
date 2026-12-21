@@ -70,5 +70,5 @@ jobs:
         with:
           name: reader-resource-repair
           path: output/repair/*.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

@@ -34,5 +34,5 @@ jobs:
         with:
           name: bha-index-readonly-plan
           path: output/bha/index-plan.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

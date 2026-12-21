@@ -66,5 +66,5 @@ jobs:
         with:
           name: bha-upstream-auto
           path: ${{ runner.temp }}/bha-upstream-auto/
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

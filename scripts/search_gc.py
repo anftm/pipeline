@@ -34,7 +34,7 @@ except ImportError:
 DAY = 86400
 # S3 metadata uses HTTP whole-second precision. Waiting one extra second
 # covers the discarded fraction for payload retention and the mark grace period.
-RETENTION = 7 * DAY + 1
+RETENTION = DAY + 1
 MARK_DELAY = DAY + 1
 MAX_MANIFESTS = 2
 MAX_OBJECTS = 100
@@ -198,7 +198,7 @@ def _retained_manifests(pointer, consumer_generations, manifests, now):
         if entry['meta']['mtime'] >= cutoff:
             retained.setdefault(key, []).append('newest-at-least-two-including-ties')
         if now - entry['meta']['mtime'] < RETENTION:
-            retained.setdefault(key, []).append('age-less-than-seven-days-plus-one-second-margin')
+            retained.setdefault(key, []).append('age-less-than-one-day-plus-one-second-margin')
     return retained
 
 

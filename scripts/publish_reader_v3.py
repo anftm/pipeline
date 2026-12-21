@@ -440,7 +440,7 @@ def _preserve_catalog_routes(store, prior_catalog, catalog, restored_source):
 def _record_promotion(store, generation, parent, catalog_ref):
     history = {"version": 1, "kind": "reader-reading-promotion", "generation": generation,
                "parent_generation": parent, "resources": [catalog_ref],
-               "acks": {"hf": False, "pages": False}, "retention_days": 30,
+               "acks": {"hf": False, "pages": False}, "retention_days": 1,
                "created_at": reader_lifecycle.now_iso()}
     history_path = f"reader-index/v3/promotions/{generation}.json"
     try:

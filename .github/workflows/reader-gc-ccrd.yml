@@ -92,5 +92,5 @@ jobs:
         with:
           name: ccrd-ocr-gc
           path: output/gc/*.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

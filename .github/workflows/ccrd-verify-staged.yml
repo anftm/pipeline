@@ -74,5 +74,5 @@ jobs:
         with:
           name: ccrd-staged-readonly-report
           path: ${{ runner.temp }}/ccrd-stage-readonly-report.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

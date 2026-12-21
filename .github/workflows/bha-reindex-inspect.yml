@@ -35,5 +35,5 @@ jobs:
         with:
           name: bha-index-journal-readonly-inspection
           path: output/bha/index-journal-inspection.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error

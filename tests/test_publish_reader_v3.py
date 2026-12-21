@@ -342,7 +342,7 @@ class CatalogPromotionTests(unittest.TestCase):
         now = "2026-01-02T00:00:00Z"
         history = {"version": 1, "kind": "reader-reading-promotion", "generation": generation,
                    "parent_generation": previous["generation"], "resources": [ref],
-                   "acks": {"hf": False, "pages": False}, "retention_days": 30, "created_at": now}
+                   "acks": {"hf": False, "pages": False}, "retention_days": 1, "created_at": now}
         trace = Mock()
         trace.read.side_effect = store.read_bytes
         trace.put.side_effect = store.put_bytes

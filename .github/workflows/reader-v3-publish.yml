@@ -663,7 +663,7 @@ jobs:
           path: |
             output/v3/web-profile-review.zip
             output/v3/web-profile-replay.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v7
         if: always()
@@ -674,5 +674,5 @@ jobs:
             output/v3/managed-review.zip
             output/mht-s3-preflight.json
             output/office-s3-preflight.json
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: warn

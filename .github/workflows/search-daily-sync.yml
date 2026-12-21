@@ -158,7 +158,7 @@ jobs:
           name: search-daily-candidate-handoff
           path: ${{ runner.temp }}/search-daily-candidate-handoff.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - name: Fail closed when publication is not authorized
         if: steps.fetch.outputs.data_changed == 'true' && steps.stage.outputs.generation != steps.published.outputs.generation
@@ -296,7 +296,7 @@ jobs:
           name: search-reader-handoff
           path: ${{ runner.temp }}/handoff.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
       - name: Start Reader once for the bot Search handoff
         if: steps.reader_handoff.outcome == 'success'
         env:
