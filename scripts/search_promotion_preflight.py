@@ -77,7 +77,7 @@ def _verify_defaults(parent: dict, pages_default: dict, space_default: dict, *, 
         raise ValueError('search consumer defaults changed during preflight')
 
 
-def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get, revision=fetch.get_repo_sha,
+def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get,
             allow_current: bool = False) -> dict:
     pointer_raw = hub.read_bytes(BUCKET, 'published/current.json')
     parent = decode_pointer(pointer_raw)
@@ -89,14 +89,7 @@ def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get, revi
     manifest = adoption.validate_generation(hub, candidate)
     captured_manifest = _captured_manifest(hub, candidate, manifest)
     revisions = _validate_source_revisions(manifest)
-    token = os.environ.get('HF_TOKEN', '')
-    before = {repo: revision(repo, token) for repo in fetch.REPOS}
-    if before != revisions:
-        raise ValueError('search source revisions differ from candidate')
     pages_default, space_default = _observe_parent_defaults(parent, session=session, hf_api=hf_api)
-    after = {repo: revision(repo, token) for repo in fetch.REPOS}
-    if after != before:
-        raise ValueError('search source revisions changed during inspection')
     _verify_readback(hub, candidate, pointer_raw, captured_manifest)
     final_parent = daily.inspect_published(get=get)
     if final_parent != expected_parent:
@@ -111,7 +104,7 @@ def inspect(candidate: str, *, hub, session, hf_api, get=daily.bounded_get, revi
             'pages_default_generation': pages_default['generation'], 'space_default_generation': space_default['generation'],
             'parent_consumers_observed_twice': True, 'remote_writes': 0, 'pointer_written': False,
             'publication_ready': False, 'external_writers_verified': False,
-            'scope': 'candidate bytes and source heads; parent consumers/defaults only, not an activation receipt'}
+            'scope': 'candidate bytes, pinned source revisions and parent consumers/defaults only, not live source heads or an activation receipt'}
 
 
 def main(argv=None) -> int:

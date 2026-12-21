@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
+from scripts import fetch_and_parse as fetch
 from scripts import search_finalize_transition as subject
 from scripts.search_publication_pointer import make_pointer
 from tests.test_search_transition import (
@@ -23,7 +24,7 @@ class FinalizeTests(unittest.TestCase):
         fixture = SearchTransitionTests(); fixture.setUp(); self.store = fixture.s
         self.current = fixture.ready(); self.session, self.api, self.hub = Mock(), Mock(), Mock()
         self.common = {'hub': self.hub, 'api': self.api, 'session': self.session,
-                       'get': lambda *_: b'', 'revision': lambda *_: ''}
+                       'get': lambda *_: b''}
         self.actual = patch.object(subject, '_actual', return_value=(receipt('pages', B), receipt('space', B)))
         self.actual.start(); self.addCleanup(self.actual.stop)
 
@@ -64,14 +65,13 @@ class FinalizeTests(unittest.TestCase):
         from scripts import search_snapshot
         from types import SimpleNamespace
         self.actual.stop()
-        revisions={repo:'a'*40 for repo in subject.fetch.REPOS}
+        revisions={repo:'a'*40 for repo in fetch.REPOS}
         digest=hashlib.sha256(search_snapshot.canonical(revisions)).hexdigest()
         current=SimpleNamespace(record={'candidate':B,'source_revisions_sha256':digest})
         self.api.get_space_runtime.return_value=SimpleNamespace(stage='RUNNING',raw={'sha':REV})
         self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha=kw['revision'])
-        common={**self.common,'revision':lambda *_:'a'*40}
+        common={**self.common}
         with patch.object(subject.adoption,'validate_generation',return_value={'source_revisions':revisions}), \
-                patch.object(subject.fetch,'get_repo_sha',return_value='a'*40), \
                 patch.object(subject.space,'variable',return_value=(B,TIME)), \
                 patch.object(subject.space,'runtime'),patch.object(subject.pages,'assert_idle'), \
                 patch.object(subject.consumers,'observe',side_effect=lambda site,generation,*_a,**_k:receipt(site,generation)):
@@ -84,7 +84,7 @@ class FinalizeTests(unittest.TestCase):
     def test_actual_accepts_dataset_head_advance_with_readable_pinned_revisions(self):
         from types import SimpleNamespace
         self.actual.stop()
-        revisions = {repo: 'a' * 40 for repo in subject.fetch.REPOS}
+        revisions = {repo: 'a' * 40 for repo in fetch.REPOS}
         import hashlib
         from scripts import search_snapshot
         digest = hashlib.sha256(search_snapshot.canonical(revisions)).hexdigest()
@@ -92,7 +92,6 @@ class FinalizeTests(unittest.TestCase):
         self.api.get_space_runtime.return_value = SimpleNamespace(stage='RUNNING', raw={'sha': REV})
         self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha=kw['revision'])
         with patch.object(subject.adoption, 'validate_generation', return_value={'source_revisions': revisions}), \
-                patch.object(subject.fetch, 'get_repo_sha', return_value='f' * 40), \
                 patch.object(subject.space, 'variable', return_value=(B, TIME)), \
                 patch.object(subject.space, 'runtime'), patch.object(subject.pages, 'assert_idle'), \
                 patch.object(subject.consumers, 'observe',
@@ -109,7 +108,7 @@ class FinalizeTests(unittest.TestCase):
         from types import SimpleNamespace
         from scripts import search_snapshot
         self.actual.stop()
-        revisions = {repo: 'a' * 40 for repo in subject.fetch.REPOS}
+        revisions = {repo: 'a' * 40 for repo in fetch.REPOS}
         digest = hashlib.sha256(search_snapshot.canonical(revisions)).hexdigest()
         current = SimpleNamespace(record={'candidate': B, 'source_revisions_sha256': digest})
         self.api.repo_info.side_effect = lambda repo, **kw: SimpleNamespace(sha='b' * 40)

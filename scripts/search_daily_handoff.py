@@ -12,12 +12,10 @@ import os
 from pathlib import Path
 
 try:
-    from . import fetch_and_parse as fetch
     from . import search_promotion_preflight as preflight
     from . import search_transition as tx
     from .reader_bucket_store import HubBucketStore
 except ImportError:
-    import fetch_and_parse as fetch
     import search_promotion_preflight as preflight
     import search_transition as tx
     from reader_bucket_store import HubBucketStore
@@ -59,9 +57,9 @@ def _verify_terminal_pointer(pointer, checked, record):
         raise ValueError('rolled-back journal does not match parent pointer identity')
 
 
-def inspect(candidate: str, *, hub, session, api, store, get, revision) -> dict:
+def inspect(candidate: str, *, hub, session, api, store, get) -> dict:
     before = _load_journal(store)
-    checked = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get, revision=revision)
+    checked = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get)
     after = tx.load(store)
     _verify_journal_presence(before, after)
     pointer = tx.decode_pointer(store.read_pointer())
@@ -96,7 +94,7 @@ def main(argv=None) -> int:
                                                            'User-Agent': 'pipeline-search-daily-handoff/1.0'})
     result = inspect(args.generation, hub=HubBucketStore(), session=session,
                      api=HfApi(token=os.environ.get('HF_TOKEN')), store=tx.S3TransitionStore(),
-                     get=preflight.daily.bounded_get, revision=fetch.get_repo_sha)
+                     get=preflight.daily.bounded_get)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x', encoding='utf-8') as output:
         json.dump(result, output, ensure_ascii=False, sort_keys=True)

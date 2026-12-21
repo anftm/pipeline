@@ -13,7 +13,6 @@ import secrets
 from datetime import UTC, datetime
 
 try:
-    from . import fetch_and_parse as fetch
     from . import search_adopt as adoption
     from . import search_consumer_receipts as consumers
     from . import search_default_receipts as defaults
@@ -25,7 +24,6 @@ try:
     from .search_publication_pointer import S3SearchPointerStore, make_pointer
     from .search_space_transition import _candidate_source_revisions
 except ImportError:
-    import fetch_and_parse as fetch
     import search_adopt as adoption
     import search_consumer_receipts as consumers
     import search_default_receipts as defaults
@@ -59,7 +57,7 @@ def _verify_pinned_revisions(api, revisions):
             raise ValueError('pinned search source revision is unavailable or differs: ' + repo)
 
 
-def _actual(current: tx.Current, *, hub, api, session, get, revision) -> tuple[bytes, bytes]:
+def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, bytes]:
     candidate = current.record['candidate']; manifest = adoption.validate_generation(hub, candidate)
     revisions = _candidate_source_revisions(manifest, current.record['source_revisions_sha256'])
     _verify_pinned_revisions(api, revisions)
@@ -80,30 +78,30 @@ def _actual(current: tx.Current, *, hub, api, session, get, revision) -> tuple[b
     return first, second
 
 
-def mark_publishing(store, *, hub, api, session, get, revision) -> tx.Current:
+def mark_publishing(store, *, hub, api, session, get) -> tx.Current:
     current = _current(store, 'verified')
-    first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    first, second = _actual(current, hub=hub, api=api, session=session, get=get)
     return tx.mark_publishing(store, current, pages_receipt=first, space_receipt=second)
 
 
-def publish(store, pointer_store, *, hub, api, session, get, revision) -> tx.Current:
+def publish(store, pointer_store, *, hub, api, session, get) -> tx.Current:
     current = _current(store, 'publishing')
-    first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    first, second = _actual(current, hub=hub, api=api, session=session, get=get)
     return tx.publish_pointer(store, pointer_store, current, pages_receipt=first, space_receipt=second)
 
 
-def reconcile_pointer(store, *, hub, api, session, get, revision) -> tx.Current:
+def reconcile_pointer(store, *, hub, api, session, get) -> tx.Current:
     current = _current(store, 'publishing')
-    first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    first, second = _actual(current, hub=hub, api=api, session=session, get=get)
     intended = make_pointer(current.record['candidate'], current.record['parent_pointer']['desired'],
                             current.record['transition'])
     return tx.record_pointer(store, current, observed_pointer=intended, pages_receipt=first, space_receipt=second)
 
 
-def observe_space_default(store, *, hub, api, session, get, revision, expected_revision, operation,
+def observe_space_default(store, *, hub, api, session, get, expected_revision, operation,
                           created_at, follow_space_code=False) -> tx.Current:
     current = _current(store, 'pointer-observed')
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     if follow_space_code:
         live_revision = space.runtime(api)['sha']
     else:
@@ -138,7 +136,7 @@ def start_pages_default(store, *, session, expected_revision: str, operation: st
                             expected_revision=expected_revision, created_at=created_at)
 
 
-def set_pages_default(store, *, session, api, hub, get, revision, operation: str) -> dict:
+def set_pages_default(store, *, session, api, hub, get, operation: str) -> dict:
     current = _current(store, 'pointer-observed'); pending = current.record['pending']
     if (not isinstance(pending, dict) or pending.get('site') != 'pages'
             or pending.get('operation') != 'set-default' or pending.get('operation_id') != operation):
@@ -147,7 +145,7 @@ def set_pages_default(store, *, session, api, hub, get, revision, operation: str
     if response.json().get('commit', {}).get('sha') != pending['expected_revision']:
         raise ValueError('Pages main changed before default update')
     pages.assert_idle(session)
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
     url = f'{pages.BASE}/actions/variables/{VARIABLE}'
     # The claim survives process death and prevents another invocation from
@@ -164,7 +162,7 @@ def set_pages_default(store, *, session, api, hub, get, revision, operation: str
             'loaded_verified': False, 'journal_advanced': False, 'external_writers_verified': False}
 
 
-def reconcile_pages_default(store, *, session, api, hub, get, revision, operation: str) -> tx.Current:
+def reconcile_pages_default(store, *, session, api, hub, get, operation: str) -> tx.Current:
     current = _current(store, 'pointer-observed'); pending = current.record['pending']
     if (not isinstance(pending, dict) or pending.get('site') != 'pages'
             or pending.get('operation') != 'set-default' or pending.get('operation_id') != operation):
@@ -172,12 +170,12 @@ def reconcile_pages_default(store, *, session, api, hub, get, revision, operatio
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != pending['expected_revision']:
         raise ValueError('Pages main changed before default reconciliation')
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     receipt = defaults.observe_pages(current.record['candidate'], session=session)
     return tx.observe_default(store, current, site='pages', receipt=receipt)
 
 
-def recover_pages_default(store, *, session, api, hub, get, revision, operation: str) -> tx.Current:
+def recover_pages_default(store, *, session, api, hub, get, operation: str) -> tx.Current:
     """Observe a consumed Pages default write after main advanced before reconcile.
 
     The variable PATCH was already confirmed and claimed; this records only a
@@ -199,9 +197,9 @@ def recover_pages_default(store, *, session, api, hub, get, revision, operation:
     pages.assert_idle(session)
     candidate = current.record['candidate']
     before = defaults.observe_pages(candidate, session=session)
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     mid = defaults.observe_pages(candidate, session=session)
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     after = defaults.observe_pages(candidate, session=session)
     for observed in (before, mid, after):
         tx._check_default(observed, site='pages', generation=candidate)
@@ -215,7 +213,7 @@ def recover_pages_default(store, *, session, api, hub, get, revision, operation:
     return tx.observe_default(store, current, site='pages', receipt=after)
 
 
-def repin_pages_default(store, *, session, api, hub, get, revision, operation: str, expected_revision: str) -> tx.Current:
+def repin_pages_default(store, *, session, api, hub, get, operation: str, expected_revision: str) -> tx.Current:
     """Re-pin an unclaimed Pages default intent after Pages main advanced.
 
     No remote write is issued: an absent claim proves the variable PATCH was
@@ -237,7 +235,7 @@ def repin_pages_default(store, *, session, api, hub, get, revision, operation: s
     pages.assert_idle(session)
     parent = current.record['parent_pointer']['desired']
     before = defaults.observe_pages(parent, session=session)
-    _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    _actual(current, hub=hub, api=api, session=session, get=get)
     after = defaults.observe_pages(parent, session=session)
     tx._check_default(before, site='pages', generation=parent)
     tx._check_default(after, site='pages', generation=parent)
@@ -251,9 +249,9 @@ def repin_pages_default(store, *, session, api, hub, get, revision, operation: s
     return tx.retarget_default(store, current, expected_revision=expected_revision)
 
 
-def finish(store, *, session, api, hub, get, revision) -> tx.Current:
+def finish(store, *, session, api, hub, get) -> tx.Current:
     current = _current(store, 'pointer-observed')
-    first, second = _actual(current, hub=hub, api=api, session=session, get=get, revision=revision)
+    first, second = _actual(current, hub=hub, api=api, session=session, get=get)
     return tx.finish(store, current, pages_receipt=first, space_receipt=second,
                      pages_default=defaults.observe_pages(current.record['candidate'], session=session),
                      space_default=defaults.observe_space(current.record['candidate'], api=api))
@@ -331,7 +329,7 @@ def _runtime():
                                                            'Accept': 'application/vnd.github+json',
                                                            'User-Agent': 'pipeline-search-finalize/1.0'})
     api = HfApi(token=os.environ.get('HF_TOKEN')); hub = HubBucketStore(); store = tx.S3TransitionStore()
-    common = {'hub': hub, 'api': api, 'session': session, 'get': bounded_get, 'revision': fetch.get_repo_sha}
+    common = {'hub': hub, 'api': api, 'session': session, 'get': bounded_get}
     return hub, api, session, store, common
 
 

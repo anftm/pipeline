@@ -137,7 +137,8 @@ def apply_once(store, *, session, api, hub, get, operation_id: str) -> dict:
         raise ValueError('Pages operation already has a run; reconcile instead of redispatch')
     if pending['operation'] == 'apply':
         _space_loaded(current, api=api, hub=hub, get=get)
-        # Do not dispatch a newly stale generation after the Space switch.
+        # Do not dispatch if candidate source identity differs from the
+        # durable intent after the Space switch; live branches may advance.
         manifest = adoption.validate_generation(hub, current.record['candidate'])
         _verify_candidate_sources(manifest, current.record['source_revisions_sha256'])
         if store.read_pointer() != search_parent_bytes(current):

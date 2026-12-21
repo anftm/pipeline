@@ -31,8 +31,8 @@ class SearchPromotionPreflightTests(SearchAdoptionTests):
                         patch.object(subject.defaults, 'observe_space', return_value=compact_bytes({'generation': self.parent}))]
         for item in self.patches: item.start(); self.addCleanup(item.stop)
 
-    def run_preflight(self, *, revision=lambda _repo, _token: 'a' * 40):
-        return subject.inspect(self.generation, hub=self.live, session=self.session, hf_api=self.api, revision=revision)
+    def run_preflight(self):
+        return subject.inspect(self.generation, hub=self.live, session=self.session, hf_api=self.api)
 
     def test_valid_candidate_binds_parent_sources_and_objects_but_does_not_publish(self):
         result = self.run_preflight()
@@ -63,16 +63,22 @@ class SearchPromotionPreflightTests(SearchAdoptionTests):
             with self.assertRaisesRegex(ValueError, 'already the desired'):
                 self.run_preflight()
             result = subject.inspect(self.generation, hub=self.live, session=self.session, hf_api=self.api,
-                                     revision=lambda *_: 'a' * 40, allow_current=True)
+                                     allow_current=True)
         self.assertTrue(result['candidate_already_current']); self.assertFalse(result['publication_ready'])
         self.assertEqual(result['remote_writes'], 0)
 
-    def test_changed_or_unavailable_source_revision_never_passes(self):
-        with self.assertRaisesRegex(ValueError, 'source revisions differ'):
-            self.run_preflight(revision=lambda *_: '')
-        values = iter(['a' * 40, 'b' * 40])
-        with self.assertRaisesRegex(ValueError, 'changed during'):
-            self.run_preflight(revision=lambda *_: next(values))
+    def test_moving_or_unavailable_live_source_heads_never_block_pinned_candidate(self):
+        with patch.object(subject.fetch, 'get_repo_sha', side_effect=AssertionError('live heads must not be read')) as head:
+            result = self.run_preflight()
+        head.assert_not_called()
+        self.assertEqual(result['source_revisions'], {'VoiceOfML/Test': 'a' * 40})
+
+    def test_malformed_or_incomplete_candidate_source_revisions_still_fail(self):
+        for revisions in (None, {}, {'VoiceOfML/Other': 'a' * 40},
+                          {'VoiceOfML/Test': 'A' * 40}, {'VoiceOfML/Test': 'a' * 39}):
+            with self.subTest(revisions=revisions):
+                with self.assertRaisesRegex(ValueError, 'incomplete or malformed'):
+                    subject._validate_source_revisions({**self.manifest, 'source_revisions': revisions})
 
     def test_changed_parent_or_corrupt_object_fails_closed(self):
         with patch.object(subject.daily, 'inspect_published', return_value={**self.previous, 'transition': '2' * 32}), \

@@ -99,10 +99,6 @@ def prepare(store, *, api, expected_revision: str, operation_id: str, created_at
                          rollback=rollback)
 
 
-class CandidateSourcesChanged(ValueError):
-    """A valid durable source map differs from a complete, valid live map."""
-
-
 def _source_sha(sha: object) -> bool:
     return isinstance(sha, str) and SHA.fullmatch(sha) is not None and sha != '0' * 40
 
@@ -116,15 +112,8 @@ def _candidate_source_revisions(manifest, expected_digest):
     return revisions
 
 
-def _verify_candidate_sources(manifest, expected_digest, *, revision=None):
-    revisions = _candidate_source_revisions(manifest, expected_digest)
-    token = os.environ.get('HF_TOKEN', '')
-    revision = fetch.get_repo_sha if revision is None else revision
-    live = {repo: revision(repo, token) for repo in fetch.REPOS}
-    if any(not _source_sha(sha) for sha in live.values()):
-        raise ValueError('live search source revision is unavailable or malformed')
-    if live != revisions:
-        raise CandidateSourcesChanged('search candidate sources changed before update')
+def _verify_candidate_sources(manifest, expected_digest):
+    _candidate_source_revisions(manifest, expected_digest)
 
 
 def _pending_space_operation(store, operation_id):
@@ -146,9 +135,10 @@ def apply_once(store, *, api, operation_id: str, hub=None, follow_space_code: bo
     current, pending = _pending_space_operation(store, operation_id)
     if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('search desired pointer changed before Space update')
-    # A durable intent alone does not prove that the candidate objects or
-    # source dataset revisions stayed current until the mutation. Re-read the
-    # exact intended generation immediately before consuming the write claim.
+    # A durable intent alone does not prove that the immutable candidate objects
+    # and its pinned source identity still match. Re-read the exact intended
+    # generation immediately before consuming the write claim; live dataset
+    # branches may advance independently.
     if hub is None:
         raise ValueError('Space update requires a fresh target generation check')
     target = _operation_target(current, pending)

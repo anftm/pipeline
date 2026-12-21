@@ -1,11 +1,11 @@
 """Start one daily publication using the existing durable transition journal.
 
 New starts require a terminal journal. Explicit --resume-transaction supports
-only observation of a claimed Space apply before Pages. If a running process
-reconciles that bound Space apply and then detects valid source drift at its
-own Pages pre-claim check, it may roll back without dispatching or publishing.
-An existing Pages intent, claimed or not, is outside explicit resume. The
-caller must serialize the entire run and coordinate other writers. No local
+only observation of a claimed Space apply before Pages. An existing Pages
+intent, claimed or not, is outside explicit resume. Publication binds the
+immutable candidate generation and its pinned source revisions; live dataset
+branches may advance independently while the run proceeds. The caller must
+serialize the entire run and coordinate other site/pointer writers. No local
 receipt is recovery state.
 The timeout is checked between orchestration steps and polls; it cannot
 interrupt an in-flight adapter call. Phase events identify the active work
@@ -92,26 +92,26 @@ def _require_space_claim(before, operation, expected_operation):
         raise ValueError('Space reconciliation requires the exact consumed claim')
 
 
-def _validate_space_acceptance(value, before, result, rollback):
-    if (value['state'] != ('rolling-back' if rollback else 'applying')
+def _validate_space_acceptance(value, before, result):
+    if (value['state'] != 'applying'
             or value['prior'] != before.head['record']
-            or result.get('status') != ('parent-loaded' if rollback else 'candidate-loaded')
+            or result.get('status') != 'candidate-loaded'
             or not result.get('journal_advanced')):
         raise ValueError('Space reconciliation did not durably accept the bound operation')
 
 
-def _site_wait_status(active, before, site, operation, result, rollback):
+def _site_wait_status(active, before, site, operation, result):
     pending = active.record['pending']
     if not pending or pending['site'] != site or pending['operation_id'] != operation:
         raise ValueError('site reconciliation changed operation identity without acceptance')
     if site == 'space':
         if active != before:
             raise ValueError('Space claim changed during reconciliation')
-        allowed = {'candidate-configured' if rollback else 'parent-configured', 'building'}
+        allowed = {'parent-configured', 'building'}
     else:
         allowed = {'run-not-visible', 'deploying'}
     if result.get('status') not in allowed or result.get('journal_advanced'):
-        raise ValueError('site reconciliation did not durably accept the ' + ('parent' if rollback else 'candidate'))
+        raise ValueError('site reconciliation did not durably accept the candidate')
     return site + '-' + result['status']
 
 
@@ -131,7 +131,7 @@ def _validate_publication_inputs(generation, expected_parent, pages_revision, sp
 
 def publish(*, generation, expected_parent, pages_revision, space_revision,
             known_writers_coordinated, timeout_seconds, store, pointer_store, hub,
-            session, api, get=daily.bounded_get, revision=None, resume_transaction=None,
+            session, api, get=daily.bounded_get, resume_transaction=None,
             reviewed_space_successor=None, reviewed_space_test_path=None, reviewed_space_path=None,
             follow_space_code=False, clock=time.monotonic, sleep=time.sleep, emit=_emit):
     """Run the normal path once; injected adapters/clocks support offline tests."""
@@ -143,8 +143,6 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
     _validate_resume_options(resume_transaction, reviewed_space_successor, reviewed_space_test_path, reviewed_space_path)
     runtime_revision = reviewed_space_successor or space_revision
     space_follow = {'follow_space_code': True} if follow_space_code else {}
-    source_lookup = promotion_intent.preflight.fetch.get_repo_sha
-    revision = source_lookup if revision is None else revision
     deadline = clock() + timeout_seconds
     transaction = None
     parent_raw = None
@@ -154,7 +152,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
     backing_store = store
     store = tx.CachedTransitionStore(backing_store)
     site_common = dict(hub=hub, api=api, session=session, get=get)
-    common = dict(site_common, revision=revision)
+    common = dict(site_common)
 
     def budget():
         if clock() >= deadline:
@@ -259,81 +257,23 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         current()
         budget()
 
-    def await_site(site, operation, reconcile, *, rollback=False, **kwargs):
-        phase('space-rollback-reconcile' if rollback else site + '-reconcile')
+    def await_site(site, operation, reconcile, **kwargs):
+        phase(site + '-reconcile')
         before = current()
-        target = expected_parent if rollback else generation
         if site == 'space':
-            _require_space_claim(before, operation, 'rollback' if rollback else 'apply')
+            _require_space_claim(before, operation, 'apply')
         while True:
             identities()
             result = reconcile(store, operation_id=operation, **kwargs)
             active = current()
             value = active.record
             if (value['pending'] is None and value['sequence'] > before.record['sequence']
-                    and value['observed'][site]['generation'] == target):
+                    and value['observed'][site]['generation'] == generation):
                 if site == 'space':
-                    _validate_space_acceptance(value, before, result, rollback)
+                    _validate_space_acceptance(value, before, result)
                 budget()
                 return active
-            wait(_site_wait_status(active, before, site, operation, result, rollback))
-
-    def check_sources(record):
-        manifest = space.adoption.validate_generation(hub, generation)
-        space._verify_candidate_sources(manifest, record['source_revisions_sha256'], revision=revision)
-
-    def unclaimed_pages(record):
-        pending = record['pending']
-        return (record['state'] == 'applying' and pending is not None
-                and pending['site'] == 'pages' and pending['operation'] == 'apply'
-                and pending.get('write_claim', 'missing') is None
-                and record['observed']['space']['generation'] == generation
-                and record['observed']['pages']['generation'] == expected_parent)
-
-    def rollback_stale_pages(intent, space_accepted):
-        nonlocal store
-        # Only the process that reconciled the bound Space claim and prepared
-        # this exact Pages intent may abandon it after confirmed source drift.
-        phase('pages-abandon')
-        identities()
-        if (intent.record['prior'] != space_accepted.head['record']
-                or current() != intent or not unclaimed_pages(intent.record)):
-            raise ValueError('no exact unclaimed Pages apply to abandon')
-        def bound_get(url, limit):
-            # These adapters check the live Space SHA around their consumer
-            # read but do not know the revision bound by this publication.
-            if url == space.adoption.SPACE + '/api/search-data-generation':
-                if follow_space_code:
-                    space.deploy.runtime(api)
-                else:
-                    space.deploy.runtime(api, expected_sha=runtime_revision)
-            return get(url, limit)
-
-        rollback_common = dict(site_common, get=bound_get)
-        budget()
-        pages.abandon_unclaimed_apply(store, **rollback_common, operation_id=intent.record['pending']['operation_id'])
-        abandoned = current().record
-        budget()
-        if (abandoned['state'] != 'rolling-back' or abandoned['pending'] is not None
-                or abandoned['prior'] != intent.head['record']):
-            raise ValueError('Pages abandonment was not durably observed')
-
-        rollback = secrets.token_hex(16)
-        step('space-rollback-prepare', space.prepare, api=api, hub=hub, get=get, expected_revision=runtime_revision,
-             operation_id=rollback, created_at=_now(), rollback=True, **space_follow)
-        write_once('space-rollback-write', space.apply_once, claim_operation=rollback,
-                   api=api, hub=hub, operation_id=rollback, **space_follow)
-        await_site('space', rollback, space.reconcile, rollback=True, api=api, hub=hub, get=get, poll_runtime=True,
-                   **space_follow)
-        finished = step('rollback-finish', finalize.finish_rollback, **rollback_common)
-        phase('rollback-final-audit')
-        store = tx.CachedTransitionStore(backing_store)
-        if finished != current() or finished.record['state'] != 'rolled-back':
-            raise ValueError('rollback completion was not durably observed')
-        identities()
-        return {'kind': 'search-daily-publish-rolled-back', 'transaction': transaction,
-                'candidate': generation, 'generation': expected_parent, 'state': 'rolled-back',
-                'reason': 'candidate-sources-changed', 'external_writers_verified': False}
+            wait(_site_wait_status(active, before, site, operation, result))
 
     def begin_publication():
         nonlocal parent_raw, transaction
@@ -382,12 +322,10 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
         mode, operation = _resume_disposition(record, generation, expected_parent)
         if mode == 'space-observed' and reviewed_space_successor is not None:
             raise ValueError('reviewed successor requires a claimed Space apply')
-        # Revalidate immutable objects and live source heads against the durable
-        # digest before any reconciliation can advance this interrupted run.
+        # Revalidate immutable objects and pinned source identity against the
+        # durable digest before any reconciliation can advance this interrupted run.
         manifest = space.adoption.validate_generation(hub, generation)
         space._verify_candidate_sources(manifest, record['source_revisions_sha256'])
-        if revision is not source_lookup:
-            space._verify_candidate_sources(manifest, record['source_revisions_sha256'], revision=revision)
         if reviewed_space_successor is not None:
             space.verify_reviewed_successor(expected_revision=space_revision,
                                             successor=reviewed_space_successor, test_path=reviewed_space_test_path,
@@ -492,11 +430,9 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
     successor_options = ({'reviewed_successor': reviewed_space_successor,
                           'reviewed_test_path': reviewed_space_test_path,
                           'reviewed_paths': reviewed_space_path} if reviewed_space_successor else {})
-    if resume_after_space:
-        space_accepted = current()
-    else:
-        space_accepted = await_site('space', operation, space.reconcile, api=api, hub=hub, get=get,
-                                   poll_runtime=True, **successor_options, **space_follow)
+    if not resume_after_space:
+        await_site('space', operation, space.reconcile, api=api, hub=hub, get=get,
+                   poll_runtime=True, **successor_options, **space_follow)
 
     if follow_space_code:
         # Bind Pages only when its own deployment is about to start. Source
@@ -522,16 +458,7 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
                 raise ValueError('Pages main revision is unavailable')
     if intent is None:
         raise ValueError('Pages preparation did not produce an intent')
-    try:
-        # When supplied, the caller's source lookup must also agree at the
-        # write boundary. The deployed adapter independently checks its own.
-        if revision is not source_lookup:
-            phase('pages-source-check')
-            check_sources(intent.record)
-            budget()
-        write_once('pages-dispatch', pages.apply_once, claim_operation=operation, operation_id=operation, **site_common)
-    except space.CandidateSourcesChanged:
-        return rollback_stale_pages(intent, space_accepted)
+    write_once('pages-dispatch', pages.apply_once, claim_operation=operation, operation_id=operation, **site_common)
     await_site('pages', operation, pages.reconcile, **site_common)
 
     publish_pointer()

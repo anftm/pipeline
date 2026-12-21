@@ -43,7 +43,7 @@ class PromotionIntentTests(unittest.TestCase):
 
     def run_prepare(self):
         return intent.prepare(B, hub=self.hub, session=self.session, api=self.api, store=self.store,
-                              get=lambda *_: b'', revision=lambda *_: '', transaction_id=OP)
+                              get=lambda *_: b'', transaction_id=OP)
 
     def test_workflow_is_manual_dry_by_default_and_requires_writer_declaration(self):
         path = Path(__file__).resolve().parents[1] / '.github/workflows/search-promotion-intent.yml'

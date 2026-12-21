@@ -140,20 +140,19 @@ class SearchSpaceTransitionTests(SearchTransitionTests):
             write.assert_not_called()
         self.assertIsNone(subject.tx.load(self.s).record['pending']['write_claim'])
 
-    def test_exact_source_revision_digest_and_live_heads_are_required(self):
+    def test_exact_source_revision_digest_is_required_while_live_heads_may_advance(self):
         import hashlib
         self.source_check.stop()
         revisions = {repo: 'a' * 40 for repo in subject.fetch.REPOS}
         expected = hashlib.sha256(subject.search_snapshot.canonical(revisions)).hexdigest()
-        with patch.object(subject.fetch, 'get_repo_sha', return_value='a' * 40):
+        with patch.object(subject.fetch, 'get_repo_sha',
+                          side_effect=AssertionError('live heads must not be read')) as head:
             self.assertIsNone(subject._verify_candidate_sources({'source_revisions': revisions}, expected))
-            with self.assertRaisesRegex(ValueError, 'durable intent'):
-                subject._verify_candidate_sources({'source_revisions': revisions}, 'f' * 64)
-            with self.assertRaisesRegex(ValueError, 'durable intent'):
-                subject._verify_candidate_sources({'source_revisions': {}}, expected)
-        with patch.object(subject.fetch, 'get_repo_sha', return_value='b' * 40):
-            with self.assertRaisesRegex(ValueError, 'sources changed'):
-                subject._verify_candidate_sources({'source_revisions': revisions}, expected)
+        head.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'durable intent'):
+            subject._verify_candidate_sources({'source_revisions': revisions}, 'f' * 64)
+        with self.assertRaisesRegex(ValueError, 'durable intent'):
+            subject._verify_candidate_sources({'source_revisions': {}}, expected)
 
     def test_pending_parent_or_building_does_not_claim_loaded(self):
         _current, api = self.prepare_space()

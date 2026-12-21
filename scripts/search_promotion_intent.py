@@ -31,8 +31,8 @@ except ImportError:
     from search_publication_pointer import BUCKET, decode_pointer
 
 
-def prepare(candidate: str, *, hub, session, api, store, get, revision, transaction_id: str) -> dict:
-    check = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get, revision=revision)
+def prepare(candidate: str, *, hub, session, api, store, get, transaction_id: str) -> dict:
+    check = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get)
     raw = hub.read_bytes(BUCKET, 'published/current.json'); parent = decode_pointer(raw)
     if parent['desired'] != check['parent'] or parent['transition'] != check['parent_transition']:
         raise ValueError('search parent pointer changed after candidate preflight')
@@ -41,7 +41,7 @@ def prepare(candidate: str, *, hub, session, api, store, get, revision, transact
     space = receipts.observe('space', parent['desired'], parent_manifest, get=get)
     pages_default = defaults.observe_pages(parent['desired'], session=session)
     space_default = defaults.observe_space(parent['desired'], api=api)
-    final = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get, revision=revision)
+    final = preflight.inspect(candidate, hub=hub, session=session, hf_api=api, get=get)
     if check != final or hub.read_bytes(BUCKET, 'published/current.json') != raw:
         raise ValueError('search candidate or parent changed before durable intent')
     expected_source = hashlib.sha256(search_snapshot.canonical(check['source_revisions'])).hexdigest()
@@ -81,7 +81,7 @@ def main(argv=None) -> int:
                       'external_writers_verified': False}, sort_keys=True), flush=True)
     result = prepare(args.generation, hub=HubBucketStore(), session=session,
                      api=HfApi(token=os.environ.get('HF_TOKEN')), store=transition.S3TransitionStore(),
-                     get=preflight.daily.bounded_get, revision=preflight.fetch.get_repo_sha, transaction_id=op)
+                     get=preflight.daily.bounded_get, transaction_id=op)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
     return 0
 

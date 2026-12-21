@@ -25,7 +25,7 @@ class DailyHandoffTests(unittest.TestCase):
         self.check = {'parent': B, 'parent_transition': '1' * 32, 'candidate_records': 7,
                       'candidate_objects_verified': 8, 'source_revisions_sha256': A}
         self.args = {'hub': Mock(), 'session': Mock(), 'api': Mock(), 'store': self.store,
-                     'get': Mock(), 'revision': Mock()}
+                     'get': Mock()}
 
     def test_terminal_matching_journal_gives_only_readonly_handoff(self):
         before = (self.store.writes, self.store.pointer_writes)
