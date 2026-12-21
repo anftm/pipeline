@@ -2,7 +2,9 @@
 
 from datetime import datetime, timedelta, timezone
 import copy
+import gzip
 import hashlib
+import io
 import json
 import re
 
@@ -364,3 +366,219 @@ def retire_rollback_roots(store, options, *, apply=False, conditional_store=None
         outcome = "unknown"
     return _rollback_report(prepared, options, applied=outcome == "applied",
                             outcome=outcome, cas_error=cas_error)
+
+
+
+def _validate_abandoned_options(options):
+    if (not isinstance(options, dict)
+            or set(options) != {"expected_generation", "expected_retirement_sha256", "retire_generations"}):
+        raise ValueError("retire-abandoned-generations requires exact generation, retirement digest and generations")
+    generation = options["expected_generation"]
+    digest = options["expected_retirement_sha256"]
+    generations = options["retire_generations"]
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation):
+        raise ValueError("invalid expected generation")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid expected retirement digest")
+    if (not isinstance(generations, list) or not generations
+            or generations != sorted(set(generations))
+            or any(not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)
+                   for generation in generations)):
+        raise ValueError("retire_generations must be a sorted unique list of exact generation IDs")
+    return copy.deepcopy(options)
+
+
+def _read_retained_json(store, path):
+    raw = store.read_bytes(publication.ASSETS, path)
+    if raw.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("retained Reader root expands beyond limit")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("invalid retained Reader root")
+    return value
+
+
+def _abandoned_promotion(store, generation, now):
+    catalog_path = f"reader-index/v3/generations/{generation}/catalog.json"
+    promotion_path = f"{PROMOTIONS}{generation}.json"
+    value = json.loads(store.read_bytes(publication.ASSETS, promotion_path))
+    if (not isinstance(value, dict) or value.get("version") != 1
+            or value.get("kind") != "reader-reading-promotion"
+            or value.get("generation") != generation):
+        raise ValueError("invalid abandoned generation promotion")
+    resources = value.get("resources")
+    if not isinstance(resources, list) or len(resources) != 1 or not isinstance(resources[0], dict):
+        raise ValueError("invalid abandoned generation catalog pin")
+    ref = copy.deepcopy(resources[0])
+    publication.index_resource(ref)
+    if ref["path"] != catalog_path:
+        raise ValueError("abandoned generation catalog path mismatch")
+    acks = value.get("acks")
+    if (not isinstance(acks, dict) or set(acks) != {"hf", "pages"}
+            or any(type(flag) is not bool for flag in acks.values())):
+        raise ValueError("invalid abandoned generation acknowledgments")
+    if acks == ACKED:
+        raise ValueError("abandoned generation already has dual acknowledgments")
+    days = value.get("retention_days", 30)
+    if type(days) is not int or days < 0:
+        raise ValueError("invalid abandoned generation retention")
+    try:
+        created = datetime.fromisoformat(str(value["created_at"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError) as error:
+        raise ValueError("invalid abandoned generation timestamp") from error
+    if created.tzinfo is None or created > now:
+        raise ValueError("invalid abandoned generation timestamp")
+    if now - created < timedelta(days=days):
+        raise ValueError("abandoned generation retention has not elapsed")
+    catalog = publication.validate_catalog(publication.read_index(store, ref))
+    if catalog.get("generation") != generation:
+        raise ValueError("abandoned generation catalog mismatch")
+    return promotion_path, catalog_path, ref
+
+
+def _assert_no_retained_generation_references(store, selected_paths, selected_generations):
+    for prefix in ("reader-index/v3/", "reader-index/processing/"):
+        for path in sorted(store.list_files(publication.ASSETS, (prefix,))):
+            if path in selected_paths or path in {STATE, publication.POINTER}:
+                continue
+            if not path.endswith((".json", ".json.gz")):
+                continue
+            value = _read_retained_json(store, path)
+            if (_contains_path(value, selected_paths)
+                    or value.get("rollback_target") in selected_generations):
+                raise ValueError("abandoned generation remains referenced by another retained root")
+
+
+def _prepare_abandoned_generations(store, raw, options, now):
+    if _sha(raw) != options["expected_retirement_sha256"]:
+        raise ValueError("retirement journal differs from the frozen baseline")
+    state = json.loads(raw)
+    _, aliases = _validate_retirement_state(state)
+    pointer, catalog = publication.current(store)
+    if not pointer or pointer["generation"] != options["expected_generation"]:
+        raise ValueError("current Reader generation changed")
+    current_promotion_path = f"{PROMOTIONS}{pointer['generation']}.json"
+    try:
+        from .reader_page_history_publish import _verified_current_promotion
+    except ImportError:
+        from reader_page_history_publish import _verified_current_promotion
+    current_promotion_raw = _verified_current_promotion(store, pointer["generation"], pointer)
+    current_promotion = json.loads(current_promotion_raw)
+    selected_generations = options["retire_generations"]
+    selected_set = set(selected_generations)
+    if pointer["generation"] in selected_set:
+        raise ValueError("current generation cannot be retired")
+    selected_paths = set()
+    for generation in selected_generations:
+        catalog_path = f"reader-index/v3/generations/{generation}/catalog.json"
+        promotion_path = f"{PROMOTIONS}{generation}.json"
+        if catalog_path == pointer["catalog"]["path"]:
+            raise ValueError("current generation cannot be retired")
+        if catalog_path in state["retired_paths"] or promotion_path in state["retired_paths"]:
+            raise ValueError("abandoned generation is already retired")
+        selected_paths.update((promotion_path, catalog_path))
+    if selected_set & set(aliases):
+        raise ValueError("abandoned generation remains a rollback alias")
+    if _contains_path(pointer, selected_paths) or _contains_path(catalog, selected_paths):
+        raise ValueError("current generation references abandoned generation")
+    if _contains_path(state, selected_paths):
+        raise ValueError("abandoned generation remains pinned by retirement state")
+    added = set()
+    selected_refs = []
+    for generation in selected_generations:
+        promotion_path, catalog_path, ref = _abandoned_promotion(store, generation, now)
+        added.update((promotion_path, catalog_path))
+        selected_refs.append(ref)
+    _assert_no_retained_generation_references(store, selected_paths, selected_set)
+    after = copy.deepcopy(state)
+    after["retired_paths"] = sorted(set(state["retired_paths"]) | added)
+    after["replacement_generation"] = pointer["generation"]
+    after["replacement_acks"] = copy.deepcopy(current_promotion["acks"])
+    if any(not RETIRED_PATH.fullmatch(path) for path in after["retired_paths"]):
+        raise ValueError("retirement journal contains an unsupported root path")
+    if current_promotion_path in after["retired_paths"] or pointer["catalog"]["path"] in after["retired_paths"]:
+        raise ValueError("current generation cannot be retired")
+    return {
+        "before_raw": raw, "after_raw": publication.encode(after),
+        "after": after, "pointer": pointer,
+        "selected_refs": sorted(selected_refs, key=lambda ref: ref["path"]),
+        "added_paths": sorted(added),
+    }
+
+
+def _abandoned_report(prepared, options, *, applied, outcome, cas_error=None):
+    report = {
+        "version": 1, "kind": "reader-abandoned-generation-retirement",
+        "applied": applied, "outcome": outcome,
+        "expected_generation": options["expected_generation"],
+        "retirement_path": STATE,
+        "before_sha256": _sha(prepared["before_raw"]),
+        "after_sha256": _sha(prepared["after_raw"]),
+        "retired_generations": copy.deepcopy(options["retire_generations"]),
+        "selected_roots": copy.deepcopy(prepared["selected_refs"]),
+        "added_retired_paths": copy.deepcopy(prepared["added_paths"]),
+        "resources_remaining": len(prepared["after"]["resources"]),
+        "aliases_remaining": len(prepared["after"].get("rollback_replacements", {})),
+        "retired_paths_after": len(prepared["after"]["retired_paths"]),
+        "replacement_generation": prepared["after"]["replacement_generation"],
+        "objects_deleted": False, "deletion_authorized": False,
+        "ordinary_gc_required": True, "graph_complete": False, "fully_unreferenced": False,
+    }
+    if cas_error is not None:
+        report["cas_error"] = cas_error
+    return report
+
+
+def retire_abandoned_generations(store, options, *, apply=False, conditional_store=None, now=None):
+    """Retire aged unacknowledged historical generations after exact reference proof.
+
+    This only adds exact catalog and promotion paths to the retirement journal.
+    It never deletes content and never changes retained pins, aliases, or inputs.
+    """
+    options = _validate_abandoned_options(options)
+    now = now or datetime.now(timezone.utc)
+    if not apply:
+        raw = store.read_bytes(publication.ASSETS, STATE)
+        prepared = _prepare_abandoned_generations(store, raw, options, now)
+        return _abandoned_report(prepared, options, applied=False, outcome="planned")
+    publication.assert_writer(store)
+    if conditional_store is None:
+        try:
+            from .reader_page_history_store import ConditionalPageHistoryStore
+        except ImportError:
+            from reader_page_history_store import ConditionalPageHistoryStore
+        conditional_store = ConditionalPageHistoryStore(store)
+    before, token = conditional_store.read_for_update(publication.ASSETS, STATE)
+    if before is None:
+        raise FileNotFoundError(STATE)
+    if token is None:
+        raise ValueError("conditional retirement token is required")
+    if _sha(before) != options["expected_retirement_sha256"]:
+        raise ValueError("retirement journal differs from the frozen baseline")
+    prepared = _prepare_abandoned_generations(store, before, options, now)
+    observed, latest_token = conditional_store.read_for_update(publication.ASSETS, STATE)
+    if observed != before or latest_token != token:
+        raise ValueError("retirement journal changed before conditional write")
+    if publication.current(store)[0] != prepared["pointer"]:
+        raise ValueError("current Reader generation changed before retirement write")
+    publication.assert_writer(store)
+    cas_error = None
+    try:
+        conditional_store.put_if_match(publication.ASSETS, STATE, prepared["after_raw"], token)
+    except Exception as error:
+        cas_error = type(error).__name__
+    try:
+        actual, _ = conditional_store.read_for_update(publication.ASSETS, STATE)
+        if actual == prepared["after_raw"]:
+            outcome = "applied"
+        elif actual == before:
+            outcome = "unknown"
+        else:
+            outcome = "conflict"
+    except Exception:
+        outcome = "unknown"
+    return _abandoned_report(prepared, options, applied=outcome == "applied",
+                             outcome=outcome, cas_error=cas_error)

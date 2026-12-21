@@ -1306,6 +1306,15 @@ def _retire_rollback_roots_command(store, args, _parser):
     return retirement.retire_rollback_roots(store, options, apply=args.apply)
 
 
+def _retire_abandoned_generations_command(store, args, _parser):
+    try:
+        from . import reader_v3_retirement as retirement
+    except ImportError:
+        import reader_v3_retirement as retirement
+    options = json.loads(args.resource_json or "{}")
+    return retirement.retire_abandoned_generations(store, options, apply=args.apply)
+
+
 def _ack_all_command(store, args, _parser):
     import httpx
     with httpx.Client(timeout=30, follow_redirects=True) as client:
@@ -1386,6 +1395,7 @@ _COMMANDS = {
     'project': _project_command,
     'retire': _retire_command,
     'retire-rollback-roots': _retire_rollback_roots_command,
+    'retire-abandoned-generations': _retire_abandoned_generations_command,
     'unify': _unify_command,
     'reset-documents': _reset_documents_command,
     'reclaim-native-images': _reclaim_native_images_command,
