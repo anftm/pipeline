@@ -343,19 +343,25 @@ class GitHubProducerFence:
 
     def complete_rows(self, endpoint, field):
         """Validate the entire slurped REST collection before any filtering."""
-        pages = self.api(endpoint)
         message = f'incomplete or invalid producer {field} inventory'
-        if not isinstance(pages, list) or not pages:
-            raise RuntimeError(message)
-        total, rows, ids = None, [], set()
-        for page in pages:
-            count = _page_count(page, total, message)
-            total = count
-            items = _page_items(page, field, count, len(pages), message)
-            _append_page_rows(items, ids, rows, message)
-        if len(rows) != total:
-            raise RuntimeError(message)
-        return rows
+        for attempt in range(3):
+            pages = self.api(endpoint)
+            try:
+                if not isinstance(pages, list) or not pages:
+                    raise RuntimeError(message)
+                total, rows, ids = None, [], set()
+                for page in pages:
+                    count = _page_count(page, total, message)
+                    total = count
+                    items = _page_items(page, field, count, len(pages), message)
+                    _append_page_rows(items, ids, rows, message)
+                if len(rows) != total:
+                    raise RuntimeError(message)
+                return rows
+            except RuntimeError as error:
+                if str(error) != message or attempt == 2:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
 
     def _check_latest_jobs(self, endpoint, run_id, attempt):
         latest = self.complete_rows(endpoint + '/jobs?filter=latest&per_page=100', 'jobs')

@@ -93,6 +93,18 @@ class ProducerInventoryTests(unittest.TestCase):
                     self.check()
             del self.responses[endpoint]
 
+    def test_inconsistent_inventory_is_refetched_before_blocking(self):
+        original = self.api
+        refetched = []
+        def api(endpoint):
+            if endpoint == ACTIVE and not refetched:
+                refetched.append(endpoint)
+                return [page('workflow_runs', workflow_run(1101, AUX, 'in_progress', workflow_id=2), total=2)]
+            return original(endpoint)
+        result = GitHubProducerFence(api).check()
+        self.assertEqual(refetched, [ACTIVE])
+        self.assertIn('repositories', result)
+
     def test_a_filtered_run_inventory_at_the_api_cap_is_not_complete(self):
         runs = [workflow_run(i, AUX, 'in_progress', workflow_id=2) for i in range(1000, 2000)]
         self.responses[ACTIVE] = [page('workflow_runs', *runs[i:i + 100], total=1000)
