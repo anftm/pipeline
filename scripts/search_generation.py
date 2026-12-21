@@ -40,13 +40,21 @@ def _validate_revisions(repos, revisions):
         raise ValueError("source revisions must exactly cover unique corpus repositories")
 
 
+def _valid_storage_path(value):
+    return (isinstance(value, str) and bool(value) and not value.startswith("/")
+            and "\\" not in value and "\x00" not in value
+            and all(part not in {"", ".", ".."} for part in value.split("/")))
+
+
 def _validate_row(row, repos, folders):
-    if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int
+    if (not isinstance(row, list) or len(row) not in (6, 7) or type(row[0]) is not int
             or not 0 <= row[0] < len(repos) or not isinstance(row[1], str)
             or not isinstance(row[2], str) or type(row[3]) is not int
             or not 0 <= row[3] < len(folders) or type(row[5]) is not int
             or row[5] not in (0, 1)):
         raise ValueError("invalid compact search record")
+    if len(row) == 7 and not _valid_storage_path(row[6]):
+        raise ValueError("invalid compact search record storage path")
 
 
 def _validate_corpus(value, revisions):

@@ -16,6 +16,7 @@ import re
 import sys
 import time
 import gzip
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import urllib.parse
@@ -25,11 +26,17 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from scripts.search_source_registry import MZDBL, REVISION, SOURCES, accepts_baseline, valid_revisions
+    from scripts.search_source_registry import (
+        CATALOG_TREE_SOURCES, MZDBL, REVISION, SOURCES, TREE_SOURCES,
+        accepts_baseline, valid_revisions,
+    )
 except ModuleNotFoundError as error:
     if error.name != 'scripts':
         raise
-    from search_source_registry import MZDBL, REVISION, SOURCES, accepts_baseline, valid_revisions
+    from search_source_registry import (
+        CATALOG_TREE_SOURCES, MZDBL, REVISION, SOURCES, TREE_SOURCES,
+        accepts_baseline, valid_revisions,
+    )
 
 # ═══════════════════════════════════════════════════════════
 # 配置
@@ -53,6 +60,7 @@ RECORD_KEY_MAP = {
     "Folder": "d",
     "Size": "s",
     "HasTxt": "t",
+    "Storage": "p",
 }
 
 TREE_KEY_MAP = {
@@ -70,6 +78,7 @@ BROWSER_KEY_MAP = {
     "ext": "e",
     "hasTxt": "t",
     "size": "s",
+    "storage": "p",
 }
 
 SEARCH_DATA_VERSION = 2
@@ -166,6 +175,9 @@ def encode_url_path(raw_path: str) -> str:
 
 
 def build_relative_path(record: dict) -> str:
+    storage = record.get("Storage")
+    if isinstance(storage, str) and storage:
+        return storage
     filename = record.get("File", "")
     extension = record.get("Extension", "")
     full_name = f"{filename}.{extension}" if extension else filename
@@ -174,7 +186,7 @@ def build_relative_path(record: dict) -> str:
 
 
 def encode_record(record: dict) -> dict:
-    return {
+    encoded = {
         RECORD_KEY_MAP["Repo"]: record.get("Repo", ""),
         RECORD_KEY_MAP["File"]: record.get("File", ""),
         RECORD_KEY_MAP["Extension"]: record.get("Extension", ""),
@@ -182,6 +194,10 @@ def encode_record(record: dict) -> dict:
         RECORD_KEY_MAP["Size"]: record.get("Size", ""),
         RECORD_KEY_MAP["HasTxt"]: record.get("HasTxt", False),
     }
+    storage = record.get("Storage")
+    if isinstance(storage, str) and storage:
+        encoded[RECORD_KEY_MAP["Storage"]] = storage
+    return encoded
 
 
 def encode_search_payload(records: list[dict]) -> dict:
@@ -202,14 +218,18 @@ def encode_search_payload(records: list[dict]) -> dict:
             folder_ids[folder_tuple] = len(folders)
             folders.append(list(folder_tuple))
 
-        encoded_records.append([
+        encoded = [
             repo_ids[repo],
             record.get("File", ""),
             record.get("Extension", ""),
             folder_ids[folder_tuple],
             record.get("Size", ""),
             1 if record.get("HasTxt", False) else 0,
-        ])
+        ]
+        storage = record.get("Storage")
+        if isinstance(storage, str) and storage:
+            encoded.append(storage)
+        encoded_records.append(encoded)
 
     return {
         "v": SEARCH_DATA_VERSION,
@@ -244,12 +264,16 @@ def encode_browser_folder_item(item: dict) -> dict:
 
 
 def encode_browser_file_item(item: dict) -> dict:
-    return {
+    encoded = {
         BROWSER_KEY_MAP["name"]: item.get("name", ""),
         BROWSER_KEY_MAP["ext"]: item.get("ext", ""),
         BROWSER_KEY_MAP["hasTxt"]: item.get("hasTxt", False),
         BROWSER_KEY_MAP["size"]: item.get("size", ""),
     }
+    storage = item.get("storage")
+    if isinstance(storage, str) and storage:
+        encoded[BROWSER_KEY_MAP["storage"]] = storage
+    return encoded
 
 
 def encode_folder_browser(browser_by_repo: dict) -> dict:
@@ -485,6 +509,156 @@ def tree_records(repo: str, revision: str, token: str) -> list[dict]:
     return records
 
 
+TREE_METADATA_NAMES = frozenset({"README.md", ".gitattributes", "直接目录.txt", "树形目录.txt", "mul.py", "names.txt"})
+
+
+def _pinned_tree_page_allowed(base_url: str, url: str, seen_pages: set[str], recursive: str) -> bool:
+    page_root, _, query = url.partition("?")
+    parsed_query = urllib.parse.parse_qs(query)
+    page_url, base = urllib.parse.urlsplit(page_root), urllib.parse.urlsplit(base_url)
+    same_pinned_path = (page_url.scheme == base.scheme and page_url.netloc == base.netloc
+                        and urllib.parse.unquote(page_url.path) == urllib.parse.unquote(base.path))
+    return (same_pinned_path and url not in seen_pages
+            and parsed_query.get("recursive", ["false"]) == [recursive])
+
+
+def _source_tree_listing(repo: str, revision: str, token: str) -> list[dict] | None:
+    base = f"{API_DATASETS}/{repo}/tree/{revision}"
+    url = f"{base}?recursive=true&limit=1000"
+    seen_pages: set[str] = set()
+    items: list[dict] = []
+    while url:
+        if not _pinned_tree_page_allowed(base, url, seen_pages, "true"):
+            return None
+        seen_pages.add(url)
+        data, next_url = http_get_json_page(url, token)
+        if not isinstance(data, list):
+            return None
+        for item in data:
+            path = item.get("path") if isinstance(item, dict) else None
+            if (not isinstance(path, str) or not path or path.startswith("/") or "\\" in path
+                    or item.get("type") not in ("file", "directory")
+                    or any(part in {"", ".", ".."} for part in path.split("/"))):
+                return None
+            items.append(item)
+        url = urllib.parse.urljoin(url, next_url) if next_url else ""
+    return items
+
+
+def _tree_file_text(url: str, token: str) -> str:
+    req = _make_request(url, token)
+    with _open_with_retries(req, timeout=60) as response:
+        raw = response.read()
+    if raw.startswith(b"version https://git-lfs.github.com/spec"):
+        raise ValueError("names.txt was not served as file contents")
+    return raw.decode("utf-8-sig")
+
+
+def _fetch_names_file(repo: str, revision: str, path: str, token: str) -> list[str]:
+    url = f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote(path, safe='/')}"
+    text = _tree_file_text(url, token)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines
+
+
+def _display_folder_name(name: str) -> str:
+    cleaned = "".join(" " if ord(char) < 32 or ord(char) == 127 else char for char in name).strip()
+    cleaned = cleaned.replace("/", "／").replace("\\", "＼")
+    return cleaned if cleaned and cleaned not in {".", ".."} else "_"
+
+
+def _split_tree_filename(filename: str) -> tuple[str, str]:
+    stem, dot, extension = filename.rpartition(".")
+    if dot and stem:
+        return stem, extension.lower()
+    return filename, ""
+
+
+def tree_source_records(repo: str, revision: str, token: str) -> list[dict] | None:
+    """Build records from a pinned Hub tree, applying generic names.txt displays."""
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        return None
+    items = _source_tree_listing(repo, revision, token)
+    if items is None:
+        return None
+    children_by_dir: dict[str, list[tuple[str, dict]]] = {}
+    directory_paths: set[str] = {""}
+    names_paths: dict[str, str] = {}
+    for item in items:
+        path = item["path"]
+        parent, _, name = path.rpartition("/")
+        if item["type"] == "directory":
+            directory_paths.add(path)
+        if path.startswith(".") or any(part.startswith(".") for part in path.split("/")):
+            continue
+        if item["type"] == "file" and name == "names.txt":
+            names_paths[parent] = path
+            continue
+        children_by_dir.setdefault(parent, []).append((name, item))
+    names_by_dir: dict[str, list[str]] = {}
+    if names_paths:
+        with ThreadPoolExecutor(max_workers=min(8, len(names_paths))) as pool:
+            futures = {pool.submit(_fetch_names_file, repo, revision, path, token): directory
+                       for directory, path in names_paths.items()}
+            for future, directory in futures.items():
+                try:
+                    names_by_dir[directory] = future.result()
+                except Exception as error:
+                    print(f"   ❌ names.txt 读取失败 [{names_paths[directory]}]: {error}")
+                    return None
+    mapped_names: dict[tuple[str, str], str] = {}
+    for directory, lines in names_by_dir.items():
+        claimed: set[int] = set()
+        for child_name, item in children_by_dir.get(directory, []):
+            if child_name in TREE_METADATA_NAMES:
+                continue
+            if item["type"] == "directory":
+                raw_stem = child_name
+            else:
+                raw_stem, _ = _split_tree_filename(child_name)
+            if not raw_stem.isdigit():
+                continue
+            index = int(raw_stem)
+            if index < 0 or index >= len(lines) or index in claimed:
+                return None
+            claimed.add(index)
+            mapped_names[(directory, child_name)] = lines[index]
+    display_dirs: dict[str, list[str]] = {"": []}
+    for path in sorted(directory_paths, key=lambda value: (value.count("/") if value else -1, value)):
+        if not path:
+            continue
+        parent, _, name = path.rpartition("/")
+        parent_display = display_dirs.get(parent)
+        if parent_display is None:
+            return None
+        mapped = mapped_names.get((parent, name))
+        display_dirs[path] = parent_display + [_display_folder_name(mapped if mapped is not None else name)]
+    records: list[dict] = []
+    for parent, children in children_by_dir.items():
+        if parent and parent not in display_dirs:
+            return None
+        parent_display = display_dirs.get(parent, [])
+        for name, item in children:
+            if item["type"] != "file" or name in TREE_METADATA_NAMES or name.startswith("."):
+                continue
+            raw_stem, extension = _split_tree_filename(name)
+            display_stem = _display_folder_name(mapped_names.get((parent, name), raw_stem))
+            display_filename = f"{display_stem}.{extension}" if extension else display_stem
+            display_path = "/".join([*parent_display, display_filename]) if parent_display else display_filename
+            storage_path = item["path"]
+            record = {
+                "Repo": repo, "File": display_stem, "Extension": extension,
+                "Folder": list(parent_display), "Size": item.get("size") or "", "HasTxt": False,
+            }
+            if display_path != storage_path:
+                record["Storage"] = storage_path
+            records.append(record)
+    if not records:
+        return None
+    records.sort(key=lambda record: (record["Folder"], record["File"], record["Extension"], record.get("Storage", "")))
+    return records
+
+
 def _directory_line_path(line):
     line=line.strip()
     if not line or line.startswith("#"):
@@ -561,11 +735,12 @@ def get_repo_sha(repo: str, token: str) -> str:
     MZDBL 仅通过仓库元数据确认版本。返回空字符串表示获取失败。
     """
     url = f"{API_DATASETS}/{repo}"
-    if repo == MZDBL:
+    tree_source = repo in TREE_SOURCES
+    if tree_source:
         url += "?expand=sha"
     data = http_get_json(url, token)
     sha = data.get("sha", "") if isinstance(data, dict) else ""
-    if repo == MZDBL:
+    if tree_source:
         return sha if isinstance(sha, str) and REVISION.fullmatch(sha) else ""
     if sha:
         return sha
@@ -615,12 +790,15 @@ def build_folder_tree(records: list[dict]) -> dict:
         if dir_path not in browser_by_repo[repo]:
             browser_by_repo[repo][dir_path] = {"folders": [], "files": [], "current_path": dir_path}
 
-        browser_by_repo[repo][dir_path]["files"].append({
+        browser_file = {
             "name": rec.get("File", ""),
             "ext": rec.get("Extension", ""),
             "hasTxt": rec.get("HasTxt", False),
             "size": rec.get("Size", ""),
-        })
+        }
+        if rec.get("Storage"):
+            browser_file["storage"] = rec["Storage"]
+        browser_by_repo[repo][dir_path]["files"].append(browser_file)
 
         node = root
         parent_path = ""
@@ -788,6 +966,13 @@ def _fill_catalog_sizes(repo,revision,token,repo_records,all_paths,skip_sizes):
 
 def _process_repo_catalog(repo,revision,token,verified_revisions,skip_sizes,articles):
     print(f"\n📥 处理仓库: {repo}")
+    if repo in CATALOG_TREE_SOURCES:
+        records = tree_source_records(repo, revision, token)
+        if records is None:
+            print("   ❌ 固定版本的文件树或 names.txt 无法完整读取，停止同步")
+            return [], True
+        print(f"   ✅ 文件树重建 {len(records)} 条记录")
+        return records, False
     txt_url=f"{RAW_BASE}/{repo}/resolve/{revision}/{urllib.parse.quote('直接目录.txt')}"
     print(f"   📄 下载: {txt_url}")
     txt_content=http_get_text(txt_url,token)

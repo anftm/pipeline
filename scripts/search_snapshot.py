@@ -112,12 +112,18 @@ def _verify_corpus_shape(payload) -> None:
 
 
 def _corpus_row_fields(row, payload: dict) -> tuple[str, str, str]:
-    if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int
+    if (not isinstance(row, list) or len(row) not in (6, 7) or type(row[0]) is not int
             or not 0 <= row[0] < len(payload['rp']) or not isinstance(row[1], str)
             or not isinstance(row[2], str) or type(row[3]) is not int
             or not 0 <= row[3] < len(payload['fd']) or row[5] not in (0, 1)
             or type(row[5]) is not int):
         raise ValueError('invalid compact search record')
+    if len(row) == 7:
+        storage = row[6]
+        if (not isinstance(storage, str) or not storage or storage.startswith('/')
+                or '\\' in storage or '\x00' in storage
+                or any(part in {'', '.', '..'} for part in storage.split('/'))):
+            raise ValueError('invalid compact search record storage path')
     return row[1], payload['rp'][row[0]], '/'.join(payload['fd'][row[3]])
 
 

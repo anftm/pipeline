@@ -210,7 +210,7 @@ def _validate_inspected_corpus(summary, details, generation, source_revisions, r
 def _filtered_row(row, key, selected_by_key, budget):
     if budget is None:
         return row
-    return [*row[:4], selected_by_key[key]['bytes'], row[5]]
+    return [*row[:4], selected_by_key[key]['bytes'], *row[5:]]
 
 
 def _filtered_payload(payload, records, selected_by_key, budget):

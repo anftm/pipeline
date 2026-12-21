@@ -43,7 +43,7 @@ def _decode_search_record(item, repos, folders):
         return None
     repo = _pick_indexed(repos, item[0], "")
     folder = _pick_indexed(folders, item[3], [])
-    return {
+    record = {
         "Repo": repo,
         "File": item[1],
         "Extension": item[2],
@@ -51,6 +51,9 @@ def _decode_search_record(item, repos, folders):
         "Size": item[4],
         "HasTxt": bool(item[5]),
     }
+    if len(item) > 6 and isinstance(item[6], str) and item[6]:
+        record["Storage"] = item[6]
+    return record
 
 
 def decode_search_payload(data):
@@ -86,14 +89,18 @@ def encode_search_payload(records: list[dict]) -> dict:
             folder_ids[folder_tuple] = len(folders)
             folders.append(list(folder_tuple))
 
-        encoded_records.append([
+        encoded = [
             repo_ids[repo],
             record.get("File", ""),
             record.get("Extension", ""),
             folder_ids[folder_tuple],
             record.get("Size", ""),
             1 if record.get("HasTxt", False) else 0,
-        ])
+        ]
+        storage = record.get("Storage")
+        if isinstance(storage, str) and storage:
+            encoded.append(storage)
+        encoded_records.append(encoded)
 
     return {
         "v": SEARCH_DATA_VERSION,
@@ -105,10 +112,14 @@ def encode_search_payload(records: list[dict]) -> dict:
 
 def trim_initial_results(records: list[dict]) -> list[dict]:
     keys = ("Repo", "File", "Extension", "Folder", "Size", "HasTxt")
-    return [
-        {key: record.get(key, [] if key == "Folder" else "") for key in keys}
-        for record in records
-    ]
+    results = []
+    for record in records:
+        item = {key: record.get(key, [] if key == "Folder" else "") for key in keys}
+        storage = record.get("Storage")
+        if isinstance(storage, str) and storage:
+            item["Storage"] = storage
+        results.append(item)
+    return results
 
 
 def build_initial_payload(records: list[dict], repo: str | None = None) -> dict:

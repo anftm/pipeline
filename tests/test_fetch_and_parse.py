@@ -9,7 +9,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +191,9 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "http_get_text", return_value="Book.docx\n"), \
                     patch.object(self.module, "mzdbl_records", return_value=[
                         self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
+                    patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
+                        {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
+                         "Size": 1, "HasTxt": False}]), \
                     patch.object(self.module, "batch_get_sizes", return_value={}), \
                     patch.object(self.module.time, "sleep"), \
                     patch.dict(os.environ, {"SEARCH_BASELINE_FILE": str(baseline),
@@ -237,6 +240,9 @@ class FetchAndParseTests(unittest.TestCase):
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
                  patch.object(self.module, "mzdbl_records", return_value=[
                      self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
+                 patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
+                     {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
+                      "Size": 1, "HasTxt": False}]), \
                  patch.object(self.module, "tree_records", return_value=[]), \
                  patch.object(self.module, "batch_get_sizes", return_value={}), \
                  patch.dict(os.environ, {"FORCE_SYNC": "true"}, clear=True):
@@ -265,6 +271,9 @@ class FetchAndParseTests(unittest.TestCase):
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
                  patch.object(self.module, "mzdbl_records", return_value=[
                      self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
+                 patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
+                     {"Repo": repo, "File": "TreeItem", "Extension": "pdf", "Folder": [],
+                      "Size": 1, "HasTxt": False}]), \
                  patch.object(self.module, "http_get_json_page", return_value=(tree, "")), \
                  patch.object(self.module.time, "sleep"), \
                  patch.object(self.module, "batch_get_sizes", return_value={}), \
@@ -297,13 +306,20 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, 'get_repo_sha', side_effect=AssertionError('must not read heads')), \
                     patch.object(self.module, 'http_get_text', side_effect=get_text), \
                     patch.object(self.module, 'mzdbl_records', return_value=[]), \
+                    patch.object(self.module, 'tree_source_records', side_effect=lambda repo, revision, token: [
+                        {'Repo': repo, 'File': 'Item', 'Extension': 'pdf', 'Folder': [],
+                         'Size': 1, 'HasTxt': False}]) as tree_records, \
                     patch.object(self.module, 'batch_get_sizes', return_value={}), \
                     patch.object(self.module.time, 'sleep'), \
                     patch.dict(os.environ, {'SEARCH_GENERATION': 'd' * 64, 'FORCE_SYNC': 'true',
                                             'GITHUB_OUTPUT': str(output)}, clear=True):
                 self.assertEqual(self.module.main(), 0)
             self.assertEqual(json.loads(state.read_text()), pinned)
+            for repo in self.module.CATALOG_TREE_SOURCES:
+                self.assertIn(((repo), pinned[repo], ''), [call.args for call in tree_records.call_args_list])
             for repo, revision in pinned.items():
+                if repo in self.module.CATALOG_TREE_SOURCES:
+                    continue
                 self.assertTrue(any(f'/datasets/{repo}/resolve/{revision}/' in url for url in catalog_urls), repo)
 
     def test_catalog_and_sizes_are_fetched_from_the_captured_revision(self):
@@ -332,6 +348,9 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "http_get_text", side_effect=get_text), \
                     patch.object(self.module, "mzdbl_records", return_value=[
                         self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
+                    patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
+                        {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
+                         "Size": 1, "HasTxt": False}]) as tree_records, \
                     patch.object(self.module, "batch_get_sizes", side_effect=get_sizes), \
                     patch.object(self.module.time, "sleep"), \
                     patch.dict(os.environ, {"FORCE_SYNC": "true"}, clear=True):
@@ -340,6 +359,9 @@ class FetchAndParseTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertTrue(all("/resolve/captured-sha/" in url for url in catalog_urls))
             self.assertTrue(all(revision == "captured-sha" for _, revision, _ in size_calls))
+            self.assertEqual([call.args[0] for call in tree_records.call_args_list],
+                             list(self.module.CATALOG_TREE_SOURCES))
+            self.assertTrue(all(call.args[1] == "captured-sha" for call in tree_records.call_args_list))
 
 
 if __name__ == "__main__":

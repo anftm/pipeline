@@ -16,6 +16,10 @@ on:
       - scripts/fetch_and_parse.py
       - scripts/search_source_registry.py
       - tests/test_search_source_additions.py
+      - tests/test_tree_source_catalog.py
+      - scripts/search_generation.py
+      - scripts/search_snapshot.py
+      - scripts/reader_assets.py
       - scripts/search_daily_journal.py
       - scripts/search_space_transition.py
       - tests/test_search_space_transition.py
@@ -219,6 +223,6 @@ jobs:
       - name: Verify candidate Space build pin and Reader canary download bounds
         run: python -B -m unittest -v tests.test_search_space_build_workflow tests.test_reader_boost_downloads
       - name: Verify pinned source addition and first publication
-        run: python -B -m unittest -v tests.test_search_source_additions tests.test_search_source_watch
+        run: python -B -m unittest -v tests.test_search_source_additions tests.test_search_source_watch tests.test_tree_source_catalog
       - name: Verify Reader maintenance, fences and timed deletion policy
         run: python -B -m unittest -v tests.test_reader_gc_activation tests.test_reader_gc_maintenance tests.test_reader_gc_graph tests.test_reader_gc_collect tests.test_reader_gc_stream tests.test_reader_lifecycle tests.test_reader_legacy_compact tests.test_reader_document_reset tests.test_reader_gc_chm_window tests.test_chm_gc_terminal_guard tests.test_reader_maintenance_queue_contract tests.test_reader_rollback_retirement tests.test_reader_abandoned_retirement tests.test_reader_processing_retirement tests.test_reader_legacy_image_cleanup

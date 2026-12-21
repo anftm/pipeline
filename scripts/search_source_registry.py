@@ -9,7 +9,12 @@ PREVIOUS_SOURCES = (
 )
 MZDBL = 'VoiceOfML/MZDBL-Library'
 ADDED_SOURCES = ('VoiceOfML/Scan-m', MZDBL)
-SOURCES = PREVIOUS_SOURCES + ADDED_SOURCES
+# Tree-backed sources read pinned Hub listings rather than committed catalogues.
+CATALOG_TREE_SOURCES = ('VoiceOfML/VOMEDIA', 'VoiceOfML/VOMPAPER')
+NEW_SOURCES = CATALOG_TREE_SOURCES
+TREE_SOURCES = (MZDBL, *CATALOG_TREE_SOURCES)
+SOURCES = PREVIOUS_SOURCES + ('VoiceOfML/Scan-m',) + CATALOG_TREE_SOURCES + (MZDBL,)
+PUBLISHED_BASELINES = (PREVIOUS_SOURCES, PREVIOUS_SOURCES + ADDED_SOURCES)
 REVISION = re.compile(r'[a-f0-9]{40}\Z')
 
 
@@ -19,7 +24,9 @@ def valid_revisions(value, expected):
 
 
 def accepts_baseline(value, expected):
-    """Allow the exact ten-source parent only when reading a published baseline."""
-    return valid_revisions(value, expected) or (
-        set(expected) == set(SOURCES) and valid_revisions(value, PREVIOUS_SOURCES)
+    """Allow exact previously published source sets while reading a baseline."""
+    if valid_revisions(value, expected):
+        return True
+    return tuple(expected) == SOURCES and any(
+        valid_revisions(value, baseline) for baseline in PUBLISHED_BASELINES
     )

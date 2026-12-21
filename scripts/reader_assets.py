@@ -375,11 +375,17 @@ def decode_search_payload(data) -> list[dict]:
             continue
         repo = repos[item[0]] if isinstance(item[0], int) and 0 <= item[0] < len(repos) else ""
         folder = folders[item[3]] if isinstance(item[3], int) and 0 <= item[3] < len(folders) else []
-        records.append({"Repo": repo, "File": item[1], "Extension": item[2], "Folder": folder, "Size": item[4]})
+        record = {"Repo": repo, "File": item[1], "Extension": item[2], "Folder": folder, "Size": item[4]}
+        if len(item) > 6 and isinstance(item[6], str) and item[6]:
+            record["Storage"] = item[6]
+        records.append(record)
     return records
 
 
 def relative_path(record: dict) -> str:
+    storage = record.get("Storage")
+    if isinstance(storage, str) and storage:
+        return storage
     name, extension = str(record.get("File") or ""), str(record.get("Extension") or "")
     filename = f"{name}.{extension}" if extension else name
     folders = [str(part) for part in (record.get("Folder") or [])]

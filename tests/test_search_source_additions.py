@@ -13,7 +13,8 @@ from scripts import reader_format_backlog, search_generation
 
 MZDBL = sources.MZDBL
 OLD = dict.fromkeys(sources.PREVIOUS_SOURCES, 'a' * 40)
-NEW = {**OLD, **dict.fromkeys(sources.ADDED_SOURCES, 'b' * 40)}
+PUBLISHED = {**OLD, **dict.fromkeys(sources.ADDED_SOURCES, 'b' * 40)}
+NEW = {**PUBLISHED, **dict.fromkeys(sources.NEW_SOURCES, 'c' * 40)}
 REVISION = NEW[MZDBL]
 ROOT = f'{fetch.API_DATASETS}/{MZDBL}/tree/{REVISION}'
 FIRST = f'{ROOT}?recursive=false&limit=1000'
@@ -34,13 +35,16 @@ def tree_file(path, size=123):
 
 class SourceAdditionsTests(unittest.TestCase):
     def test_watch_accepts_only_exact_legacy_or_complete_published_heads(self):
-        for baseline in (OLD, NEW):
+        for baseline in (OLD, PUBLISHED, NEW):
             result = watch.inspect(observe=lambda: {'generation': '1' * 64, 'source_revisions': baseline},
                                    revision=lambda repo, _: NEW[repo], token='')
-            self.assertEqual(result['changed'], [] if baseline == NEW else sorted(sources.ADDED_SOURCES))
+            expected = sorted(repo for repo in sources.SOURCES if baseline.get(repo) != NEW[repo])
+            self.assertEqual(result['changed'], expected)
             self.assertEqual(result['remote_writes'], 0)
         missing_mzdbl = {repo: sha for repo, sha in NEW.items() if repo != MZDBL}
-        for baseline in (missing_mzdbl, {**OLD, MZDBL: REVISION}, {**OLD, 'VoiceOfML/Unknown': REVISION},
+        missing_tree = {repo: sha for repo, sha in NEW.items() if repo != sources.CATALOG_TREE_SOURCES[0]}
+        for baseline in (missing_mzdbl, missing_tree, {**OLD, MZDBL: REVISION},
+                         {**OLD, 'VoiceOfML/Unknown': REVISION},
                          dict(list(OLD.items())[:-1]), {**OLD, next(iter(OLD)): 'x' * 40}):
             with self.subTest(keys=baseline.keys()), self.assertRaisesRegex(ValueError, 'revision set'):
                 watch.inspect(observe=lambda: {'source_revisions': baseline}, token='')
@@ -49,11 +53,16 @@ class SourceAdditionsTests(unittest.TestCase):
 
     def test_directory_snapshot_includes_mzdbl_without_catalogue_work(self):
         process_repo = update_dirs.process_repo
-        mzdbl_path = f'datasets/{MZDBL}'
-        git = Mock(return_value=SimpleNamespace(returncode=0, stdout=f'{REVISION}\tHEAD\n', stderr=''))
+        tree_paths = {f'datasets/{repo}': repo for repo in sources.TREE_SOURCES}
+        by_short = {repo.split('/')[-1]: repo for repo in sources.SOURCES}
+
+        def git_call(cmd):
+            repo = by_short[cmd[-2].rsplit('/', 1)[-1]]
+            return SimpleNamespace(returncode=0, stdout=f'{NEW[repo]}\tHEAD\n', stderr='')
+        git = Mock(side_effect=git_call)
 
         def process(repo):
-            if repo == mzdbl_path:
+            if repo in tree_paths:
                 return process_repo(repo)
             return NEW[repo.removeprefix('datasets/')]
 
@@ -67,9 +76,12 @@ class SourceAdditionsTests(unittest.TestCase):
                 self.assertEqual(update_dirs.main(), 0)
                 self.assertEqual(json.loads(path.read_text()), NEW)
                 self.assertEqual(update.call_args_list, [call(f'datasets/{repo}') for repo in sources.SOURCES])
-                git.assert_called_once_with(['git', 'ls-remote', f'https://huggingface.co/{mzdbl_path}', 'HEAD'])
+                self.assertEqual(
+                    git.call_args_list,
+                    [call(['git', 'ls-remote', f'https://huggingface.co/datasets/{repo}', 'HEAD'])
+                     for repo in sources.SOURCES if repo in sources.TREE_SOURCES])
                 generate.assert_not_called()
-                git.return_value.stdout = 'malformed HEAD'
+                git.side_effect = lambda cmd: SimpleNamespace(returncode=0, stdout='malformed HEAD', stderr='')
                 self.assertEqual(update_dirs.main(), 1)
                 self.assertFalse(path.exists())
 
@@ -182,7 +194,11 @@ class SourceAdditionsTests(unittest.TestCase):
             revisions.write_text(json.dumps(NEW))
             previous = baseline.read_bytes()
             state.write_bytes(previous)
-            catalogue_repos = [repo for repo in sources.SOURCES if repo != MZDBL]
+            tree_records = {repo: [{'Repo': repo, 'File': 'TreeItem', 'Extension': 'pdf',
+                                    'Folder': [], 'Size': 7, 'HasTxt': False}]
+                            for repo in sources.CATALOG_TREE_SOURCES}
+            catalogue_repos = [repo for repo in sources.SOURCES
+                               if repo != MZDBL and repo not in tree_records]
             missing_mzdbl = {repo: NEW[repo] for repo in catalogue_repos}
             pages = [([tree_file('README.md'), tree_file('Docs/nested.md'), tree_file('archive.zip'),
                        {'type': 'directory', 'path': 'folder.md'}, tree_file('Article.MD', 15)], NEXT),
@@ -203,6 +219,7 @@ class SourceAdditionsTests(unittest.TestCase):
                     patch.object(fetch.time, 'sleep'), \
                     patch.object(fetch, 'get_repo_sha', side_effect=lambda repo, _: NEW[repo]) as head, \
                     patch.object(fetch, 'http_get_json_page', side_effect=pages) as tree, \
+                    patch.object(fetch, 'tree_source_records', side_effect=lambda repo, revision, token: tree_records[repo]) as tree_source, \
                     patch.object(fetch, 'http_get_text', side_effect=catalogue) as text, \
                     patch.object(fetch, 'batch_get_sizes', return_value={
                         'Docs/Book.PDF': 456, 'Docs/Manual.chm': 88, 'Listed.md': 23}) as sizes:
@@ -231,8 +248,11 @@ class SourceAdditionsTests(unittest.TestCase):
                 sizes.reset_mock()
                 self.assertEqual(fetch.main(), 0)
             self.assertEqual(tree.call_args_list, [call(FIRST, ''), call(NEXT, '')])
-            self.assertEqual([c.args[0].split('/datasets/', 1)[1].split('/resolve/', 1)[0]
-                              for c in text.call_args_list], list(sources.SOURCES))
+            self.assertEqual(sorted(c.args[0].split('/datasets/', 1)[1].split('/resolve/', 1)[0]
+                                    for c in text.call_args_list),
+                             sorted([*catalogue_repos, MZDBL]))
+            self.assertEqual(tree_source.call_args_list,
+                             [call(repo, NEW[repo], '') for repo in sources.CATALOG_TREE_SOURCES] * 3)
             self.assertEqual(sizes.call_args_list,
                              [call(repo, NEW[repo], ['Docs/Book.PDF'], '') for repo in catalogue_repos]
                              + [call(MZDBL, REVISION, ['Docs/Book.PDF', 'Docs/Manual.chm', 'Listed.md'], '')])
@@ -249,6 +269,8 @@ class SourceAdditionsTests(unittest.TestCase):
             for repo in catalogue_repos:
                 record = reader_records[repo + '\0Docs/Book.PDF']
                 self.assertEqual((record['extension'], record['bytes'], record['revision']), ('pdf', 456, NEW[repo]))
+            for repo in sources.CATALOG_TREE_SOURCES:
+                self.assertEqual(reader_records[repo + '\0TreeItem.pdf']['revision'], NEW[repo])
             self.assertEqual(reader_records[MZDBL + '\0Article.MD']['revision'], REVISION)
             self.assertEqual(reader_records[MZDBL + '\0Docs/Manual.chm']['bytes'], 88)
             self.assertEqual(reader_records[MZDBL + '\0Listed.md']['bytes'], 23)
@@ -259,4 +281,4 @@ class SourceAdditionsTests(unittest.TestCase):
             revisions.write_text(json.dumps(NEW))
             stage = search_generation.build_generation(*inputs)
             self.assertEqual(stage['source_revisions'], NEW)
-            self.assertEqual(stage['record_count'], len(catalogue_repos) + 5)
+            self.assertEqual(stage['record_count'], len(catalogue_repos) + len(tree_records) + 5)
