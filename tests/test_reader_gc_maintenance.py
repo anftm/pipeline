@@ -93,6 +93,11 @@ class MaintenanceTests(unittest.TestCase):
               for value in ('../pages/', '/pages/', 'pages/image', 'pages//image/', [])),
             *({'scope': scope, 'path_prefix': 'pages/image/', 'resume_run': config}
               for scope, config in (('page-plan', plan), ('page-apply', json.dumps(apply)))),
+            *({'scope': 'retired-assets', **option}
+              for option in ({'workers': 0}, {'workers': 9}, {'workers': True},
+                             {'batch_size': 0}, {'batch_size': 1001}, {'batch_size': '500'})),
+            {'scope': 'page-plan', 'resume_run': plan, 'workers': 8},
+            {'scope': 'page-apply', 'resume_run': json.dumps(apply), 'batch_size': 1000},
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'journal.json'
@@ -183,6 +188,24 @@ class MaintenanceTests(unittest.TestCase):
             with patch.object(maintenance, 'recover') as recover:
                 with self.assertRaisesRegex(ValueError, 'scheduled collection'):
                     maintenance.run(path, scope='retired-assets', path_prefix='pages/image/', scheduled=True)
+                recover.assert_not_called()
+                self.assertFalse(path.exists())
+
+    def test_deletion_workers_and_batch_size_are_forwarded_and_scheduled_rejects_them(self):
+        with self.collector_window() as (path, state):
+            maintenance.run(path, scope='retired-assets', workers=8, batch_size=1000,
+                            preserve_queued_runs=True)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved['collector_inputs']['workers'], '8')
+            self.assertEqual(saved['collector_inputs']['batch_size'], '1000')
+            self.assertEqual(state['dispatches'][0]['inputs']['workers'], '8')
+            self.assertEqual(state['dispatches'][0]['inputs']['batch_size'], '1000')
+            self.assertTrue(saved['restored'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'journal.json'
+            with patch.object(maintenance, 'recover') as recover:
+                with self.assertRaisesRegex(ValueError, 'scheduled collection'):
+                    maintenance.run(path, scope='retired-assets', workers=8, scheduled=True)
                 recover.assert_not_called()
                 self.assertFalse(path.exists())
 

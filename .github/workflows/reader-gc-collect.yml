@@ -51,6 +51,14 @@ on:
         description: Optional normalized directory prefix for a bounded retired-asset collection
         type: string
         default: ''
+      workers:
+        description: Parallel deletion workers (1-8); defaults to 4
+        type: string
+        default: '4'
+      batch_size:
+        description: Objects per deletion batch (1-1000); defaults to 500
+        type: string
+        default: '500'
 
 permissions:
   contents: read
@@ -110,6 +118,8 @@ jobs:
           RESUME_RUN: ${{ inputs.resume_run }}
           AUTO_RESUME: ${{ inputs.auto_resume }}
           PATH_PREFIX: ${{ inputs.path_prefix || '' }}
+          WORKERS: ${{ inputs.workers || '4' }}
+          BATCH_SIZE: ${{ inputs.batch_size || '500' }}
           SCHEDULED_APPLY_ENABLED: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
@@ -124,6 +134,8 @@ jobs:
           esac
           [[ "$GRACE_DAYS" =~ ^[0-9]+$ ]] || exit 1
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "${WORKERS:-4}" =~ ^[1-8]$ ]] || exit 1
+          [[ "${BATCH_SIZE:-500}" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || exit 1
           if [[ "$SCOPE" == page-plan ]]; then
             mkdir -p output/gc/page-plan
             python -c 'import json,os,pathlib; v=json.loads(os.environ["RESUME_RUN"]); assert set(v)=={"paths"}; pathlib.Path("output/gc/page-plan/paths.json").write_text(json.dumps(v["paths"]))'
@@ -170,6 +182,8 @@ jobs:
           if [[ "$SCOPE" == scheduled-retired-assets ]]; then args+=(--scheduled-retired-assets); fi
           if [[ "$SCOPE" == retired-catalog-snapshots ]]; then args+=(--retired-snapshots-only); fi
           if [[ -n "${PATH_PREFIX:-}" ]]; then args+=(--path-prefix "$PATH_PREFIX"); fi
+          if [[ "${WORKERS:-4}" != 4 ]]; then args+=(--workers "$WORKERS"); fi
+          if [[ "${BATCH_SIZE:-500}" != 500 ]]; then args+=(--batch-size "$BATCH_SIZE"); fi
           python -u scripts/reader_gc_collect.py "${args[@]}"
       - uses: actions/upload-artifact@v7
         if: always() && inputs.scope == 'page-plan'

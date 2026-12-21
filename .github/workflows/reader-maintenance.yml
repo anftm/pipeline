@@ -36,6 +36,14 @@ on:
         description: Optional normalized directory prefix for a bounded retired-asset collection
         type: string
         default: ''
+      workers:
+        description: Parallel deletion workers (1-8); defaults to 4
+        type: string
+        default: '4'
+      batch_size:
+        description: Objects per deletion batch (1-1000); defaults to 500
+        type: string
+        default: '500'
 
 permissions:
   contents: read
@@ -89,9 +97,13 @@ jobs:
           SCHEDULED_APPLY_ENABLED: ${{ vars.READER_GC_24H_APPLY_ENABLED }}
           SCHEDULED_POLICY: ${{ inputs.scheduled_policy || 'false' }}
           PATH_PREFIX: ${{ inputs.path_prefix || '' }}
+          WORKERS: ${{ inputs.workers || '4' }}
+          BATCH_SIZE: ${{ inputs.batch_size || '500' }}
           READER_GC_AUTOMATION_ENABLED: ${{ vars.READER_GC_AUTOMATION_ENABLED }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "${WORKERS:-4}" =~ ^[1-8]$ ]] || exit 1
+          [[ "${BATCH_SIZE:-500}" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || exit 1
           if [[ "$SCOPE" == obsolete-pdf-references || "$SCOPE" == obsolete-pdf-handoff ]]; then [[ "$EVENT_NAME" == workflow_dispatch ]]; fi
           if [[ "$EVENT_NAME" == schedule ]]; then
             args=(run --scheduled --journal output/maintenance/journal.json)
@@ -125,6 +137,8 @@ jobs:
           fi
           args=(run --journal output/maintenance/journal.json --limit "$LIMIT" --scope "$SCOPE" --resume-run "$RESUME_RUN")
           if [[ -n "${PATH_PREFIX:-}" ]]; then args+=(--path-prefix "$PATH_PREFIX"); fi
+          if [[ "${WORKERS:-4}" != 4 ]]; then args+=(--workers "$WORKERS"); fi
+          if [[ "${BATCH_SIZE:-500}" != 500 ]]; then args+=(--batch-size "$BATCH_SIZE"); fi
           if [[ "$PLAN_ONLY" == "true" ]]; then args+=(--plan-only); fi
           python -u scripts/reader_gc_maintenance.py "${args[@]}"
       - name: Recover recorded producer state after an interrupted orchestration

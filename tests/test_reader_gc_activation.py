@@ -19,6 +19,8 @@ class MaintenanceActivationTests(unittest.TestCase):
         self.assertEqual(inputs['resume_run']['default'], '')
         self.assertEqual(inputs['path_prefix']['type'], 'string')
         self.assertEqual(inputs['path_prefix']['default'], '')
+        self.assertEqual(inputs['workers']['default'], '4')
+        self.assertEqual(inputs['batch_size']['default'], '500')
         step = next(s for s in workflow['jobs']['maintain']['steps']
                     if s.get('name') == 'Pause producers, collect and restore')
         self.assertEqual(step['env']['RESUME_RUN'], "${{ inputs.resume_run || '' }}")
@@ -51,6 +53,13 @@ class MaintenanceActivationTests(unittest.TestCase):
                                      'PATH_PREFIX': 'pages/image/'}, capture_output=True, check=True)
                             self.assertEqual(prefixed.stdout.decode().split('\0')[:-1],
                                              expected + ['--path-prefix', 'pages/image/'])
+                            tuned = subprocess.run(['bash', '-eu', '-c',
+                                'python() { printf "%s\\0" "$@"; }\n' + step['run']],
+                                env={**os.environ, 'LIMIT': '0', 'SCOPE': scope, 'RESUME_RUN': config,
+                                     'PLAN_ONLY': plan_only, 'EVENT_NAME': 'workflow_dispatch',
+                                     'WORKERS': '8', 'BATCH_SIZE': '1000'}, capture_output=True, check=True)
+                            self.assertEqual(tuned.stdout.decode().split('\0')[:-1],
+                                             expected + ['--workers', '8', '--batch-size', '1000'])
                     else:
                         self.assertEqual(result.stdout.decode().split('\0')[:-1], expected)
         collector = yaml.safe_load(Path('.github/workflows/reader-gc-collect.yml').read_text())
@@ -105,6 +114,14 @@ class MaintenanceActivationTests(unittest.TestCase):
                 self.assertEqual(prefixed.stdout.decode().split('\0')[:-1],
                                  expected + ['--reader-only', '--scheduled-retired-assets',
                                              '--path-prefix', 'pages/image/'])
+                tuned = subprocess.run(['bash', '-eu', '-c', 'python() { printf "%s\\0" "$@"; };\n' + step['run']],
+                    env={**os.environ, 'APPLY': apply, 'GRACE_DAYS': '1', 'LIMIT': '0', 'STORAGE': 's3',
+                         'SCOPE': 'scheduled-retired-assets', 'READER_ONLY': 'true', 'RESUME_RUN': '',
+                         'AUTO_RESUME': 'false', 'SCHEDULED_APPLY_ENABLED': enabled,
+                         'WORKERS': '8', 'BATCH_SIZE': '1000'}, capture_output=True, check=True)
+                self.assertEqual(tuned.stdout.decode().split('\0')[:-1],
+                                 expected + ['--reader-only', '--scheduled-retired-assets',
+                                             '--workers', '8', '--batch-size', '1000'])
 
     def test_obsolete_reference_operation_requires_manual_write_selection(self):
         flow = yaml.safe_load(Path('.github/workflows/reader-maintenance.yml').read_text())

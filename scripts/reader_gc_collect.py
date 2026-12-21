@@ -860,8 +860,8 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
 def _check_scheduled_cli(parser, args):
     if (args.grace_days != 1 or args.storage != 's3' or args.retired_assets_only
             or args.retired_snapshots_only or args.auto_resume or args.resume_run
-            or args.path_prefix):
-        parser.error('scheduled collection requires --grace-days 1, S3 and no other scope or resume')
+            or args.path_prefix or (args.workers, args.batch_size) != (4, 500)):
+        parser.error('scheduled collection requires --grace-days 1, S3 and no other scope, resume or batching')
 
 
 def _parse_collect_args():
@@ -875,6 +875,7 @@ def _parse_collect_args():
     parser.add_argument("--storage", choices=("hub", "s3"), default="hub")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--batch-size', type=int, default=500)
     parser.add_argument('--resume-run', default='')
     parser.add_argument('--retired-assets-only', action='store_true')
     parser.add_argument('--auto-resume', action='store_true')
@@ -886,8 +887,9 @@ def _parse_collect_args():
     except ValueError as error:
         parser.error(str(error))
     if (args.grace_days < 0 or args.limit < 0 or not 1 <= args.workers <= 8
+            or not 1 <= args.batch_size <= 1000
             or args.resume_run and not re.fullmatch(r'[1-9][0-9]*', args.resume_run)):
-        parser.error("grace and limit must be non-negative")
+        parser.error("grace and limit must be non-negative; workers and batch size must be bounded")
     if args.scheduled_retired_assets:
         _check_scheduled_cli(parser, args)
     return args
@@ -1030,7 +1032,7 @@ def _collect_scanned_targets(store, fence, reference_graph, scanned, catalog, ar
     return collect(store, fence, reference_graph, scanned, catalog,
         grace_days=args.grace_days, limit=args.limit, apply=args.apply,
         checkpoint=checkpoint if args.apply else None, reader_only=args.reader_only,
-        workers=args.workers, resume=resume, scheduled=scheduled,
+        workers=args.workers, batch_size=args.batch_size, resume=resume, scheduled=scheduled,
         target_modified=(lambda bucket, path: s3_target_modified(store, bucket, path)) if scheduled else None,
         retirement_roots=retirement.targets(hints) if hints is not None else None,
         path_prefix=args.path_prefix)

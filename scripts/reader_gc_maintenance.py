@@ -536,12 +536,16 @@ def _validate_page_apply(config, apply):
         raise ValueError('page-apply requires a positive plan run, SHA256, stopped writers and apply=true')
 
 
-def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, path_prefix=''):
+def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, path_prefix='',
+                        workers=4, batch_size=500):
     """Reject malformed exact requests before recovery or producer isolation."""
     if scope not in {'unreferenced', 'retired-assets', 'page-plan', 'page-apply'}:
         raise ValueError('invalid automatic collection scope')
     if not isinstance(resume_run, str):
         raise ValueError('resume_run must be a JSON string')
+    if (type(workers) is not int or not 1 <= workers <= 8
+            or type(batch_size) is not int or not 1 <= batch_size <= 1000):
+        raise ValueError('workers and batch_size must be bounded')
     if scope not in {'page-plan', 'page-apply'}:
         if resume_run:
             raise ValueError('resume_run is only supported for exact page scopes')
@@ -553,6 +557,8 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, p
         return apply
     if path_prefix:
         raise ValueError('path_prefix is only supported for collection scopes')
+    if (workers, batch_size) != (4, 500):
+        raise ValueError('workers and batch_size are only supported for collection scopes')
     if type(limit) is not int or limit != 0 or isolated_callback is not None:
         raise ValueError('exact page scopes require limit=0 and no isolated callback')
     config = _page_configuration(resume_run)
@@ -564,7 +570,8 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, p
 
 
 def _new_maintenance_state(*, scope, limit, apply, resume_run, scheduled, isolated_callback,
-                           require_callback_commit, suppress_resume_dispatch, path_prefix=''):
+                           require_callback_commit, suppress_resume_dispatch, path_prefix='',
+                           workers=4, batch_size=500):
     state = {"version": 1, "kind": "reader-maintenance-journal", "repositories": {},
              "maintenance_id": uuid.uuid4().hex, "started_at": datetime.now(timezone.utc).isoformat()}
     if isolated_callback is None:
@@ -577,6 +584,10 @@ def _new_maintenance_state(*, scope, limit, apply, resume_run, scheduled, isolat
             inputs.update(resume_run=resume_run, auto_resume='false')
         if path_prefix:
             inputs['path_prefix'] = path_prefix
+        if workers != 4:
+            inputs['workers'] = str(workers)
+        if batch_size != 500:
+            inputs['batch_size'] = str(batch_size)
         state['collector_inputs'] = inputs
     if durable_store() is not None:
         # New durable windows record their exact v1 scope before isolation.
@@ -768,23 +779,25 @@ def _finish_window(path, state, central, original_scope, *, callback_handed_off,
 
 def run(path, *, limit=0, apply=None, scope='unreferenced', resume_run='', isolated_callback=None,
         suppress_resume_dispatch=False, preserve_queued_runs=False, require_callback_commit=False,
-        allow_staged_handoff=False, scheduled=False, path_prefix=''):
+        allow_staged_handoff=False, scheduled=False, path_prefix='', workers=4, batch_size=500):
     if apply is None:
         apply = not scheduled
     if scheduled:
         if (scope != 'unreferenced' or limit != 0 or resume_run or type(apply) is not bool
-                or isolated_callback is not None or path_prefix):
+                or isolated_callback is not None or path_prefix or (workers, batch_size) != (4, 500)):
             raise ValueError('scheduled collection does not accept manual scope, limit, callback or resume overrides')
         scope = 'retired-assets'  # limit=0 means all eligible objects; delete requests remain batched.
     apply = validate_collection(scope, resume_run, limit=limit, apply=apply,
-                                isolated_callback=isolated_callback, path_prefix=path_prefix)
+                                isolated_callback=isolated_callback, path_prefix=path_prefix,
+                                workers=workers, batch_size=batch_size)
     central = load_config()['publisher_repository']
     recover(path)
     if path.exists() and not json.loads(path.read_text()).get('restored'):
         raise RuntimeError('unfinished maintenance journal requires restoration first')
     state, original_scope = _new_maintenance_state(scope=scope, limit=limit, apply=apply, resume_run=resume_run,
         scheduled=scheduled, isolated_callback=isolated_callback, require_callback_commit=require_callback_commit,
-        suppress_resume_dispatch=suppress_resume_dispatch, path_prefix=path_prefix)
+        suppress_resume_dispatch=suppress_resume_dispatch, path_prefix=path_prefix,
+        workers=workers, batch_size=batch_size)
     journal(path, state)
     callback_handed_off = False
     try:
@@ -814,9 +827,13 @@ def _parse_arguments():
                         default='unreferenced')
     parser.add_argument('--resume-run', default='', help='Exact JSON configuration for page-plan/page-apply')
     parser.add_argument('--path-prefix', default='', help='Optional normalized directory prefix for a bounded plan')
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--batch-size', type=int, default=500)
     arguments = parser.parse_args()
     if arguments.limit < 0:
         parser.error("limit must be non-negative")
+    if not 1 <= arguments.workers <= 8 or not 1 <= arguments.batch_size <= 1000:
+        parser.error("workers and batch size must be bounded")
     if (arguments.expected_owner is not None or arguments.expected_maintenance_id is not None) \
             and arguments.operation != 'restore':
         parser.error('guarded owner and maintenance identity are only valid for restore')
@@ -844,7 +861,8 @@ if __name__ == '__main__':
         apply = arguments.scheduled_apply if arguments.scheduled else not arguments.plan_only
         run(arguments.journal, limit=arguments.limit, apply=apply,
             scope=arguments.scope, resume_run=arguments.resume_run, preserve_queued_runs=True,
-            scheduled=arguments.scheduled, path_prefix=arguments.path_prefix)
+            scheduled=arguments.scheduled, path_prefix=arguments.path_prefix,
+            workers=arguments.workers, batch_size=arguments.batch_size)
     else:
         restore(arguments.journal, expected_owner=arguments.expected_owner,
                 expected_maintenance_id=arguments.expected_maintenance_id)
