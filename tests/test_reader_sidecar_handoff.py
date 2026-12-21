@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import tempfile
 import threading
@@ -30,6 +31,29 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'reconciliation is pending'):
                     sidecar.main()
                 audit.assert_called_once(); upload.assert_not_called(); catalog.assert_not_called()
+
+    def test_s3_bucket_store_fs_reads_indexes_without_hf_resolver(self):
+        class Store:
+            objects = {('vomebook/reader-assets-v2', 'a.json'): b'{"files":[1]}'}
+
+            def read_bytes(self, bucket, path):
+                try:
+                    return self.objects[(bucket, path)]
+                except KeyError:
+                    raise FileNotFoundError(path) from None
+
+        with patch.dict(os.environ, {'HF_S3_ACCESS_KEY_ID': 'fixture',
+                                     'HF_S3_SECRET_ACCESS_KEY': 'fixture'}), \
+                patch('scripts.reader_bucket_store.S3BucketStore', return_value=Store()):
+            fs = sidecar._BucketStoreFS.from_environment()
+        self.assertIsInstance(fs, sidecar._BucketStoreFS)
+        with fs.open('hf://buckets/vomebook/reader-assets-v2/a.json', 'rb') as stream:
+            self.assertEqual(json.loads(stream.read()), {'files': [1]})
+        self.assertEqual(fs.read_bucket_json('vomebook/reader-assets-v2', 'a.json'), {'files': [1]})
+        with self.assertRaises(FileNotFoundError):
+            fs.open('hf://buckets/vomebook/reader-assets-v2/missing.json', 'rb')
+        with patch.dict(os.environ, {'HF_S3_ACCESS_KEY_ID': '', 'HF_S3_SECRET_ACCESS_KEY': ''}):
+            self.assertIsNone(sidecar._BucketStoreFS.from_environment())
 
     def test_every_sidecar_workflow_supplies_authoritative_s3_credentials(self):
         root = Path(__file__).resolve().parents[1] / '.github' / 'workflows'

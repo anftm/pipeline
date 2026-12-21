@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import io
 import json
 import os
 import tempfile
@@ -41,7 +42,37 @@ def arguments():
     return parser.parse_args()
 
 
-def read_json(fs: HfFileSystem, bucket: str, path: str) -> dict:
+class _BucketStoreFS:
+    """Read bucket objects through S3 when its credentials are present."""
+
+    def __init__(self, store):
+        self._store = store
+
+    @classmethod
+    def from_environment(cls):
+        if not (os.environ.get("HF_S3_ACCESS_KEY_ID")
+                and os.environ.get("HF_S3_SECRET_ACCESS_KEY")):
+            return None
+        try:
+            from .reader_bucket_store import S3BucketStore
+        except ImportError:
+            from reader_bucket_store import S3BucketStore
+        return cls(S3BucketStore())
+
+    def open(self, url, mode="rb"):
+        if mode != "rb" or not isinstance(url, str) or not url.startswith("hf://buckets/"):
+            raise ValueError("invalid bucket URL")
+        parts = url[len("hf://buckets/"):].split("/", 2)
+        if len(parts) != 3 or not all(parts):
+            raise ValueError("invalid bucket URL")
+        bucket = f"{parts[0]}/{parts[1]}"
+        return io.BytesIO(self._store.read_bytes(bucket, parts[2]))
+
+    def read_bucket_json(self, bucket, path):
+        return json.loads(self._store.read_bytes(bucket, path).decode("utf-8"))
+
+
+def read_json(fs, bucket: str, path: str) -> dict:
     with fs.open(f"hf://buckets/{bucket}/{path}", "rb") as stream:
         value = json.loads(stream.read().decode("utf-8"))
     if not isinstance(value, dict):
@@ -391,7 +422,7 @@ def main() -> int:
     token = os.environ.get("HF_TOKEN")
     if not token:
         raise RuntimeError("HF_TOKEN is required")
-    fs = HfFileSystem(token=token)
+    fs = _BucketStoreFS.from_environment() or HfFileSystem(token=token)
     index = build(fs, args.assets_bucket, args.pdf_bucket, args.derived_manifest,
                   args.render_manifest, args.ocr_manifest)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -441,9 +472,14 @@ def _stable_processing_indexes(args, fs, token, index):
                 *stream_processing_indexes(args.assets_bucket),
                 *static_pdf_processing_indexes(args.assets_bucket),
                 *ebook_chapter_indexes(args.assets_bucket)]
+    def read_control(bucket, path):
+        if isinstance(fs, _BucketStoreFS):
+            return fs.read_bucket_json(bucket, path)
+        return read_bucket_json(path, token, bucket=bucket)
+
     for bucket, path in controls:
         try:
-            payload = read_bucket_json(path, token, bucket=bucket)
+            payload = read_control(bucket, path)
         except FileNotFoundError:
             continue
         indexes.append(payload)
@@ -455,7 +491,7 @@ def _stable_processing_indexes(args, fs, token, index):
     if rebuilt != index:
         raise RuntimeError('canonical indexes changed while preparing sidecar handoff')
     for (bucket, path), original in index_inputs.items():
-        if read_bucket_json(path, token, bucket=bucket) != original:
+        if read_control(bucket, path) != original:
             raise RuntimeError('processing owner index changed while preparing sidecar handoff')
     return indexes
 
