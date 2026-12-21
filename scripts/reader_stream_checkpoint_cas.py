@@ -29,6 +29,7 @@ ROOT = re.compile(r'(?:'
     r'documents/web/(?:html|htm|mht|mhtml)/index\.json|'
     r'documents/spreadsheet/(?:xls|xlsx|csv|ods)/index\.json|'
     r'documents/office/(?:doc|docx|odt|rtf)/index\.json|'
+    r'documents/text/index\.json|'
     r'documents/pdf/(?:ppt|pptx|pps|wps|ps|tif|tiff)/index\.json)\Z')
 MAX_INDEX = 64 * 1024 * 1024
 

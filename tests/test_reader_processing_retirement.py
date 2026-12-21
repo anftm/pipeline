@@ -233,6 +233,11 @@ class ProcessingRetirementTests(unittest.TestCase):
         self.store.put(path, value)
         return value
 
+    def test_all_processing_index_paths_are_cas_allowlisted(self):
+        for path in processing.processing_index_paths():
+            with self.subTest(path=path):
+                self.assertIsNotNone(processing.checkpoints.ROOT.fullmatch(path))
+
     def test_detach_dry_run_only_plans_released_resolved_references(self):
         checkpoints = FakeCheckpoints(self.store)
         before = copy.deepcopy(self.store.objects)
