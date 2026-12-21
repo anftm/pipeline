@@ -282,7 +282,10 @@ def _validate_detach_options(options):
 
 
 def _default_s3():
-    from .reader_bucket_store import S3BucketStore
+    try:
+        from .reader_bucket_store import S3BucketStore
+    except ImportError:
+        from reader_bucket_store import S3BucketStore
     return S3BucketStore()
 
 
@@ -501,7 +504,10 @@ def retire_processing_roots(store, options, *, apply=False, conditional_store=No
         return _processing_report(prepared, options, applied=False, outcome="planned")
     publication.assert_writer(store)
     if conditional_store is None:
-        from .reader_page_history_store import ConditionalPageHistoryStore
+        try:
+            from .reader_page_history_store import ConditionalPageHistoryStore
+        except ImportError:
+            from reader_page_history_store import ConditionalPageHistoryStore
         conditional_store = ConditionalPageHistoryStore(store)
     before, token = conditional_store.read_for_update(ASSETS, STATE)
     if before is None:
