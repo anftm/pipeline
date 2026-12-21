@@ -43,6 +43,8 @@ CONSUMERS = "reader-index/reader_gc_consumers.json"
 # Only the legacy full-object snapshot API needs a whole-document decode.
 MAX_FULL_SNAPSHOT_CATALOG_BYTES = 64 * 1024 * 1024
 MAX_CONTROL_BYTES = 32 * 1024 * 1024  # retained metadata, not total catalog size
+MAX_ORPHAN_SNAPSHOT_BYTES = 64 * 1024 * 1024
+ORPHAN_SNAPSHOT = re.compile(r"reader-index/snapshots/([0-9a-f]{64})/reader_assets\.json\.gz\Z")
 
 
 ACKNOWLEDGMENTS = "reader-index/reader_gc_acknowledgments.json"
@@ -505,6 +507,117 @@ def collect_retired_snapshots(store, fence, catalog, *, apply=False, checkpoint=
     return result
 
 
+
+def _catalog_snapshot_protection(catalog):
+    protected_shas, protected_paths = set(), set()
+    for group in ('generations', 'retired_generations'):
+        entries = catalog.get(group) or {}
+        if not isinstance(entries, dict):
+            raise ValueError('invalid catalog generation map')
+        for entry in entries.values():
+            snapshot = entry.get('snapshot') if isinstance(entry, dict) else None
+            if not isinstance(snapshot, dict):
+                continue
+            sha = snapshot.get('sha256')
+            if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha):
+                protected_shas.add(sha)
+            path = snapshot.get('path')
+            if isinstance(path, str):
+                protected_paths.add(path)
+    protected_paths.update(retired_snapshots(catalog))
+    return protected_shas, protected_paths
+
+
+def _validate_orphan_snapshot(raw, path, sha):
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError('orphan snapshot checksum differs from its content address')
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            body = stream.read(MAX_ORPHAN_SNAPSHOT_BYTES + 1)
+    except (EOFError, OSError, ValueError) as error:
+        raise ValueError('invalid orphan snapshot gzip') from error
+    if len(body) > MAX_ORPHAN_SNAPSHOT_BYTES:
+        raise ValueError('orphan snapshot expands beyond limit')
+    try:
+        value = json.loads(body)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError('invalid orphan snapshot JSON') from error
+    if not isinstance(value, dict) or value.get('v') != 1 or not isinstance(value.get('f'), dict):
+        raise ValueError('invalid orphan snapshot sidecar')
+
+
+def _orphan_snapshot_inventory(store, catalog, reference_graph):
+    paths = sorted(store.list_files(ASSETS, ('reader-index/snapshots/',)))
+    protected_shas, protected_paths = _catalog_snapshot_protection(catalog)
+    present, sizes = [], {}
+    for path in paths:
+        match = ORPHAN_SNAPSHOT.fullmatch(path)
+        if not match:
+            raise ValueError('unexpected snapshot path: ' + path)
+        sha = match.group(1)
+        if sha in protected_shas or path in protected_paths or (ASSETS, path) in reference_graph.references:
+            continue
+        raw = store.read_bytes(ASSETS, path)
+        _validate_orphan_snapshot(raw, path, sha)
+        present.append(path)
+        sizes[path] = len(raw)
+    return present, sizes
+
+
+def collect_orphan_snapshots(store, fence, catalog, *, apply=False, checkpoint=None, chm_guard=None):
+    """Retire content-addressed sidecar snapshots unreferenced by every live root."""
+    if apply:
+        reader_gc_chm_window.require_clear(store)
+        catalog, expected_digest = read_catalog_stream(store, _snapshot_catalog_parser(catalog))
+    else:
+        expected_digest = snapshot_digest(store, ASSETS, CATALOG)
+    reference_graph = graph.ReferenceGraph(store, verify_collection_pins=True)
+    scanned = reference_graph.build()
+    if not scanned['graph_complete']:
+        raise RuntimeError('reference graph is incomplete; orphan snapshot deletion is blocked')
+    present, sizes = _orphan_snapshot_inventory(store, catalog, reference_graph)
+    selected = sorted((ASSETS, path) for path in present)
+    result = {"scope": "orphan-catalog-snapshots", "planned_objects": len(present),
+              "confirmed_deleted_objects": 0, "confirmed_deleted_bytes": 0,
+              "deleted_bytes_complete": True, "applied": apply, "batches": [], 'complete': False,
+              "plan_sha256": hashlib.sha256(encode(selected)).hexdigest()}
+    if not apply or not present:
+        result['complete'] = bool(apply)
+        return result
+    fence.check()
+    verify_roots(store, reference_graph)
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
+        raise RuntimeError('catalog changed before orphan snapshot deletion')
+    batch = {"bucket": ASSETS, "paths": present, "status": "submitted"}
+    result['batches'].append(batch)
+    if checkpoint:
+        checkpoint(result)
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
+        raise RuntimeError('catalog changed before orphan snapshot deletion')
+    reader_gc_chm_window.require_clear(store)
+    if chm_guard:
+        chm_guard(store)
+    store.delete(ASSETS, present)
+    batch['status'] = 'accepted'
+    if checkpoint:
+        checkpoint(result)
+    fence.check()
+    verify_roots(store, reference_graph)
+    for path in present:
+        try:
+            store.read_bytes(ASSETS, path)
+        except FileNotFoundError:
+            continue
+        raise RuntimeError('orphan snapshot deletion readback still contains object')
+    if snapshot_digest(store, ASSETS, CATALOG) != expected_digest:
+        raise RuntimeError('catalog changed during orphan snapshot retirement')
+    batch['status'] = 'verified-deleted'
+    result.update(confirmed_deleted_objects=len(present),
+                  confirmed_deleted_bytes=sum(sizes.values()), complete=True)
+    if checkpoint:
+        checkpoint(result)
+    return result
+
 def verify_roots(store, reference_graph, collected_roots=frozenset()):
     present_roots = set()
     for bucket, files in reference_graph.files.items():
@@ -878,7 +991,7 @@ def collect(store, fence, reference_graph, report, catalog, *, grace_days=0, lim
 
 def _check_scheduled_cli(parser, args):
     if (args.grace_days != 1 or args.storage != 's3' or args.retired_assets_only
-            or args.retired_snapshots_only or args.auto_resume or args.resume_run
+            or args.retired_snapshots_only or args.orphan_snapshots_only or args.auto_resume or args.resume_run
             or args.path_prefix or (args.workers, args.batch_size) != (4, 500)):
         parser.error('scheduled collection requires --grace-days 1, S3 and no other scope, resume or batching')
 
@@ -889,6 +1002,7 @@ def _parse_collect_args():
     parser.add_argument("--grace-days", type=int, default=0)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--retired-snapshots-only", action="store_true")
+    parser.add_argument("--orphan-snapshots-only", action="store_true")
     parser.add_argument("--reader-only", action="store_true", default=True,
                         help="Always delete only reader-assets-v2 and pdf-pages-v2; retain all external references")
     parser.add_argument("--storage", choices=("hub", "s3"), default="hub")
@@ -960,6 +1074,13 @@ def _collection_summary(result):
 
 def _collect_snapshot_report(store, fence, catalog, *, apply, checkpoint, report):
     report['collection'] = collect_retired_snapshots(store, fence, catalog,
+        apply=apply, checkpoint=checkpoint if apply else None)
+    report['complete'] = True
+    print(json.dumps(_collection_summary(report['collection'])), flush=True)
+
+
+def _collect_orphan_snapshot_report(store, fence, catalog, *, apply, checkpoint, report):
+    report['collection'] = collect_orphan_snapshots(store, fence, catalog,
         apply=apply, checkpoint=checkpoint if apply else None)
     report['complete'] = True
     print(json.dumps(_collection_summary(report['collection'])), flush=True)
@@ -1101,6 +1222,9 @@ def main():
         identity, consumers, catalog = _prepare_collection_catalog(store, fence, args, report, save, httpx)
         if args.retired_snapshots_only:
             _collect_snapshot_report(store, fence, catalog, apply=args.apply, checkpoint=checkpoint, report=report)
+            return
+        if args.orphan_snapshots_only:
+            _collect_orphan_snapshot_report(store, fence, catalog, apply=args.apply, checkpoint=checkpoint, report=report)
             return
         reference_graph, scanned = _scan_collection_graph(
             store, fence, args, report, catalog, consumers, identity, run, save, progress)

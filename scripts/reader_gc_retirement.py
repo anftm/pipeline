@@ -113,7 +113,7 @@ def cursor(store):
         return None
     if (value.get('version') != 1 or value.get('kind') != 'reader-gc-continuation'
             or not re.fullmatch(r'[1-9][0-9]*', str(value.get('run_id', '')))
-            or value.get('scope') not in {'unreferenced', 'retired-assets'}
+            or value.get('scope') not in {'unreferenced', 'retired-assets', 'retired-catalog-snapshots', 'orphan-catalog-snapshots'}
             or type(value.get('complete')) is not bool
             or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('plan_sha256', '')))):
         raise ValueError('invalid automatic collection checkpoint')

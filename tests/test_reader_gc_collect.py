@@ -256,7 +256,8 @@ class ReaderGcCollectTests(unittest.TestCase):
         base = ['collector', '--scheduled-retired-assets', '--apply', '--output', 'unused.json']
         valid = ['--storage', 's3', '--grace-days', '1', '--limit', '0']
         for args in (valid + ['--auto-resume'], valid + ['--resume-run', '123'],
-                     valid + ['--retired-snapshots-only'], valid + ['--retired-assets-only'],
+                     valid + ['--retired-snapshots-only'], valid + ['--orphan-snapshots-only'],
+                     valid + ['--retired-assets-only'],
                      valid + ['--limit', '-1'], valid + ['--grace-days', '0'],
                      valid + ['--storage', 'hub'], valid + ['--path-prefix', 'pages/image/']):
             with self.subTest(args=args), patch('sys.argv', base + args), \
@@ -609,6 +610,44 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertIn(live_v3, store.objects[ASSETS])
         self.assertIn(live_path, store.objects[ASSETS])
 
+    def test_orphan_snapshot_scope_deletes_only_unreferenced_content_snapshots(self):
+        store = Store()
+        def snapshot(content):
+            raw = gzip.compress(content)
+            sha = hashlib.sha256(raw).hexdigest()
+            path = f'reader-index/snapshots/{sha}/reader_assets.json.gz'
+            store.objects[ASSETS][path] = raw
+            return path, raw
+        orphan, orphan_raw = snapshot(b'{"v":1,"f":{"orphan":{}}}')
+        referenced, referenced_raw = snapshot(b'{"v":1,"f":{"referenced":{}}}')
+        catalog = {'version': 1, 'kind': 'reader-catalog', 'current': {'generation': 'c' * 32},
+                   'generations': {'c' * 32: {'status': 'current'}}, 'retired_generations': {}}
+        store.put(ASSETS, collector.CATALOG, catalog)
+        store.put(ASSETS, 'reader-index/retained-test.json',
+                  {'resources': [{'bucket': ASSETS, 'path': referenced}]})
+        result = collector.collect_orphan_snapshots(store, Mock(), catalog, apply=True)
+        self.assertEqual(result['scope'], 'orphan-catalog-snapshots')
+        self.assertEqual(result['planned_objects'], 1)
+        self.assertEqual(result['confirmed_deleted_objects'], 1)
+        self.assertEqual(result['confirmed_deleted_bytes'], len(orphan_raw))
+        self.assertEqual(result['plan_sha256'],
+                         hashlib.sha256(collector.encode(sorted([(ASSETS, orphan)]))).hexdigest())
+        self.assertNotIn(orphan, store.objects[ASSETS])
+        self.assertIn(referenced, store.objects[ASSETS])
+        self.assertEqual(store.objects[ASSETS][referenced], referenced_raw)
+
+    def test_orphan_snapshot_scope_rejects_checksum_mismatch_without_deletion(self):
+        store = Store()
+        raw = gzip.compress(b'{"v":1,"f":{}}')
+        path = 'reader-index/snapshots/' + 'a' * 64 + '/reader_assets.json.gz'
+        store.objects[ASSETS][path] = raw
+        catalog = {'version': 1, 'kind': 'reader-catalog', 'current': {'generation': 'c' * 32},
+                   'generations': {'c' * 32: {'status': 'current'}}, 'retired_generations': {}}
+        store.put(ASSETS, collector.CATALOG, catalog)
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            collector.collect_orphan_snapshots(store, Mock(), catalog, apply=False)
+        self.assertIn(path, store.objects[ASSETS])
+
     def test_numeric_acks_cannot_release_withdrawal_snapshot(self):
         store = Store(); old, current = 'a' * 32, 'b' * 32
         def snapshot(g):
@@ -806,7 +845,7 @@ class ReaderGcCollectTests(unittest.TestCase):
         inputs = workflow.get('on', workflow.get(True))['workflow_dispatch']['inputs']
         self.assertIs(inputs['reader_only']['default'], True)
         step = next(s for s in workflow['jobs']['collect']['steps'] if 'READER_ONLY' in s.get('env', {}))
-        for scope in ('unreferenced', 'retired-assets', 'retired-catalog-snapshots'):
+        for scope in ('unreferenced', 'retired-assets', 'retired-catalog-snapshots', 'orphan-catalog-snapshots'):
             with self.subTest(scope=scope):
                 result = subprocess.run(['bash', '-eu', '-c',
                     'python() { echo unexpected-collector-invocation; };\n' + step['run']],

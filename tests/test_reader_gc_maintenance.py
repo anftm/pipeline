@@ -98,7 +98,8 @@ class MaintenanceTests(unittest.TestCase):
                              {'batch_size': 0}, {'batch_size': 1001}, {'batch_size': '500'})),
             {'scope': 'page-plan', 'resume_run': plan, 'workers': 8},
             {'scope': 'page-apply', 'resume_run': json.dumps(apply), 'batch_size': 1000},
-            *({'scope': 'retired-catalog-snapshots', **option}
+            *({'scope': scope, **option}
+              for scope in ('retired-catalog-snapshots', 'orphan-catalog-snapshots')
               for option in ({'limit': 1}, {'path_prefix': 'pages/image/'},
                              {'workers': 8}, {'batch_size': 1000})),
         ]
@@ -212,13 +213,14 @@ class MaintenanceTests(unittest.TestCase):
                 recover.assert_not_called()
                 self.assertFalse(path.exists())
 
-    def test_retired_catalog_snapshots_scope_is_forwarded(self):
-        with self.collector_window() as (path, state):
-            maintenance.run(path, scope='retired-catalog-snapshots', preserve_queued_runs=True)
-            saved = json.loads(path.read_text())
-            self.assertEqual(saved['collector_inputs']['scope'], 'retired-catalog-snapshots')
-            self.assertEqual(state['dispatches'][0]['inputs']['scope'], 'retired-catalog-snapshots')
-            self.assertTrue(saved['restored'])
+    def test_snapshot_collection_scopes_are_forwarded(self):
+        for scope in ('retired-catalog-snapshots', 'orphan-catalog-snapshots'):
+            with self.subTest(scope=scope), self.collector_window() as (path, state):
+                maintenance.run(path, scope=scope, preserve_queued_runs=True)
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved['collector_inputs']['scope'], scope)
+                self.assertEqual(state['dispatches'][0]['inputs']['scope'], scope)
+                self.assertTrue(saved['restored'])
 
     def test_exact_scopes_forward_one_collector_and_restore(self):
         from scripts import reader_page_delete

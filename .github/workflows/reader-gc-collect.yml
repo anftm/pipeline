@@ -32,7 +32,7 @@ on:
       scope:
         description: "General collection uses four-bucket reference closure. scheduled-retired-assets is the daily policy for eligible retired derivatives. All apply scopes require the maintenance fence."
         type: choice
-        options: [unreferenced, retired-assets, scheduled-retired-assets, retired-catalog-snapshots, page-plan, page-apply]
+        options: [unreferenced, retired-assets, scheduled-retired-assets, retired-catalog-snapshots, orphan-catalog-snapshots, page-plan, page-apply]
         default: unreferenced
       reader_only:
         description: General collection deletes only reader-assets-v2 and pdf-pages-v2; Archive/BHA and CCRD are reference-only
@@ -129,7 +129,7 @@ jobs:
           HF_S3_INPUT_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_INPUT_SECRET_ACCESS_KEY }}
         run: |
           case "$SCOPE" in
-            unreferenced|retired-assets|scheduled-retired-assets|retired-catalog-snapshots|page-plan|page-apply) ;;
+            unreferenced|retired-assets|scheduled-retired-assets|retired-catalog-snapshots|orphan-catalog-snapshots|page-plan|page-apply) ;;
             *) echo 'This workflow owns only the two Reader buckets; legacy external/reset scopes are disabled' >&2; exit 1 ;;
           esac
           [[ "$GRACE_DAYS" =~ ^[0-9]+$ ]] || exit 1
@@ -181,6 +181,7 @@ jobs:
           if [[ "$SCOPE" == retired-assets ]]; then args+=(--retired-assets-only); fi
           if [[ "$SCOPE" == scheduled-retired-assets ]]; then args+=(--scheduled-retired-assets); fi
           if [[ "$SCOPE" == retired-catalog-snapshots ]]; then args+=(--retired-snapshots-only); fi
+          if [[ "$SCOPE" == orphan-catalog-snapshots ]]; then args+=(--orphan-snapshots-only); fi
           if [[ -n "${PATH_PREFIX:-}" ]]; then args+=(--path-prefix "$PATH_PREFIX"); fi
           if [[ "${WORKERS:-4}" != 4 ]]; then args+=(--workers "$WORKERS"); fi
           if [[ "${BATCH_SIZE:-500}" != 500 ]]; then args+=(--batch-size "$BATCH_SIZE"); fi
