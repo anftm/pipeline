@@ -1,11 +1,13 @@
 """Retire acknowledged v3 history roots without mutating immutable generations."""
 
 from datetime import datetime, timedelta, timezone
+import concurrent.futures
 import copy
 import gzip
 import hashlib
 import io
 import json
+import os
 import re
 
 try:
@@ -445,20 +447,42 @@ def _abandoned_promotion(store, generation, now):
     return promotion_path, catalog_path, ref
 
 
+def _scan_store(store):
+    if not (os.environ.get("HF_S3_ACCESS_KEY_ID") and os.environ.get("HF_S3_SECRET_ACCESS_KEY")):
+        return store
+    try:
+        from .reader_bucket_store import S3BucketStore
+    except ImportError:
+        from reader_bucket_store import S3BucketStore
+    return S3BucketStore()
+
+
 def _assert_no_retained_generation_references(store, selected_paths, selected_generations):
+    paths = []
     for prefix in ("reader-index/v3/", "reader-index/processing/"):
-        for path in sorted(store.list_files(publication.ASSETS, (prefix,))):
-            if path in selected_paths or path in {STATE, publication.POINTER}:
-                continue
-            if not path.endswith((".json", ".json.gz")):
-                continue
+        paths.extend(sorted(store.list_files(publication.ASSETS, (prefix,))))
+
+    def inspect(path):
+        if path in selected_paths or path in {STATE, publication.POINTER}:
+            return None
+        if not path.endswith((".json", ".json.gz")):
+            return None
+        try:
             value = _read_retained_json(store, path)
-            if (_contains_path(value, selected_paths)
-                    or value.get("rollback_target") in selected_generations):
-                raise ValueError("abandoned generation remains referenced by another retained root")
+        except FileNotFoundError:
+            return None
+        if (_contains_path(value, selected_paths)
+                or value.get("rollback_target") in selected_generations):
+            raise ValueError("abandoned generation remains referenced by another retained root")
+        return None
+
+    if not paths:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(24, len(paths))) as pool:
+        list(pool.map(inspect, paths))
 
 
-def _prepare_abandoned_generations(store, raw, options, now):
+def _prepare_abandoned_generations(store, raw, options, now, scan=None):
     if _sha(raw) != options["expected_retirement_sha256"]:
         raise ValueError("retirement journal differs from the frozen baseline")
     state = json.loads(raw)
@@ -498,7 +522,7 @@ def _prepare_abandoned_generations(store, raw, options, now):
         promotion_path, catalog_path, ref = _abandoned_promotion(store, generation, now)
         added.update((promotion_path, catalog_path))
         selected_refs.append(ref)
-    _assert_no_retained_generation_references(store, selected_paths, selected_set)
+    _assert_no_retained_generation_references(scan or store, selected_paths, selected_set)
     after = copy.deepcopy(state)
     after["retired_paths"] = sorted(set(state["retired_paths"]) | added)
     after["replacement_generation"] = pointer["generation"]
@@ -538,7 +562,7 @@ def _abandoned_report(prepared, options, *, applied, outcome, cas_error=None):
     return report
 
 
-def retire_abandoned_generations(store, options, *, apply=False, conditional_store=None, now=None):
+def retire_abandoned_generations(store, options, *, apply=False, conditional_store=None, now=None, s3=None):
     """Retire aged unacknowledged historical generations after exact reference proof.
 
     This only adds exact catalog and promotion paths to the retirement journal.
@@ -546,9 +570,10 @@ def retire_abandoned_generations(store, options, *, apply=False, conditional_sto
     """
     options = _validate_abandoned_options(options)
     now = now or datetime.now(timezone.utc)
+    scan = s3 or _scan_store(store)
     if not apply:
-        raw = store.read_bytes(publication.ASSETS, STATE)
-        prepared = _prepare_abandoned_generations(store, raw, options, now)
+        raw = scan.read_bytes(publication.ASSETS, STATE)
+        prepared = _prepare_abandoned_generations(store, raw, options, now, scan=scan)
         return _abandoned_report(prepared, options, applied=False, outcome="planned")
     publication.assert_writer(store)
     if conditional_store is None:
@@ -564,7 +589,7 @@ def retire_abandoned_generations(store, options, *, apply=False, conditional_sto
         raise ValueError("conditional retirement token is required")
     if _sha(before) != options["expected_retirement_sha256"]:
         raise ValueError("retirement journal differs from the frozen baseline")
-    prepared = _prepare_abandoned_generations(store, before, options, now)
+    prepared = _prepare_abandoned_generations(store, before, options, now, scan=scan)
     observed, latest_token = conditional_store.read_for_update(publication.ASSETS, STATE)
     if observed != before or latest_token != token:
         raise ValueError("retirement journal changed before conditional write")
