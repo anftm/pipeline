@@ -185,6 +185,7 @@ class ReaderProjectionSyncTests(unittest.TestCase):
             'inspect': [],
             'retire': [],
             'ack': ['--surface', 'pages'],
+            'acknowledge-legacy': [],
             'withdraw': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],
             'unify': ['--resource-json', '{"key":"fixture"}'],
             'reset-documents': ['--resource-json', '{"key":"fixture"}'],

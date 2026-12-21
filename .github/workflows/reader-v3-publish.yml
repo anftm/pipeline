@@ -12,7 +12,7 @@ on:
         default: ''
       operation:
         type: choice
-        options: [inspect, unify, ack, retire, retire-rollback-roots, retire-abandoned-generations, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
+        options: [inspect, unify, ack, acknowledge-legacy, retire, retire-rollback-roots, retire-abandoned-generations, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
         default: inspect
       resource_json:
         description: 'Migration requires root identities; optional read-only check_s3=true; apply/resume require external_writers_stopped=true'
@@ -105,6 +105,9 @@ jobs:
       - name: Test page migration and fence
         if: contains(fromJSON('["migrate-derived","resume-derived","redirect-derived","reconcile-derived-index","reconcile-sidecar","compact-legacy-history","unify","remove-route","restore-route"]'), inputs.operation)
         run: python -m unittest tests.test_reader_page_audit tests.test_reader_page_cas tests.test_reader_page_s3_preview tests.test_reader_page_migrate tests.test_reader_page_migration_fence tests.test_reader_page_atomic tests.test_reader_page_refresh tests.test_reader_page_reconcile tests.test_reader_sidecar_reconcile tests.test_reader_legacy_compact
+      - name: Test legacy acknowledgment
+        if: inputs.operation == 'acknowledge-legacy'
+        run: python -B -m unittest tests.test_reader_projection_sync tests.test_publish_reader_v3
       - name: Test completed PDF redirect finalization
         if: inputs.operation == 'finalize-derived-redirects'
         run: python -B -m unittest tests.test_reader_page_redirect_retirement
@@ -444,7 +447,7 @@ jobs:
             unify|reset-documents|reclaim-native-images) args+=(--resource-json "$RESOURCE_JSON") ;;
             retire) ;;
             ack) args+=(--surface "$SURFACE") ;;
-            inspect) ;;
+            acknowledge-legacy|inspect) ;;
             *) exit 1 ;;
           esac
           if [[ "$APPLY" == true ]]; then args+=(--apply); fi
