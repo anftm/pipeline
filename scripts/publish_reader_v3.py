@@ -1333,6 +1333,15 @@ def _retire_processing_roots_command(store, args, _parser):
     return processing.retire_processing_roots(store, options, apply=args.apply)
 
 
+def _cleanup_image_v1_shards_command(store, args, _parser):
+    try:
+        from . import reader_legacy_image_cleanup as cleanup
+    except ImportError:
+        import reader_legacy_image_cleanup as cleanup
+    options = json.loads(args.resource_json or "{}")
+    return cleanup.cleanup_image_v1_shards(store, options, apply=args.apply)
+
+
 def _ack_all_command(store, args, _parser):
     import httpx
     with httpx.Client(timeout=30, follow_redirects=True) as client:
@@ -1416,6 +1425,7 @@ _COMMANDS = {
     'retire-abandoned-generations': _retire_abandoned_generations_command,
     'detach-processing-roots': _detach_processing_roots_command,
     'retire-processing-roots': _retire_processing_roots_command,
+    'cleanup-image-v1-shards': _cleanup_image_v1_shards_command,
     'unify': _unify_command,
     'reset-documents': _reset_documents_command,
     'reclaim-native-images': _reclaim_native_images_command,
@@ -1458,7 +1468,7 @@ def main():
     else:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     if args.command in {'replace-derived-history', 'refresh-reader-consumers', 'retire-rollback-roots',
-                        'detach-processing-roots', 'retire-processing-roots'} and args.apply and report.get('outcome') != 'applied':
+                        'detach-processing-roots', 'retire-processing-roots', 'cleanup-image-v1-shards'} and args.apply and report.get('outcome') != 'applied':
         raise RuntimeError('history publication outcome requires inspection; do not retry')
 
 
