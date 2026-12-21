@@ -539,7 +539,7 @@ def _validate_page_apply(config, apply):
 def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, path_prefix='',
                         workers=4, batch_size=500):
     """Reject malformed exact requests before recovery or producer isolation."""
-    if scope not in {'unreferenced', 'retired-assets', 'page-plan', 'page-apply'}:
+    if scope not in {'unreferenced', 'retired-assets', 'retired-catalog-snapshots', 'page-plan', 'page-apply'}:
         raise ValueError('invalid automatic collection scope')
     if not isinstance(resume_run, str):
         raise ValueError('resume_run must be a JSON string')
@@ -554,6 +554,9 @@ def validate_collection(scope, resume_run, *, limit, apply, isolated_callback, p
         except ImportError:
             from reader_gc_collect import validate_path_prefix
         validate_path_prefix(path_prefix)
+        if scope == 'retired-catalog-snapshots' and (
+                limit != 0 or path_prefix or (workers, batch_size) != (4, 500)):
+            raise ValueError('retired-catalog-snapshots requires limit=0, no prefix and default batching')
         return apply
     if path_prefix:
         raise ValueError('path_prefix is only supported for collection scopes')
@@ -823,8 +826,8 @@ def _parse_arguments():
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument('--scheduled', action='store_true', help='Plan the daily retired-derivative policy')
     parser.add_argument('--scheduled-apply', action='store_true', help='Explicitly enable apply for --scheduled')
-    parser.add_argument('--scope', choices=['unreferenced', 'retired-assets', 'page-plan', 'page-apply'],
-                        default='unreferenced')
+    parser.add_argument('--scope', choices=['unreferenced', 'retired-assets', 'retired-catalog-snapshots',
+                                             'page-plan', 'page-apply'], default='unreferenced')
     parser.add_argument('--resume-run', default='', help='Exact JSON configuration for page-plan/page-apply')
     parser.add_argument('--path-prefix', default='', help='Optional normalized directory prefix for a bounded plan')
     parser.add_argument('--workers', type=int, default=4)

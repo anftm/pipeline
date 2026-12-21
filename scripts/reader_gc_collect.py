@@ -355,6 +355,13 @@ def retire_catalog(store, identity, consumers, grace_days, *, apply):
     return view, result
 
 
+def _content_snapshot_path(snapshot):
+    sha = snapshot.get("sha256")
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+        return f"reader-index/snapshots/{sha}/reader_assets.json.gz"
+    return None
+
+
 def retired_snapshots(catalog):
     result = set()
     for generation, entry in catalog.get("retired_generations", {}).items():
@@ -369,6 +376,9 @@ def retired_snapshots(catalog):
                 or not lifecycle.dual_acked(entry.get('replacement_acks'))):
             raise ValueError("invalid retired catalog snapshot")
         result.add(path)
+        content_path = _content_snapshot_path(snapshot)
+        if content_path:
+            result.add(content_path)
     return result
 
 
@@ -378,8 +388,15 @@ def _retired_snapshot_inventory(store, catalog, reference_graph, targets):
     current_snapshot = catalog["generations"][current_id].get("snapshot")
     if not current_snapshot or current_snapshot["path"] in targets:
         raise ValueError("current catalog snapshot is not protected")
-    refs = {entry["snapshot"]["path"]: entry["snapshot"]
-            for entry in catalog.get("retired_generations", {}).values() if entry.get("snapshot")}
+    refs = {}
+    for entry in catalog.get("retired_generations", {}).values():
+        snapshot = entry.get("snapshot")
+        if not snapshot:
+            continue
+        refs[snapshot["path"]] = snapshot
+        content_path = _content_snapshot_path(snapshot)
+        if content_path:
+            refs[content_path] = snapshot
     present, sizes = [], {}
     for path in sorted(targets):
         try:

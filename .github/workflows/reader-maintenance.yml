@@ -22,7 +22,7 @@ on:
       scope:
         description: Retired assets, a full sweep, or an exact page plan/apply
         type: choice
-        options: [retired-assets, unreferenced, page-plan, page-apply, obsolete-pdf-references, obsolete-pdf-handoff]
+        options: [retired-assets, unreferenced, retired-catalog-snapshots, page-plan, page-apply, obsolete-pdf-references, obsolete-pdf-handoff]
         default: retired-assets
       resume_run:
         description: Exact JSON for page-plan (paths) or page-apply (plan_run, plan_sha256, external_writers_stopped)

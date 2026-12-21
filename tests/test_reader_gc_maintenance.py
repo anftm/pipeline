@@ -98,6 +98,9 @@ class MaintenanceTests(unittest.TestCase):
                              {'batch_size': 0}, {'batch_size': 1001}, {'batch_size': '500'})),
             {'scope': 'page-plan', 'resume_run': plan, 'workers': 8},
             {'scope': 'page-apply', 'resume_run': json.dumps(apply), 'batch_size': 1000},
+            *({'scope': 'retired-catalog-snapshots', **option}
+              for option in ({'limit': 1}, {'path_prefix': 'pages/image/'},
+                             {'workers': 8}, {'batch_size': 1000})),
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'journal.json'
@@ -208,6 +211,14 @@ class MaintenanceTests(unittest.TestCase):
                     maintenance.run(path, scope='retired-assets', workers=8, scheduled=True)
                 recover.assert_not_called()
                 self.assertFalse(path.exists())
+
+    def test_retired_catalog_snapshots_scope_is_forwarded(self):
+        with self.collector_window() as (path, state):
+            maintenance.run(path, scope='retired-catalog-snapshots', preserve_queued_runs=True)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved['collector_inputs']['scope'], 'retired-catalog-snapshots')
+            self.assertEqual(state['dispatches'][0]['inputs']['scope'], 'retired-catalog-snapshots')
+            self.assertTrue(saved['restored'])
 
     def test_exact_scopes_forward_one_collector_and_restore(self):
         from scripts import reader_page_delete

@@ -577,6 +577,33 @@ class ReaderGcCollectTests(unittest.TestCase):
         self.assertIn(live_ref['path'], store.objects[ASSETS])
         self.assertNotIn(old_ref['path'], store.objects[ASSETS])
 
+    def test_snapshot_retirement_includes_v3_content_snapshot_for_retired_generation(self):
+        store = Store()
+        old, live = 'a' * 32, 'b' * 32
+        old_raw = gzip.compress(b'{"v":1,"f":{"old":{}}}')
+        live_raw = gzip.compress(b'{"v":1,"f":{"live":{}}}')
+        old_sha = hashlib.sha256(old_raw).hexdigest()
+        live_sha = hashlib.sha256(live_raw).hexdigest()
+        old_path = f'reader-index/generations/{old}/reader_assets.json.gz'
+        live_path = f'reader-index/generations/{live}/reader_assets.json.gz'
+        old_v3 = f'reader-index/snapshots/{old_sha}/reader_assets.json.gz'
+        live_v3 = f'reader-index/snapshots/{live_sha}/reader_assets.json.gz'
+        store.objects[ASSETS][old_v3] = old_raw
+        store.objects[ASSETS][live_path] = live_raw
+        store.objects[ASSETS][live_v3] = live_raw
+        old_snapshot = {'bucket': ASSETS, 'path': old_path, 'bytes': len(old_raw), 'sha256': old_sha}
+        live_snapshot = {'bucket': ASSETS, 'path': live_path, 'bytes': len(live_raw), 'sha256': live_sha}
+        catalog = {'version': 1, 'kind': 'reader-catalog', 'current': {'generation': live},
+                   'generations': {live: {'snapshot': live_snapshot}}, 'retired_generations': {
+                       old: {'snapshot': old_snapshot, 'replacement_acks': {'hf': True, 'pages': True}}}}
+        store.put(ASSETS, collector.CATALOG, catalog)
+        result = collector.collect_retired_snapshots(store, Mock(), catalog, apply=True)
+        self.assertEqual(result['confirmed_deleted_objects'], 1)
+        self.assertEqual(result['confirmed_deleted_bytes'], len(old_raw))
+        self.assertNotIn(old_v3, store.objects[ASSETS])
+        self.assertIn(live_v3, store.objects[ASSETS])
+        self.assertIn(live_path, store.objects[ASSETS])
+
     def test_numeric_acks_cannot_release_withdrawal_snapshot(self):
         store = Store(); old, current = 'a' * 32, 'b' * 32
         def snapshot(g):

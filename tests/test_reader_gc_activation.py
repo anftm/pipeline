@@ -13,7 +13,8 @@ class MaintenanceActivationTests(unittest.TestCase):
         triggers = workflow.get('on', workflow.get(True))
         inputs = triggers['workflow_dispatch']['inputs']
         self.assertEqual(inputs['scope']['options'],
-                         ['retired-assets', 'unreferenced', 'page-plan', 'page-apply', 'obsolete-pdf-references', 'obsolete-pdf-handoff'])
+                         ['retired-assets', 'unreferenced', 'retired-catalog-snapshots', 'page-plan', 'page-apply',
+                          'obsolete-pdf-references', 'obsolete-pdf-handoff'])
         self.assertEqual(inputs['scope']['default'], 'retired-assets')
         self.assertEqual(inputs['resume_run']['type'], 'string')
         self.assertEqual(inputs['resume_run']['default'], '')
