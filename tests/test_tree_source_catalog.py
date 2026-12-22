@@ -82,6 +82,40 @@ class TreeSourceCatalogTests(unittest.TestCase):
              'Storage': '0/0/000001.txt'},
         ])
 
+    def test_ccrd_numeric_directories_preserve_duplicate_titles_and_clean_names(self):
+        repo = 'VoiceOfML/CCRD'
+        items = [
+            item('directory', '0'), item('directory', '0/0'), item('directory', '0/0/0'),
+            item('file', 'names.txt', 1), item('file', '0/names.txt', 1),
+            item('file', '0/0/names.txt', 1), item('file', '0/0/0/names.txt', 1),
+            item('file', '0/0/0/000000.txt', 10), item('file', '0/0/0/000001.txt', 11),
+            item('file', '0/0/0/000002.txt', 12), item('file', '0/0/0/README.md', 1),
+        ]
+        names = {
+            'names.txt': ['顶层'], '0/names.txt': ['第一类'], '0/0/names.txt': ['1976'],
+            '0/0/0/names.txt': ['重复标题', '重复标题', '会议/纪要\t草案'],
+        }
+        with patch.object(fetch, 'http_get_json_page', return_value=(items, '')), \
+                patch.object(fetch, '_fetch_names_file', side_effect=lambda r, v, p, t: names[p]):
+            records = fetch.tree_source_records(repo, REVISION, '')
+        duplicates = sorted((r for r in records if r['File'] == '重复标题'),
+                            key=lambda r: r['Storage'])
+        self.assertEqual([(r['Folder'], r['Storage']) for r in duplicates], [
+            (['顶层', '第一类', '1976'], '0/0/0/000000.txt'),
+            (['顶层', '第一类', '1976'], '0/0/0/000001.txt'),
+        ])
+        cleaned = next(r for r in records if r['Storage'] == '0/0/0/000002.txt')
+        self.assertEqual((cleaned['File'], cleaned['Extension'], cleaned['Storage']),
+                         ('会议／纪要 草案', 'txt', '0/0/0/000002.txt'))
+        payload = fetch.encode_search_payload(records)
+        self.assertEqual([len(row) for row in payload['rc']], [7, 7, 7])
+        browser = fetch.build_folder_tree(records)['browser'][repo]['顶层/第一类/1976']
+        self.assertEqual(
+            sorted((f['name'], f['ext'], f['storage']) for f in browser['files']),
+            sorted([('重复标题', 'txt', '0/0/0/000000.txt'),
+                    ('重复标题', 'txt', '0/0/0/000001.txt'),
+                    ('会议／纪要 草案', 'txt', '0/0/0/000002.txt')]))
+
     def test_tree_records_without_names_txt_preserve_raw_display_names(self):
         items = [
             item('directory', 'album'),

@@ -15,6 +15,8 @@ MZDBL = sources.MZDBL
 OLD = dict.fromkeys(sources.PREVIOUS_SOURCES, 'a' * 40)
 PUBLISHED = {**OLD, **dict.fromkeys(sources.ADDED_SOURCES, 'b' * 40)}
 NEW = {**PUBLISHED, **dict.fromkeys(sources.NEW_SOURCES, 'c' * 40)}
+PREVIOUS_TREE = {repo: sha for repo, sha in NEW.items()
+                 if repo != sources.CATALOG_TREE_SOURCES[-1]}
 REVISION = NEW[MZDBL]
 ROOT = f'{fetch.API_DATASETS}/{MZDBL}/tree/{REVISION}'
 FIRST = f'{ROOT}?recursive=false&limit=1000'
@@ -35,7 +37,7 @@ def tree_file(path, size=123):
 
 class SourceAdditionsTests(unittest.TestCase):
     def test_watch_accepts_only_exact_legacy_or_complete_published_heads(self):
-        for baseline in (OLD, PUBLISHED, NEW):
+        for baseline in (OLD, PUBLISHED, PREVIOUS_TREE, NEW):
             result = watch.inspect(observe=lambda: {'generation': '1' * 64, 'source_revisions': baseline},
                                    revision=lambda repo, _: NEW[repo], token='')
             expected = sorted(repo for repo in sources.SOURCES if baseline.get(repo) != NEW[repo])
@@ -43,7 +45,9 @@ class SourceAdditionsTests(unittest.TestCase):
             self.assertEqual(result['remote_writes'], 0)
         missing_mzdbl = {repo: sha for repo, sha in NEW.items() if repo != MZDBL}
         missing_tree = {repo: sha for repo, sha in NEW.items() if repo != sources.CATALOG_TREE_SOURCES[0]}
-        for baseline in (missing_mzdbl, missing_tree, {**OLD, MZDBL: REVISION},
+        missing_two_trees = {repo: sha for repo, sha in NEW.items()
+                             if repo not in sources.CATALOG_TREE_SOURCES[1:]}
+        for baseline in (missing_mzdbl, missing_tree, missing_two_trees, {**OLD, MZDBL: REVISION},
                          {**OLD, 'VoiceOfML/Unknown': REVISION},
                          dict(list(OLD.items())[:-1]), {**OLD, next(iter(OLD)): 'x' * 40}):
             with self.subTest(keys=baseline.keys()), self.assertRaisesRegex(ValueError, 'revision set'):
