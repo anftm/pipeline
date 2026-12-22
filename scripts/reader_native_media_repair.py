@@ -492,7 +492,7 @@ def _receipt_matches(store, receipt: dict, plan: dict, plan_raw: bytes) -> bool:
 
 def run(*, store=None, raw_options: str, apply: bool = False) -> dict:
     options = _validate_options(raw_options)
-    store = HubBucketStore() if store is None else store
+    store = publication.CentralHubStore() if store is None else store
     if apply:
         publication.assert_writer(store)
         conflicts = reclaim._active_writer_conflicts()

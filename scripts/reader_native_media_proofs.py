@@ -361,7 +361,7 @@ def _receipt_matches(store, receipt: dict, plan: dict, plan_raw: bytes) -> bool:
 
 def run(*, store=None, raw_options: str, apply: bool = False) -> dict:
     options = _validate_options(raw_options)
-    store = HubBucketStore() if store is None else store
+    store = publication.CentralHubStore() if store is None else store
     if not apply:
         plan, plan_raw = _build_plan(store, options)
         return {**_summary(plan, applied=False), "plan_sha256": _sha(plan_raw)}
