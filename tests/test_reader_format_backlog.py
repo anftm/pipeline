@@ -284,6 +284,24 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertTrue(report['all_source_identities_checked'])
         self.assertFalse(report['trigger_ready'])
 
+    def test_media_changed_bytes_keep_codec_converted_routes_in_backlog(self):
+        source = item('video', 'mp4'); key = source['key']
+        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A,
+                 'bucket': subject.READER_BUCKET,
+                 'object': 'media/video/mp4/hash/video.mp4',
+                 'profile': 'ffmpeg-video-mp4-h264-aac-v1'}
+        route = {'s': 2, 'm': 'v', 'b': subject.READER_BUCKET, 'p': entry['object']}
+        canonical = {'version': 1, 'kind': 'media-stream-index', 'files': [entry], 'failures': []}
+        rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
+                                       Metadata({(NEW, 'video.mp4'): file('video.mp4', lfs=SHA_B)}),
+                                       extensions={'mp4'}, kind='media-stream-index', route_modes={'a', 'v', 'f'})
+        self.assertEqual(rows[key]['state'], 'content_changed')
+        self.assertNotIn('stale_conversion_route', rows[key])
+        report = {r['extension']: r for r in subject.summarize(
+            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'mp4'})}['mp4']
+        self.assertEqual((report['native_direct'], report['source_content_changed']), (0, 1))
+        self.assertTrue(report['threshold_exceeded'])
+
     def test_office_and_non_epub_books_compare_content_against_their_own_route(self):
         for extension in ('docx', 'mobi', 'chm'):
             with self.subTest(extension=extension):

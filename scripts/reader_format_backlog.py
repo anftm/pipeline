@@ -587,7 +587,13 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
             row['stale_conversion_route'] = True
         elif (kind == 'media-stream-index'
               and reader_assets.is_native_browser_media_extension(item['extension'])
-              and row['state'] == 'content_changed'):
+              and row['state'] == 'content_changed'
+              and (item['key'] not in entries
+                   or entries[item['key']].get('profile') == reader_assets.NATIVE_MEDIA_PROFILE)):
+            # Only an unindexed source or the converter's verified native copy
+            # may become direct. A native extension carrying a converted
+            # profile (for example non-H.264 mp4 or ALAC m4a) stays backlog so
+            # changed bytes are probed and transcoded instead of bypassing.
             row['state'] = 'native_direct'
             row['proof'] = 'native-browser-media-direct'
             row['recorded_failure'] = False

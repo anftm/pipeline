@@ -253,18 +253,40 @@ def _validate_media_row(row: dict, kind: str) -> dict:
             or not SHA.fullmatch(str(row.get("source_sha256", "")))
             or not re.fullmatch(r"[0-9a-f]{40}", str(row.get("source_revision", "")))):
         raise ValueError("selected media row lacks source identity")
-    if type(row.get("bytes")) is not int or row["bytes"] < 0:
+    if type(row.get("bytes")) is not int or row["bytes"] <= 0:
         raise ValueError("selected media row lacks output size")
     if type(row.get("source_bytes")) is not int or row["source_bytes"] <= 0:
         raise ValueError("selected media row lacks source size")
-    if not isinstance(row.get("profile"), str) or not row["profile"]:
-        raise ValueError("selected media row lacks a profile")
+    # Only an unchanged byte copy proven browser-native by the converter is a
+    # direct candidate. A native extension with a converted profile (for
+    # example ALAC m4a or non-H.264 mp4) must keep its derived route.
+    if row.get("profile") != reader_assets.NATIVE_MEDIA_PROFILE:
+        raise ValueError("selected media row is not a native media copy")
+    if row["sha256"] != row["source_sha256"] or row["bytes"] != row["source_bytes"]:
+        raise ValueError("selected media row differs from its source bytes")
     object_path = row.get("object")
+    expected_name = ("audio." if kind == "audio" else "video.") + extension
     match = MEDIA_OBJECT.fullmatch(object_path) if isinstance(object_path, str) else None
     if (not match or match.group(1) != kind or match.group(2) != extension
-            or match.group(3) not in {row["sha256"], row["source_sha256"]}):
+            or match.group(3) != row["source_sha256"]
+            or str(object_path).rsplit("/", 1)[-1] != expected_name):
         raise ValueError("selected media row has unexpected object path")
     return row
+
+
+def _native_media_copy(row: dict, kind: str) -> bool:
+    if not isinstance(row, dict):
+        return False
+    extension = str(row.get("extension") or "").lower()
+    if extension not in NATIVE_MEDIA_EXTENSIONS:
+        return False
+    if row.get("profile") != reader_assets.NATIVE_MEDIA_PROFILE:
+        return False
+    name = ("audio." if kind == "audio" else "video.") + extension
+    return (row.get("sha256") == row.get("source_sha256")
+            and row.get("bytes") == row.get("source_bytes")
+            and isinstance(row.get("object"), str)
+            and row["object"].rsplit("/", 1)[-1] == name)
 
 
 def _verify_utf8_object(store, row: dict) -> str:
@@ -372,9 +394,11 @@ def _select_text_rows(store, payload: dict) -> tuple[dict, list[dict], dict]:
     return selected, entries, proofs
 
 
-def _select_media_rows(payloads: dict, paths: list[str]) -> tuple[dict, dict]:
+def _select_media_rows(payloads: dict, paths: list[str]) -> tuple[dict, dict, dict]:
     selected: dict[str, dict] = {"audio": {}, "video": {}}
-    rows_by_key: dict[str, dict] = {}
+    selected_by_key: dict[str, dict] = {}
+    kept_by_key: dict[str, dict] = {}
+    seen: dict[str, dict] = {}
     for path in paths:
         kind = path.split("/")[1]
         payload = payloads[path]
@@ -382,12 +406,21 @@ def _select_media_rows(payloads: dict, paths: list[str]) -> tuple[dict, dict]:
             extension = str(row.get("extension") or "").lower()
             if extension not in NATIVE_MEDIA_EXTENSIONS:
                 continue
+            key = row.get("key") if isinstance(row, dict) else None
+            if not isinstance(key, str) or not key:
+                raise ValueError("invalid native media row key")
+            if key in seen and seen[key] != row:
+                raise ValueError(f"native media row differs between index files: {key}")
+            seen[key] = row
+            if not _native_media_copy(row, kind):
+                # Preserve codec-converted rows even when the source extension
+                # is in the browser-native family.
+                kept_by_key[key] = row
+                continue
             _validate_media_row(row, kind)
-            if row["key"] in rows_by_key and rows_by_key[row["key"]] != row:
-                raise ValueError(f"native media row differs between index files: {row['key']}")
-            rows_by_key[row["key"]] = row
-            selected[kind][row["key"]] = rows_by_key[row["key"]]
-    return selected, rows_by_key
+            selected_by_key[key] = row
+            selected[kind][key] = row
+    return selected, selected_by_key, kept_by_key
 
 
 def _transform_text_index(raw: bytes, keys: set[str], entries: list[dict]) -> bytes:
@@ -477,7 +510,7 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
                 raise ValueError(f"media index differs from the frozen audit: {path}")
             raw_media[path] = raw
             media_payloads[path] = _load_index(raw, path, "media-stream-index")
-        selected_media, rows_by_key = _select_media_rows(media_payloads, media_paths)
+        selected_media, rows_by_key, kept_native = _select_media_rows(media_payloads, media_paths)
         for kind in MEDIA_KINDS:
             keys = sorted(selected_media[kind])
             if len(keys) != options[f"expected_{kind}_selected_count"]:
@@ -488,14 +521,17 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
                 route = _route_for_media(selected_media[kind][key], kind)
                 if sidecar["f"].get(key) != route:
                     raise ValueError(f"sidecar {kind} route differs from the selected index row: {key}")
+        for key, row in kept_native.items():
+            if sidecar["f"].get(key) != _route_for_media(row, row["mode"]):
+                raise ValueError(f"sidecar {row['mode']} route differs from the kept index row: {key}")
         selected_media_keys = set(rows_by_key)
         sidecar_native_media = {
             key for key, route in sidecar["f"].items()
             if isinstance(route, dict)
             and str(key.rsplit("\0", 1)[-1].rsplit(".", 1)[-1]).lower() in NATIVE_MEDIA_EXTENSIONS
         }
-        if sidecar_native_media != selected_media_keys:
-            raise ValueError("canonical sidecar native media routes differ from the selected index rows")
+        if sidecar_native_media != selected_media_keys | set(kept_native):
+            raise ValueError("canonical sidecar native media routes differ from the media index rows")
         for path in media_paths:
             raw = raw_media[path]
             payload = media_payloads[path]

@@ -12,7 +12,7 @@ on:
         default: ''
       operation:
         type: choice
-        options: [inspect, unify, ack, acknowledge-legacy, retire, retire-rollback-roots, retire-abandoned-generations, retire-image-history-archives, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, reclaim-native-assets, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
+        options: [inspect, unify, ack, acknowledge-legacy, retire, retire-rollback-roots, retire-abandoned-generations, retire-image-history-archives, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, reclaim-native-assets, audit-native-media, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
         default: inspect
       resource_json:
         description: 'Migration requires root identities; optional read-only check_s3=true; apply/resume require external_writers_stopped=true'
@@ -96,6 +96,12 @@ jobs:
       - name: Test native text/media route reclamation
         if: inputs.operation == 'reclaim-native-assets'
         run: python -B -m unittest tests.test_reader_native_reclaim tests.test_reader_gc_collect
+      - name: Test native media codec audit
+        if: inputs.operation == 'audit-native-media'
+        run: python -B -m unittest tests.test_reader_native_media_audit tests.test_reader_native_reclaim tests.test_reader_format_backlog
+      - name: Install ffmpeg for native media codec audit
+        if: inputs.operation == 'audit-native-media'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Test Lin PDF repair publication
         if: inputs.operation == 'repair-gbk-pdf'
         run: python -B -m unittest tests.test_repair_gbk_pdf tests.test_reader_gbk_repair
@@ -149,6 +155,18 @@ jobs:
         run: |
           pip install playwright==1.65.2
           python -m playwright install --with-deps chromium --only-shell
+      - name: Audit browser-native media codecs
+        if: inputs.operation == 'audit-native-media'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          RESOURCE_JSON: ${{ inputs.resource_json }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          [[ "$APPLY" == false ]]
+          mkdir -p output/v3
+          python -B -m scripts.reader_native_media_audit --resource-json "$RESOURCE_JSON" \
+            --output output/v3/native-media-codecs.json
       - name: Verify or record exact historical Web retirement hints
         if: inputs.operation == 'record-web-retirement-hints'
         env:
@@ -291,7 +309,7 @@ jobs:
           python -B -m scripts.reader_web_history_stage "$mode" --output output/v3/web-history-stage.json
       - name: Verify and execute the central v3 operation
         id: operation
-        if: inputs.operation != 'stage-web-history' && inputs.operation != 'record-web-retirement-hints' && inputs.operation != 'prepare-exact-ebook' && inputs.operation != 'replace-exact-ebook' && inputs.operation != 'recover-exact-ebook' && inputs.operation != 'prepare-single-chm' && inputs.operation != 'acknowledge-exact-promotion'
+        if: inputs.operation != 'stage-web-history' && inputs.operation != 'record-web-retirement-hints' && inputs.operation != 'audit-native-media' && inputs.operation != 'prepare-exact-ebook' && inputs.operation != 'replace-exact-ebook' && inputs.operation != 'recover-exact-ebook' && inputs.operation != 'prepare-single-chm' && inputs.operation != 'acknowledge-exact-promotion'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_INPUT_TOKEN: ${{ secrets.HF_INPUT_TOKEN }}

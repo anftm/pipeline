@@ -77,9 +77,12 @@ def text_row(key, extension="txt", *, profile=None, source_encoding="utf-8",
     return row
 
 
-def media_row(key, extension, kind, *, source="a" * 64, output="b" * 64,
-              source_bytes=20, out_bytes=10, root_source=False, profile="native-media-cdn-v1"):
+def media_row(key, extension, kind, *, source="a" * 64, output=None,
+              source_bytes=20, out_bytes=None, root_source=False,
+              profile="native-media-cdn-v1"):
     repo, path = key.split("\0", 1)
+    output = source if output is None else output
+    out_bytes = source_bytes if out_bytes is None else out_bytes
     root = source if root_source else output
     output_ext = "video.mp4" if kind == "video" else "audio." + extension
     return {
@@ -136,14 +139,15 @@ class Fixture:
 
         # Selected media: two audio rows sharing one object (one legacy root),
         # plus one video row. Kept ape row stays in indexes and sidecar.
-        self.audio_a = media_row("repo\0a.mp3", "mp3", "audio")
-        self.audio_b = media_row("repo\0b.mp3", "mp3", "audio", source="c" * 64,
-                                 output="b" * 64)
+        self.audio_a = media_row("repo\0a.mp3", "mp3", "audio", source="a" * 64)
+        self.audio_b = media_row("repo\0b.mp3", "mp3", "audio", source="b" * 64)
         self.audio_old = media_row("repo\0old.wav", "wav", "audio", source="d" * 64,
-                                   output="e" * 64, root_source=True,
+                                   output="e" * 64, out_bytes=10, root_source=True,
                                    profile="ffmpeg-audio-mp3-v1")
-        self.video = media_row("repo\0v.mp4", "mp4", "video", source="f" * 64,
-                               output="9" * 64)
+        self.video = media_row("repo\0v.mp4", "mp4", "video", source="f" * 64)
+        self.video_converted = media_row("repo\0converted.mp4", "mp4", "video",
+                                         source="4" * 64, output="5" * 64,
+                                         out_bytes=11, profile="ffmpeg-video-mp4-h264-aac-v1")
         self.ape = media_row("repo\0keep.ape", "ape", "audio", source="7" * 64,
                              output="8" * 64, profile="ffmpeg-audio-mp3-v1")
         self.image_key = "repo\0image.jpg"
@@ -166,8 +170,8 @@ class Fixture:
             "media/audio/index-01.json": [self.audio_b, self.audio_old],
         }
         video_files = {
-            "media/video/index.json": [self.video],
-            "media/video/index-00.json": [self.video],
+            "media/video/index.json": [self.video, self.video_converted],
+            "media/video/index-00.json": [self.video, self.video_converted],
         }
         for path in reclaim.MEDIA_FILES:
             rows = audio_files.get(path, []) if "/audio/" in path else video_files.get(path, [])
@@ -180,7 +184,8 @@ class Fixture:
 
         for row in text_rows:
             self.routes[row["key"]] = text_route(row)
-        for row in [self.audio_a, self.audio_b, self.audio_old, self.video, self.ape]:
+        for row in [self.audio_a, self.audio_b, self.audio_old, self.video,
+                    self.video_converted, self.ape]:
             self.routes[row["key"]] = media_route(row)
         self.routes[self.image_key] = self.image_route
         self.sidecar = {"v": 1, "f": copy.deepcopy(self.routes)}
@@ -192,7 +197,8 @@ class Fixture:
             | {self.image_route["p"]}
         )
         self.media_objects = sorted(
-            {row["object"] for row in [self.audio_a, self.audio_b, self.audio_old, self.video]}
+            {row["object"] for row in [self.audio_a, self.audio_b, self.audio_old, self.video,
+                                       self.video_converted]}
             | {self.image_route["p"]}
         )
         for path in self.media_objects:
@@ -237,7 +243,7 @@ class Fixture:
         self.initial_pointer = pointer
 
         self.text_selected = [self.ledger_key, self.raw_md_key, self.profile_key]
-        self.audio_selected = ["repo\0a.mp3", "repo\0b.mp3", "repo\0old.wav"]
+        self.audio_selected = ["repo\0a.mp3", "repo\0b.mp3"]
         self.video_selected = ["repo\0v.mp4"]
         self.options = {
             "reclaim_id": "test-native-0001",
@@ -247,7 +253,7 @@ class Fixture:
             "expected_text_selected_count": 3,
             "expected_text_selected_keys_sha256": keys_digest(self.text_selected),
             "expected_media_indexes": {path: sha(raw) for path, raw in self.media_indexes.items()},
-            "expected_audio_selected_count": 3,
+            "expected_audio_selected_count": 2,
             "expected_audio_selected_keys_sha256": keys_digest(self.audio_selected),
             "expected_video_selected_count": 1,
             "expected_video_selected_keys_sha256": keys_digest(self.video_selected),
@@ -267,16 +273,16 @@ class ReaderNativeReclaimTests(unittest.TestCase):
         writes = list(self.store.writes)
         report = reclaim.reclaim(self.store, self.fixture.options, apply=False)
         self.assertFalse(report["applied"])
-        self.assertEqual(report["changed_keys"], 7)
+        self.assertEqual(report["changed_keys"], 6)
         self.assertEqual(report["text_changed_keys"], 3)
-        self.assertEqual(report["audio_changed_keys"], 3)
+        self.assertEqual(report["audio_changed_keys"], 2)
         self.assertEqual(report["video_changed_keys"], 1)
         self.assertEqual(report["text_proofs"], {
             "strict-utf8-ledger-v1": 1, "strict-utf8-object-v1": 1,
             "strict-utf8-profile-v1": 1,
         })
         self.assertEqual(report["distinct_objects"], 6)
-        self.assertEqual(report["row_bytes"], 75)
+        self.assertEqual(report["row_bytes"], 95)
         self.assertEqual(report["removed_roots"], 6)
         self.assertFalse(report["objects_deleted"])
         self.assertTrue(report["ordinary_gc_required"])
@@ -288,7 +294,7 @@ class ReaderNativeReclaimTests(unittest.TestCase):
                           if bucket == ASSETS and (path.startswith("documents/text/") or path.startswith("media/"))}
         report = reclaim.reclaim(self.store, self.fixture.options, apply=True)
         self.assertTrue(report["applied"])
-        self.assertEqual(report["changed_keys"], 7)
+        self.assertEqual(report["changed_keys"], 6)
         self.assertNotEqual(report["generation"], self.fixture.initial_pointer["generation"])
         self.assertRegex(report["legacy_generation"], r"^[0-9a-f]{32}$")
 
@@ -311,12 +317,15 @@ class ReaderNativeReclaimTests(unittest.TestCase):
             if "/audio/" in path:
                 self.assertNotIn(self.fixture.audio_a["key"], remaining)
                 if path.endswith("index.json"):
-                    self.assertEqual(remaining, {self.fixture.ape["key"]})
+                    self.assertEqual(remaining, {self.fixture.ape["key"],
+                                                 self.fixture.audio_old["key"]})
             else:
-                self.assertEqual(remaining, set())
+                if path.endswith("index.json"):
+                    self.assertEqual(remaining, {self.fixture.video_converted["key"]})
         sidecar = json.loads(gzip.decompress(self.store.read_bytes(ASSETS, reclaim.SIDECAR)))
         self.assertEqual(set(sidecar["f"]), {
             self.fixture.gb_key, self.fixture.embedded_key, self.fixture.ape["key"],
+            self.fixture.audio_old["key"], self.fixture.video_converted["key"],
             self.fixture.image_key,
         })
         self.assertEqual(sha(self.store.read_bytes(ASSETS, reclaim.SIDECAR)), report["sidecar_sha256"])
@@ -339,9 +348,11 @@ class ReaderNativeReclaimTests(unittest.TestCase):
         for row in (self.fixture.ledger, self.fixture.raw_md, self.fixture.profile):
             self.assertIn(row["object"], removed)
             self.assertIn(row["manifest"], removed)
-        for row in (self.fixture.audio_a, self.fixture.audio_b, self.fixture.audio_old,
-                    self.fixture.video):
+        for row in (self.fixture.audio_a, self.fixture.audio_b, self.fixture.video):
             self.assertIn(row["object"], removed)
+        for row in (self.fixture.audio_old, self.fixture.video_converted):
+            self.assertNotIn(row["object"], removed)
+            self.assertIn(row["key"], sidecar["f"])
         for path, raw in before_objects.items():
             if (reclaim.TEXT_OBJECT.fullmatch(path) or reclaim.TEXT_MANIFEST.fullmatch(path)
                     or reclaim.MEDIA_OBJECT.fullmatch(path)):
@@ -398,9 +409,25 @@ class ReaderNativeReclaimTests(unittest.TestCase):
         with patch.object(reclaim.publication, "unify",
                           side_effect=lambda store, apply=False: publication.unify(store, apply=apply)):
             report = reclaim.reclaim(self.store, options, apply=False)
-        self.assertEqual((report["text_changed_keys"], report["media_changed_keys"]), (0, 4))
+        self.assertEqual((report["text_changed_keys"], report["media_changed_keys"]), (0, 3))
         self.assertEqual(report["text_proofs"], {})
         self.assertEqual(self.store.objects[(ASSETS, reclaim.TEXT_INDEX)], self.fixture.text_raw)
+
+    def test_codec_converted_native_extension_rows_are_never_reclaimed(self):
+        for row in (self.fixture.audio_old, self.fixture.video_converted):
+            self.assertFalse(reclaim._native_media_copy(row, row["mode"]))
+            with self.assertRaisesRegex(ValueError, "not a native media copy"):
+                reclaim._validate_media_row(row, row["mode"])
+        # A native profile row whose bytes or digest are not an exact copy is
+        # rejected rather than silently promoted to direct.
+        bad = media_row("repo\0bad.mp3", "mp3", "audio", source="1" * 64,
+                        output="2" * 64)
+        with self.assertRaisesRegex(ValueError, "differs from its source bytes"):
+            reclaim._validate_media_row(bad, "audio")
+        wrong_name = media_row("repo\0wrong.mp3", "mp3", "audio", source="3" * 64)
+        wrong_name["object"] = wrong_name["object"].replace("audio.mp3", "audio.webm")
+        with self.assertRaisesRegex(ValueError, "unexpected object path"):
+            reclaim._validate_media_row(wrong_name, "audio")
 
     def test_active_writer_inventory_is_fail_closed_in_actions(self):
         self.writer_patcher.stop()
