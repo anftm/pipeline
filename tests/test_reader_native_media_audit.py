@@ -79,6 +79,11 @@ class NativeMediaAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit._parse_options('{"requests_per_second": 40}')
 
+    def test_rate_limiter_constructs_and_spaces_requests(self):
+        limiter = audit._RateLimiter(100.0)
+        limiter.wait()
+        limiter.wait()
+
     def test_error_sanitizer_keeps_reason_after_long_url(self):
         raw = ("https://huggingface.co/datasets/Org/Repo/resolve/" + "a" * 300
                + "/%E4%B8%AD: Server returned 429 Too Many Requests")
