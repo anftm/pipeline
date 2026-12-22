@@ -1,0 +1,149 @@
+name: 搜索 · Publish Static CDN Assets
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: Rebuild and publish even when the exact Space manifest is complete
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: search-static-assets
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  publish:
+    if: github.repository == 'anftm/pipeline'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install static asset sync dependencies
+        run: >-
+          python -m pip install
+          boto3==1.43.123
+          huggingface_hub==1.33.0
+          requests==2.32.5
+          PyYAML==6.0.3
+      - name: Test static asset publish and GC contracts
+        run: >-
+          python -B -m unittest -v
+          tests.test_search_static_assets
+          tests.test_search_static_gc
+          tests.test_search_static_workflow
+      - name: Inspect live Space and static bucket state
+        id: status
+        env:
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          FORCE_PUBLISH: ${{ inputs.force_publish == true }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$FORCE_PUBLISH" == "true" ]]; then
+            args+=(--force)
+          fi
+          python -B scripts/search_static_assets.py status --github-output "$GITHUB_OUTPUT" "${args[@]}"
+      - name: Fetch exact running Space commit and LFS objects
+        if: steps.status.outputs.ready == 'true' && steps.status.outputs.should_publish == 'true'
+        env:
+          SPACE_REVISION: ${{ steps.status.outputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$SPACE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          # The Hub Git endpoint does not reliably serve partial-clone promisor
+          # packs. Match the candidate builder: full default-branch clone, then
+          # detach the exact live revision and materialize LFS assets.
+          GIT_LFS_SKIP_SMUDGE=1 git clone --single-branch --branch main --no-checkout \
+            https://huggingface.co/spaces/VoiceOfML/Search candidate-space
+          GIT_LFS_SKIP_SMUDGE=1 git -C candidate-space checkout --detach "$SPACE_REVISION"
+          test "$(git -C candidate-space rev-parse HEAD)" = "$SPACE_REVISION"
+          git -C candidate-space lfs pull
+          git -C candidate-space lfs fsck
+      - name: Build exact production static asset stage
+        if: steps.status.outputs.ready == 'true' && steps.status.outputs.should_publish == 'true'
+        timeout-minutes: 75
+        env:
+          SPACE_REVISION: ${{ steps.status.outputs.revision }}
+          SEARCH_DATA_GENERATION: ${{ steps.status.outputs.generation }}
+        run: |
+          set -euo pipefail
+          [[ "$SPACE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SEARCH_DATA_GENERATION" =~ ^[0-9a-f]{64}$ ]]
+          image="vome-search-static-assets:$SPACE_REVISION"
+          docker build --pull --target static-assets \
+            --build-arg "SEARCH_DATA_GENERATION=$SEARCH_DATA_GENERATION" \
+            -t "$image" candidate-space
+          cid=$(docker create "$image")
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          mkdir -p static-out
+          docker cp "$cid:/out/." static-out/
+          docker rm "$cid" >/dev/null
+          trap - EXIT
+          test -f static-out/reader.html
+          find static-out -maxdepth 1 -name 'app.*.js' -print -quit | grep -q .
+      - name: Recheck live Space before publishing
+        if: steps.status.outputs.ready == 'true' && steps.status.outputs.should_publish == 'true'
+        env:
+          EXPECTED_REVISION: ${{ steps.status.outputs.revision }}
+          EXPECTED_GENERATION: ${{ steps.status.outputs.generation }}
+        run: |
+          set -euo pipefail
+          python -B scripts/search_static_assets.py live-check \
+            --revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION"
+      - name: Publish and read back static bucket objects
+        if: steps.status.outputs.ready == 'true' && steps.status.outputs.should_publish == 'true'
+        env:
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          SPACE_REVISION: ${{ steps.status.outputs.revision }}
+          SEARCH_GENERATION: ${{ steps.status.outputs.generation }}
+        run: |
+          set -euo pipefail
+          python -B scripts/search_static_assets.py publish \
+            --out static-out \
+            --revision "$SPACE_REVISION" --generation "$SEARCH_GENERATION" \
+            --receipt "$RUNNER_TEMP/search-static-publish.json"
+      - name: Verify live Space signed-CDN shell bytes
+        if: steps.status.outputs.ready == 'true'
+        env:
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          EXPECTED_REVISION: ${{ steps.status.outputs.revision }}
+          EXPECTED_GENERATION: ${{ steps.status.outputs.generation }}
+        run: |
+          set -euo pipefail
+          python -B scripts/search_static_assets.py verify \
+            --revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION" \
+            --wait-cdn-seconds 330 \
+            --receipt "$RUNNER_TEMP/search-static-verify.json"
+      - name: Apply bounded static bucket GC
+        if: steps.status.outputs.ready == 'true'
+        timeout-minutes: 20
+        env:
+          HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
+          HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          EXPECTED_REVISION: ${{ steps.status.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python -B scripts/search_static_gc.py --mode apply \
+            --expected-revision "$EXPECTED_REVISION" \
+            --receipt "$RUNNER_TEMP/search-static-gc.json"
+      - name: Upload static asset receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: search-static-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/search-static-*.json
+          if-no-files-found: warn
+          retention-days: 14
