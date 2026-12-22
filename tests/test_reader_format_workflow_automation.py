@@ -17,6 +17,7 @@ from unittest.mock import patch
 import yaml
 
 from scripts import pilot_media_stream as media
+from scripts import reader_assets
 from scripts import plan_reader_stream_matrix as planner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -705,19 +706,24 @@ class MediaExtensionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source, revisions = self.fixture(Path(directory))
             revision_map = json.loads(revisions.read_text())
+            client_native = {item for item in media.MEDIA_EXTENSIONS
+                             if reader_assets.is_native_browser_media_extension(item)}
             for extension in sorted(media.MEDIA_EXTENSIONS):
                 planned = planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'}, extension)
-                self.assertEqual(len(planned), 1, extension)
                 selected = []
                 for kind in ('audio', 'video', 'swf'):
                     selected.extend(media.select_records(source, revision_map, kind, extension))
+                if extension in client_native:
+                    self.assertEqual((planned, selected), ([], []), extension)
+                    continue
+                self.assertEqual(len(planned), 1, extension)
                 self.assertEqual([item['extension'] for item in selected], [extension])
                 self.assertEqual(planned[0]['key'], f"{selected[0]['repo']}\0{selected[0]['path']}")
             self.assertEqual(media.select_records(source, revision_map, 'video', 'mp3'), [])
             self.assertEqual(planner.selected_records(source, revision_map, 'media', {'video'}, 'mp3'), [])
             self.assertGreater(len(media.select_records(source, revision_map, 'audio')), 1)
             self.assertEqual(len(planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'})),
-                             len(media.MEDIA_EXTENSIONS))
+                             len(media.MEDIA_EXTENSIONS - client_native))
 
     def test_unknown_extensions_fail_cli_and_selection_before_io(self):
         for extension in ('unknown', 'audio', 'MP3', '.mp3', 'mp3,wav'):
@@ -742,22 +748,22 @@ class MediaExtensionTests(unittest.TestCase):
             source, revisions = self.fixture(root)
             output = root / 'matrix.json'
             with patch.object(sys, 'argv', ['planner', '--kind', 'media', '--extension', 'all',
-                    '--media-extension', 'mp3', '--search-data', str(source), '--revisions', str(revisions),
+                    '--media-extension', 'ape', '--search-data', str(source), '--revisions', str(revisions),
                     '--shard-count', '1', '--output', str(output)]), \
                     patch.object(planner, 'HfFileSystem'), patch.object(planner, 'read_json', return_value={}):
                 self.assertEqual(planner.main(), 0)
             self.assertEqual(json.loads(output.read_text()), {'include': [{'extension': 'audio', 'shard': 0}]})
             other = {'key': 'VoiceOfML/Test\0old.wav', 'source_revision': 'old', 'extension': 'wav'}
             previous = {'files': [other], 'failures': []}
-            with patch.object(sys, 'argv', ['pilot', '--kind', 'audio', '--extension', 'mp3', '--limit', '1',
+            with patch.object(sys, 'argv', ['pilot', '--kind', 'audio', '--extension', 'ape', '--limit', '1',
                     '--search-data', str(source), '--revisions', str(revisions), '--apply', '--strict']), \
                     patch.object(media, 'existing_index', return_value=previous), \
                     patch.object(media, 'unchanged_sources', return_value=set()) as reuse, \
                     patch.object(media, 'build_one', return_value=({}, {})) as build, \
                     patch.object(media, 'publish_checkpoint', return_value=previous) as checkpoint:
                 self.assertEqual(media.main(), 0)
-            self.assertEqual([item['extension'] for item in reuse.call_args.args[0]], ['mp3'])
-            self.assertEqual(build.call_args.args[0]['extension'], 'mp3')
+            self.assertEqual([item['extension'] for item in reuse.call_args.args[0]], ['ape'])
+            self.assertEqual(build.call_args.args[0]['extension'], 'ape')
             self.assertEqual(checkpoint.call_count, 1)
             self.assertIn(other, checkpoint.call_args.args[2]['files'])
             self.assertTrue(checkpoint.call_args.kwargs['apply'])

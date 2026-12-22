@@ -114,12 +114,14 @@ class DailyTests(unittest.TestCase):
                 self.assertIn('ebook profile upgrades require reviewed serial publication', decision['reasons'])
                 self.assertEqual(subject.plan(summary(10, ext))['formats'][ext]['state'], 'triggered')
 
-    def test_native_direct_counts_are_only_allowed_for_images(self):
-        report = summary(0, 'jpg', native_direct=30, source_content_unchanged=0)
-        self.assertEqual(subject.validate_summary(report)['jpg']['native_direct'], 30)
-        self.assertEqual(subject.plan(report)['formats']['jpg']['state'], 'complete')
+    def test_native_direct_counts_are_allowed_for_native_families(self):
+        for extension in ('jpg', 'mp3', 'mp4', 'txt', 'md'):
+            with self.subTest(extension=extension):
+                report = summary(0, extension, native_direct=30, source_content_unchanged=0)
+                self.assertEqual(subject.validate_summary(report)[extension]['native_direct'], 30)
+                self.assertEqual(subject.plan(report)['formats'][extension]['state'], 'complete')
         with self.assertRaises(ValueError):
-            subject.validate_summary(summary(0, 'txt', native_direct=30, source_content_unchanged=0))
+            subject.validate_summary(summary(0, 'html', native_direct=30, source_content_unchanged=0))
 
     def test_threshold_for_all_supported_formats_and_exclusions(self):
         for ext, (_family, workflow, _limit) in subject.FORMATS.items():

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Explicitly move small browser-native images back to their dataset sources.
+"""Explicitly move browser-native images back to their dataset sources.
 
-The operation removes only selected legacy conversion routes from the image
+The operation removes selected native-image conversion routes from the image
 indexes and canonical sidecar, advances the base and v3 catalogs, and records
 bounded retirement hints. It never deletes content objects: ordinary Reader GC
 may collect them only after both consumers acknowledge the new projection and
@@ -72,7 +72,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _small_native(row: dict) -> bool:
+def _native_direct(row: dict) -> bool:
     return avif.is_native_direct_image(row.get("extension"), row.get("source_bytes"))
 
 
@@ -84,8 +84,8 @@ def _validate_v2_row(row: dict) -> dict:
     if not isinstance(row, dict) or not isinstance(row.get("key"), str) or not row["key"]:
         raise ValueError("invalid selected image row")
     extension = str(row.get("extension") or "").lower()
-    if not _small_native(row) or row.get("mode") != "image" or row.get("page_count") != 1:
-        raise ValueError("selected image row is not a single native browser image")
+    if not _native_direct(row) or row.get("mode") != "image" or row.get("page_count") != 1:
+        raise ValueError("selected image row is not a native browser image")
     if not avif.digest(row.get("source_sha256")):
         raise ValueError("selected image row lacks source identity")
     if type(row.get("bytes")) is not int or row["bytes"] <= 0:
@@ -110,9 +110,9 @@ def _validate_legacy_row(row: dict) -> dict:
     extension = str(row.get("extension") or "").lower()
     manifest = row.get("manifest")
     match = LEGACY_MANIFEST.fullmatch(manifest) if isinstance(manifest, str) else None
-    if (not _small_native(row) or row.get("mode") != "page-stream"
+    if (not _native_direct(row) or row.get("mode") != "page-stream"
             or not match or match.group(1) != extension):
-        raise ValueError("legacy image row is outside native-small page-stream scope")
+        raise ValueError("legacy image row is outside native page-stream scope")
     if not avif.digest(row.get("source_sha256")):
         raise ValueError("legacy image row lacks source identity")
     return row
@@ -211,7 +211,7 @@ def _build_plan(store, options: dict) -> dict:
         if row["key"] in by_key:
             raise ValueError("canonical image index has duplicate keys")
         by_key[row["key"]] = row
-    selected = {key: _validate_v2_row(row) for key, row in by_key.items() if _small_native(row)}
+    selected = {key: _validate_v2_row(row) for key, row in by_key.items() if _native_direct(row)}
     selected_keys = sorted(selected)
     if len(selected_keys) != options["expected_selected_count"]:
         raise ValueError("selected image count differs from the frozen audit")
@@ -223,7 +223,7 @@ def _build_plan(store, options: dict) -> dict:
     for row in legacy["files"]:
         if row["key"] in legacy_selected:
             raise ValueError("legacy image index has duplicate keys")
-        if _small_native(row):
+        if _native_direct(row):
             legacy_selected[row["key"]] = _validate_legacy_row(row)
     legacy_keys = sorted(legacy_selected)
     if len(legacy_keys) != options["expected_v1_removed_count"]:
@@ -272,13 +272,13 @@ def _build_plan(store, options: dict) -> dict:
                 if row != selected[row["key"]]:
                     raise ValueError(f"shard route differs from canonical row: {path}")
                 removed += 1
-            elif _small_native(row):
-                raise ValueError(f"unselected native-small row remains in shard: {path}")
+            elif _native_direct(row):
+                raise ValueError(f"unselected native row remains in shard: {path}")
         filtered_shards[path] = add_update(path, "image-shard", raw_shards[path],
                                            payload, selected_set, removed)
     for row in canonical_payload["files"]:
-        if row["key"] not in selected_set and _small_native(row):
-            raise ValueError("unselected native-small row remains in canonical index")
+        if row["key"] not in selected_set and _native_direct(row):
+            raise ValueError("unselected native row remains in canonical index")
     filtered_canonical = add_update(CANONICAL, "image-canonical-index", raw_canonical,
                                     canonical_payload, selected_set, len(selected_keys))
 

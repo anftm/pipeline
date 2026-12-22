@@ -179,7 +179,7 @@ class V3PublicationTests(unittest.TestCase):
                           "retire-abandoned-generations", "retire-image-history-archives", "detach-processing-roots",
                           "retire-processing-roots", "cleanup-image-v1-shards",
                           "withdraw", "reset-documents",
-                          "reclaim-native-images",
+                          "reclaim-native-images", "reclaim-native-assets",
                           "remove-route", "restore-route", "verify-route", "migrate-derived", "resume-derived",
                           "redirect-derived", "finalize-derived-redirects", "replace-derived-history",
                           "replace-exact-web", "verify-exact-web", "replace-managed-web", "verify-managed-web",

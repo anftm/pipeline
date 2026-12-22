@@ -408,7 +408,9 @@ class TextStreamPublicationTests(unittest.TestCase):
                 self.assertEqual(stream.main(), 1)
                 report = json.loads(args.report.read_text())
                 self.assertEqual(report["attempted"], 4)
-                self.assertEqual(report["converted"], 3)
+                self.assertEqual(report["converted"], 2)
+                self.assertEqual(report["native_direct"], 1)
+                self.assertEqual(len(report["direct_sources"]), 1)
                 self.assertEqual(len(report["unchanged_utf8"]), 0)
                 self.assertEqual(report["published"], 0)
                 self.assertEqual(len(report["failures"]), 1)
@@ -416,25 +418,39 @@ class TextStreamPublicationTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 4)
                 upload.assert_not_called()
 
-    def test_utf8_sources_are_unchanged_and_selection_checksum_is_checked_first(self):
+    def test_utf8_sources_are_direct_and_selection_checksum_is_checked_first(self):
         item = {"repo":"VoiceOfML/Test", "path":"plain.txt", "extension":"txt", "revision":"a" * 40}
         raw = b"Complete **UTF-8** text.\r\n"
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(stream, "download", side_effect=lambda url, target, token:target.write_bytes(raw)):
             root = Path(directory)
-            mapping, _ = stream.build_one(item, root / "original", None, stream.TARGET_BUCKET)
-            with self.assertRaises(stream.Utf8SourceUnchanged) as caught:
-                stream.build_one(item, root / "unchanged", None, stream.TARGET_BUCKET, skip_utf8=mapping)
+            with self.assertRaises(stream.Utf8SourceDirect) as caught:
+                stream.build_one(item, root / "original", None, stream.TARGET_BUCKET)
             self.assertEqual(caught.exception.metadata["source_sha256"], hashlib.sha256(raw).hexdigest())
-            self.assertFalse((root / "unchanged/document.md").exists())
+            self.assertEqual(caught.exception.metadata["proof"], "strict-utf8-worker-v1")
+            self.assertFalse((root / "original/document.md").exists())
             with self.assertRaisesRegex(ValueError, "approved selection"):
                 stream.build_one(item, root / "mismatch", None, stream.TARGET_BUCKET,
-                                  skip_utf8=mapping, expected_sha256="0" * 64)
+                                  expected_sha256="0" * 64)
+            normalized = codecs.BOM_UTF8 + raw
+            digest = hashlib.sha256(normalized).hexdigest()
+            identity = {
+                "key": "VoiceOfML/Test\0plain.txt",
+                "source_sha256": hashlib.sha256(raw).hexdigest(), "source_bytes": len(raw),
+                "sha256": digest, "bytes": len(normalized), "profile": PROFILE,
+                "bucket": stream.TARGET_BUCKET,
+                "object": f"{stream.ROOT}/txt/{digest}/document.txt",
+                "manifest": f"{stream.ROOT}/txt/{digest}/{PROFILE}-document-manifest.json",
+            }
+            with self.assertRaises(stream.Utf8SourceUnchanged) as unchanged:
+                stream.build_one(item, root / "unchanged", None, stream.TARGET_BUCKET, skip_utf8=identity)
+            self.assertEqual(unchanged.exception.metadata["source_sha256"], identity["source_sha256"])
             # A legacy boolean or incomplete identity cannot authorize reuse.
-            for incomplete in (True, {"source_sha256": mapping["source_sha256"]}):
-                entry, _ = stream.build_one(item, root / "incomplete", None, stream.TARGET_BUCKET,
-                                            skip_utf8=incomplete)
-                self.assertEqual(entry["source_bytes"], len(raw))
+            for incomplete in (True, {"source_sha256": identity["source_sha256"]}):
+                with self.assertRaises(stream.Utf8SourceDirect) as direct:
+                    stream.build_one(item, root / "incomplete", None, stream.TARGET_BUCKET,
+                                     skip_utf8=incomplete)
+                self.assertEqual(direct.exception.metadata["source_bytes"], len(raw))
 
     def test_reviewed_control_override_is_bound_to_original_bytes_and_reported(self):
         item = {"repo": "VoiceOfML/Test", "path": "reviewed.txt", "extension": "txt", "revision": "a" * 40}
@@ -623,7 +639,7 @@ class TextStreamPublicationTests(unittest.TestCase):
         self.assertIn((stream.TARGET_BUCKET, original), graph.references)
         self.assertFalse(graph.missing)
 
-    def test_utf8_source_without_a_mapping_is_published_as_a_derivative(self):
+    def test_utf8_source_without_a_mapping_is_published_as_native_direct(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             source=root/"source.json";source.write_text(json.dumps([
@@ -640,14 +656,15 @@ class TextStreamPublicationTests(unittest.TestCase):
                 self.assertEqual(stream.main(),0)
                 publish.assert_called_once()
                 entries, failures, uploads = publish.call_args.args[1:4]
-                self.assertEqual(len(entries), 1)
-                self.assertEqual(entries[0]["key"], "VoiceOfML/Test\0readme.txt")
-                self.assertEqual(failures, [])
-                self.assertTrue(uploads)
-                checked = publish.call_args.kwargs["unchanged_utf8"]
-                self.assertEqual(checked, [])
+                self.assertEqual((entries, failures, uploads), ([], [], {}))
+                direct = publish.call_args.kwargs["direct_entries"]
+                self.assertEqual(len(direct), 1)
+                self.assertEqual(direct[0]["key"], "VoiceOfML/Test\0readme.txt")
+                self.assertEqual(direct[0]["proof"], "strict-utf8-worker-v1")
+                self.assertEqual(publish.call_args.kwargs["unchanged_utf8"], [])
                 report=json.loads(args.report.read_text())
                 self.assertEqual(report["published"],1)
+                self.assertEqual(report["native_direct"],1)
                 self.assertEqual(len(report["unchanged_utf8"]),0)
 
     def test_utf8_ledger_preserves_every_mapping_and_advances_the_next_small_batch(self):
@@ -716,7 +733,10 @@ class TextStreamPublicationTests(unittest.TestCase):
                 self.assertEqual(stream.main(), 0)
                 self.assertEqual(stream.main(), 0)
             self.assertEqual(seen, ["first.txt", "second.txt"])
-            self.assertEqual(len(stored[0]["files"]), 2)
+            self.assertEqual(stored[0]["files"], [])
+            self.assertEqual(len(stored[0]["native_direct"]), 2)
+            self.assertEqual({entry["key"] for entry in stored[0]["native_direct"]},
+                             {"VoiceOfML/Test\0first.txt", "VoiceOfML/Test\0second.txt"})
             self.assertEqual(stored[0].get("verified_utf8", []), [])
 
     def test_utf8_source_with_an_existing_mapping_stays_a_ledger_entry(self):
@@ -731,8 +751,17 @@ class TextStreamPublicationTests(unittest.TestCase):
                 checkpoint_size=64, bucket=stream.TARGET_BUCKET, apply=True, plan_only=False,
                 force=False, retry_failures=False, encoding_overrides=None, report=root / "report.json")
             item = {"repo": "VoiceOfML/Test", "path": "readme.txt", "extension": "txt", "revision": "b" * 40}
-            with patch.object(stream, "download", side_effect=lambda url, target, token: target.write_bytes(b"# Existing UTF-8\n")):
-                mapping, _ = stream.build_one(item, root / "old", None, stream.TARGET_BUCKET)
+            raw = b"# Existing UTF-8\n"
+            normalized = codecs.BOM_UTF8 + raw
+            digest = hashlib.sha256(normalized).hexdigest()
+            mapping = {"key": "VoiceOfML/Test\0readme.txt", "extension": "txt",
+                       "source_revision": "b" * 40, "source_sha256": hashlib.sha256(raw).hexdigest(),
+                       "source_bytes": len(raw), "profile": PROFILE, "bucket": stream.TARGET_BUCKET,
+                       "mode": "document-stream",
+                       "object": f"{stream.ROOT}/txt/{digest}/document.txt",
+                       "manifest": f"{stream.ROOT}/txt/{digest}/{PROFILE}-document-manifest.json",
+                       "bytes": len(normalized), "sha256": digest,
+                       "source_encoding": "utf-8", "encoding_decision": "strict-utf8"}
             previous = {"version": 1, "kind": "text-stream-index", "files": [mapping]}
             with patch.object(stream, "parse_args", return_value=args), \
                  patch.object(stream, "existing_index", return_value=previous), \
@@ -756,9 +785,18 @@ class TextStreamPublicationTests(unittest.TestCase):
             item = {"repo": "VoiceOfML/Test", "path": "readme.txt", "extension": "txt", "revision": "b" * 40}
             old_raw = b"Original complete UTF-8 body\r\n"
             raw = b"Changed complete UTF-8 body\r\n" if changed else old_raw
-            with patch.object(stream, "download", side_effect=lambda url, target, token: target.write_bytes(old_raw)):
-                old, files = stream.build_one(item, root / "old", None, stream.TARGET_BUCKET)
-            objects = {remote: Path(local).read_bytes() for remote, local in files.items()}
+            old_normalized = codecs.BOM_UTF8 + old_raw
+            old_digest = hashlib.sha256(old_normalized).hexdigest()
+            old = {"key": "VoiceOfML/Test\0readme.txt", "extension": "txt",
+                   "source_revision": item["revision"],
+                   "source_sha256": hashlib.sha256(old_raw).hexdigest(),
+                   "source_bytes": len(old_raw), "profile": PROFILE,
+                   "bucket": stream.TARGET_BUCKET, "mode": "document-stream",
+                   "object": f"{stream.ROOT}/txt/{old_digest}/document.txt",
+                   "manifest": f"{stream.ROOT}/txt/{old_digest}/{PROFILE}-document-manifest.json",
+                   "bytes": len(old_normalized), "sha256": old_digest,
+                   "source_encoding": "utf-8", "encoding_decision": "strict-utf8"}
+            objects = {}
             untouched = {"key": "VoiceOfML/Test\0other.txt", "object": "other.txt"}
             previous = {"version": 1, "kind": "text-stream-index", "files": [old, untouched]}
             if changed:
@@ -792,27 +830,21 @@ class TextStreamPublicationTests(unittest.TestCase):
                     patch.dict(os.environ, {"HF_TOKEN": "test", "GITHUB_OUTPUT": str(root / "outputs")}):
                 self.assertEqual(stream.main(), 0)
             result = json.loads(objects[stream.ROOT + "/index.json"])
-            entry = next(row for row in result["files"] if row["key"] == old["key"])
             self.assertIn(untouched, result["files"])
             report = json.loads(args.report.read_text())
             self.assertEqual(report["published"], int(changed))
             if changed:
-                self.assertNotEqual(entry["object"], old["object"])
-                self.assertEqual(entry["source_revision"], "a" * 40)
-                self.assertEqual(entry["source_sha256"], hashlib.sha256(raw).hexdigest())
-                self.assertEqual(entry["source_bytes"], len(raw))
-                self.assertEqual(objects[entry["object"]], codecs.BOM_UTF8 + raw)
-                self.assertEqual(result["verified_utf8"], [])
-                protection = entry["processing_roots"][0]
-                index_write = events.index(("write", stream.ROOT + "/index.json"))
-                for remote in (entry["object"], entry["manifest"]):
-                    write = events.index(("write", remote))
-                    self.assertLess(events.index(("write", protection)), write)
-                    self.assertLess(write, events.index(("read", remote), write))
-                    self.assertLess(events.index(("read", remote), write), index_write)
-                self.assertIn(entry["object"].rsplit("/", 1)[0], objects[protection].decode())
-                self.assertEqual(events[-1], ("read", stream.ROOT + "/index.json"))
+                self.assertEqual([row for row in result["files"] if row["key"] == old["key"]], [])
+                direct = next(row for row in result["native_direct"] if row["key"] == old["key"])
+                self.assertEqual(direct["source_revision"], "a" * 40)
+                self.assertEqual(direct["source_sha256"], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(direct["source_bytes"], len(raw))
+                self.assertEqual(direct["proof"], "strict-utf8-worker-v1")
+                self.assertEqual(result.get("verified_utf8", []), [])
+                self.assertEqual([path for event, path in events if event == "write"],
+                                 [stream.ROOT + "/index.json"])
             else:
+                entry = next(row for row in result["files"] if row["key"] == old["key"])
                 self.assertEqual(entry, old)
                 self.assertEqual(result["verified_utf8"][0]["source_revision"], "a" * 40)
                 self.assertEqual([path for event, path in events if event == "write"], [stream.ROOT + "/index.json"])
@@ -861,12 +893,16 @@ class TextStreamPublicationTests(unittest.TestCase):
                 objects = {stream.ROOT + "/index.json": json.dumps({
                     "version": 1, "kind": "text-stream-index", "files": []}).encode()}
                 downloads = []
-                def download(url, target, token):
+                def download(url, target, token, max_bytes=None):
                     downloads.append(url)
+                    if url.endswith("images/a.png"):
+                        target.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+                        return
                     # One unsupported local dependency must be a recorded failure,
                     # not an omitted source or an apparently successful conversion.
                     target.write_bytes(b"![bad](image.svg)\n" if url.endswith(f"book-03.{extension}")
-                                       else ("# Complete body " + url.rsplit("/", 1)[-1]).encode())
+                                       else ("# Complete body " + url.rsplit("/", 1)[-1]
+                                             + "\n![ok](images/a.png)\n").encode())
                 def read(remote, token, bucket):
                     if remote not in objects:
                         raise FileNotFoundError(remote)
@@ -888,7 +924,7 @@ class TextStreamPublicationTests(unittest.TestCase):
                     self.assertEqual(stream.main(), 1)
                 report = json.loads(args.report.read_text())
                 self.assertEqual((report["attempted"], report["published"], report["unattempted"]), (10, 9, 77))
-                self.assertEqual(len(downloads), 10)
+                self.assertEqual(len(downloads), 19)
                 self.assertEqual(len(report["failures"]), 1)
                 failure = report["failures"][0]
                 self.assertEqual(failure["key"], f"Other/Books\0book-03.{extension}")
@@ -982,7 +1018,7 @@ class TextStreamPublicationTests(unittest.TestCase):
             root = Path(directory)
             results = []
             text = "中文文本和完整正文。\r\n"
-            for index, codec in enumerate(("utf-8", "gb18030")):
+            for index, codec in enumerate(("gb18030", "utf-16")):
                 raw = text.encode(codec)
                 item = {"repo": "VoiceOfML/Test", "path": f"book{index}.txt", "extension": "txt", "revision": "a" * 40}
                 with patch.object(stream, "download", side_effect=lambda url, target, token: target.write_bytes(raw)):

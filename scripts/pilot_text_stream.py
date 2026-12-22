@@ -21,7 +21,9 @@ from pathlib import Path
 
 try:
     from .markdown_resources import MAX_IMAGE_BYTES, MarkdownResourceError, embed_markdown_images
-    from .reader_assets import decode_search_payload, relative_path, source_url
+    from .reader_assets import (decode_search_payload, expected_native_text_profile,
+                                is_native_text_extension, relative_path, source_url,
+                                valid_native_direct_checkpoint)
     from .shared import batch_bucket_files_with_retry
     from .reader_bucket import read_bytes, read_json
     from .reader_lifecycle import processing_record
@@ -31,7 +33,9 @@ try:
                                       source_change_metadata)
 except ImportError:
     from markdown_resources import MAX_IMAGE_BYTES, MarkdownResourceError, embed_markdown_images
-    from reader_assets import decode_search_payload, relative_path, source_url
+    from reader_assets import (decode_search_payload, expected_native_text_profile,
+                               is_native_text_extension, relative_path, source_url,
+                               valid_native_direct_checkpoint)
     from shared import batch_bucket_files_with_retry
     from reader_bucket import read_bytes, read_json
     from reader_lifecycle import processing_record
@@ -56,6 +60,13 @@ class Utf8SourceUnchanged(Exception):
     """Source and derivative content identities match the existing mapping."""
     def __init__(self, metadata: dict):
         super().__init__("source is already strict UTF-8; existing mapping retained")
+        self.metadata = metadata
+
+
+class Utf8SourceDirect(Exception):
+    """Strict UTF-8 source needs no derived bucket object; keep a direct ledger."""
+    def __init__(self, metadata: dict):
+        super().__init__("source is already strict UTF-8; read the pinned dataset source directly")
         self.metadata = metadata
 
 
@@ -190,6 +201,11 @@ def existing_index(bucket: str, token: str | None) -> dict:
         raise ValueError("invalid unchanged UTF-8 checkpoint")
     if len({entry["key"] for entry in utf8}) != len(utf8):
         raise ValueError("duplicate unchanged UTF-8 checkpoint")
+    direct = payload.get("native_direct", [])
+    if not isinstance(direct, list) or any(not valid_native_direct_checkpoint(entry) for entry in direct):
+        raise ValueError("invalid native direct text checkpoint")
+    if len({entry["key"] for entry in direct}) != len(direct):
+        raise ValueError("duplicate native direct text checkpoint")
     return payload
 
 
@@ -275,6 +291,27 @@ def _unchanged_utf8_mapping(item, mapping, identity, metadata):
             and not {"removed_prefix_byte", "reviewed_source_repair"}.intersection(metadata))
 
 
+def _native_direct_entry(item: dict, identity: dict, metadata: dict) -> dict | None:
+    if not is_native_text_extension(item.get("extension")):
+        return None
+    if (metadata.get("source_encoding") not in {"utf-8", "utf-8-sig"}
+            or metadata.get("encoding_decision") not in {"strict-utf8", "bom", "explicit"}):
+        return None
+    if metadata.get("embedded_images") or metadata.get("embedded_image_bytes"):
+        return None
+    if {"reviewed_source_repair", "removed_prefix_byte", "preserved_controls"}.intersection(metadata):
+        return None
+    entry = {
+        "key": identity["key"], "extension": item["extension"],
+        "source_revision": item["revision"], "source_sha256": identity["source_sha256"],
+        "source_bytes": identity["source_bytes"],
+        "source_encoding": metadata["source_encoding"],
+        "profile": expected_native_text_profile(item["extension"]),
+        "proof": "strict-utf8-worker-v1",
+    }
+    return entry if valid_native_direct_checkpoint(entry) else None
+
+
 def build_one(item: dict, work: Path, token: str | None, bucket: str,
               encoding: str | dict | None = None, *, skip_utf8: dict | bool = False,
               expected_sha256: str | None = None, relocate=None) -> tuple[dict, dict[str, str]]:
@@ -317,6 +354,9 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str,
         raise Utf8SourceUnchanged({"key": identity["key"],
             "source_revision": item["revision"], "source_sha256": source_digest,
             "source_bytes": len(raw), "source_encoding": metadata["source_encoding"]})
+    direct = _native_direct_entry(item, identity, metadata)
+    if direct is not None:
+        raise Utf8SourceDirect(direct)
     output = work / f"document.{output_ext}"
     output.write_bytes(normalized)
     manifest = {
@@ -377,6 +417,9 @@ def pending_records(records: list[dict], previous: dict, *, force=False, retry_f
         if (valid_utf8_checkpoint(entry) and all(mapping.get(field) == entry[field]
                 for field in ("source_sha256", "source_bytes", "profile"))):
             completed[(entry["key"], PROFILE)] = entry["source_revision"]
+    for entry in previous.get("native_direct", []):
+        if valid_native_direct_checkpoint(entry):
+            completed[(entry["key"], entry["profile"])] = entry["source_revision"]
     pending = []
     for item in records:
         key = f"{item['repo']}\0{item['path']}"
@@ -420,18 +463,18 @@ def _upload_immutable_objects(uploads, bucket, token):
             raise ValueError("immutable text object readback failed")
 
 
-def _update_utf8_ledger(payload, previous, entries, failures, checked, retired_keys=()):
+def _update_utf8_ledger(payload, previous, entries, failures, checked, retired_keys=(), direct_entries=()):
     retired = set(retired_keys or ())
     verified = {entry["key"]: entry for entry in previous.get("verified_utf8", [])
                 if entry["key"] not in retired}
-    for entry in [*entries, *failures]:
+    for entry in [*entries, *failures, *direct_entries]:
         verified.pop(entry["key"], None)
     verified.update({entry["key"]: entry for entry in checked})
     if verified or "verified_utf8" in previous:
         payload["verified_utf8"] = [verified[key] for key in sorted(verified)]
 
 
-def _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys=()):
+def _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys=(), direct_entries=()):
     try:
         from .reader_stream_index import source_revisions_authority, stale_source_update
     except ImportError:
@@ -441,6 +484,10 @@ def _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys=
     checked = [{**entry, "profile": PROFILE} for entry in unchanged_utf8]
     if any(not valid_utf8_checkpoint(entry) for entry in checked):
         raise ValueError("unchanged UTF-8 source lacks a complete verification identity")
+    direct = {entry["key"]: entry for entry in previous.get("native_direct", [])
+              if valid_native_direct_checkpoint(entry) and entry["key"] not in retired}
+    if any(not valid_native_direct_checkpoint(entry) for entry in direct_entries):
+        raise ValueError("native direct text source lacks a complete verification identity")
     merged = {entry["key"]: entry for entry in previous["files"] if entry["key"] not in retired}
     failed = {entry["key"]: entry for entry in previous.get("failures", [])
               if entry["key"] not in retired}
@@ -449,29 +496,41 @@ def _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys=
             continue
         merged[entry["key"]] = entry
         failed.pop(entry["key"], None)
+        direct.pop(entry["key"], None)
     for entry in checked:
         if not stale_source_update(merged.get(entry["key"]), entry, source_revisions):
             failed.pop(entry["key"], None)
+    for entry in direct_entries:
+        if entry["key"] in retired:
+            continue
+        if stale_source_update(merged.get(entry["key"]) or direct.get(entry["key"]), entry, source_revisions):
+            continue
+        direct[entry["key"]] = entry
+        merged.pop(entry["key"], None)
+        failed.pop(entry["key"], None)
     for failure in failures:
         if stale_source_update(merged.get(failure["key"]), failure, source_revisions):
             continue
         if stale_source_update(failed.get(failure["key"]), failure, source_revisions):
             continue
         failed[failure["key"]] = failure
+        direct.pop(failure["key"], None)
     payload = {**previous, "files": [merged[key] for key in sorted(merged)],
                "failures": [failed[key] for key in sorted(failed)]}
     payload.pop("retired_keys", None)
-    _update_utf8_ledger(payload, previous, entries, failures, checked, retired)
+    if direct or "native_direct" in previous:
+        payload["native_direct"] = [direct[key] for key in sorted(direct)]
+    _update_utf8_ledger(payload, previous, entries, failures, checked, retired, direct_entries)
     return payload
 
 
 def publish_checkpoint(previous: dict, entries: list[dict], failures: list[dict], uploads: dict,
                        root: Path, bucket: str, token: str | None, *, unchanged_utf8=(),
-                       retired_keys=()) -> dict:
+                       direct_entries=(), retired_keys=()) -> dict:
     """Protect, upload and verify immutable bytes before advancing the index."""
     _protect_entries(entries, root, bucket, token)
     _upload_immutable_objects(uploads, bucket, token)
-    payload = _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys)
+    payload = _merge_checkpoint(previous, entries, failures, unchanged_utf8, retired_keys, direct_entries)
     # The workflow's reader-sidecar lock serializes writers; this is an extra
     # expected-parent check, not a claim that the bucket supports compare/swap.
     if existing_index(bucket, token) != previous:
@@ -544,8 +603,9 @@ def _new_report(args, records, pending, selected, all_markdown_repos, selection,
               "search_data_sha256": hashlib.sha256(args.search_data.read_bytes()).hexdigest(),
               "revisions_sha256": hashlib.sha256(args.revisions.read_bytes()).hexdigest(),
               "sources": len(records), "pending": len(pending), "selected": len(selected),
-              "attempted": 0, "converted": 0, "published": 0,
-              "unchanged_utf8": [], "converted_sources": [], "failures": [], "decisions": {}, "checkpoint_complete": False}
+              "attempted": 0, "converted": 0, "published": 0, "native_direct": 0,
+              "unchanged_utf8": [], "converted_sources": [], "direct_sources": [],
+              "failures": [], "decisions": {}, "checkpoint_complete": False}
     if selection:
         report["selection_sha256"] = hashlib.sha256(selection_path.read_bytes()).hexdigest()
     if args.encoding_overrides:
@@ -561,7 +621,7 @@ def _staged_bytes(work: Path) -> int:
 
 def _build_checkpoint(executor, build_item, selected, cursor, checkpoint_size, workers, report):
     batch_start, batch_bytes = cursor, 0
-    uploads, entries, failures, checked_utf8 = {}, [], [], []
+    uploads, entries, failures, checked_utf8, direct_entries = {}, [], [], [], []
     while cursor < len(selected) and cursor - batch_start < checkpoint_size:
         size = min(workers, checkpoint_size - (cursor - batch_start), len(selected) - cursor)
         chunk = selected[cursor:cursor + size]
@@ -578,13 +638,16 @@ def _build_checkpoint(executor, build_item, selected, cursor, checkpoint_size, w
                 # Keep a durable ledger so the next batch can skip verified mappings.
                 report["unchanged_utf8"].append(result["metadata"])
                 checked_utf8.append(result["metadata"])
+            elif result["kind"] == "direct":
+                report["direct_sources"].append(result["metadata"])
+                direct_entries.append(result["metadata"])
             else:
                 failures.append(result["failure"])
             batch_bytes += result["staged"]
         # The soft staging limit can be exceeded by one complete worker chunk.
         if batch_bytes >= CHECKPOINT_BYTES:
             break
-    return cursor, uploads, entries, failures, checked_utf8
+    return cursor, uploads, entries, failures, checked_utf8, direct_entries
 
 
 def _text_relocation_policy():
@@ -660,6 +723,9 @@ def _convert_checkpoints(args, token, workers, previous, selected, overrides, se
                     except Utf8SourceUnchanged as unchanged:
                         return {"kind": "unchanged", "metadata": unchanged.metadata,
                                 "staged": _staged_bytes(work)}
+                    except Utf8SourceDirect as direct:
+                        return {"kind": "direct", "metadata": direct.metadata,
+                                "staged": _staged_bytes(work)}
                     except (ValueError, UnicodeError) as error:
                         return {"kind": "failure",
                                 "failure": {"key": key, "source_revision": item["revision"],
@@ -669,9 +735,9 @@ def _convert_checkpoints(args, token, workers, previous, selected, overrides, se
                     return {"kind": "entry", "entry": entry, "files": files,
                             "staged": _staged_bytes(work)}
 
-                cursor, uploads, entries, failures, checked_utf8 = _build_checkpoint(
+                cursor, uploads, entries, failures, checked_utf8, direct_entries = _build_checkpoint(
                     executor, build_item, selected, cursor, args.checkpoint_size, workers, report)
-                if args.apply and (entries or failures or checked_utf8 or tombstones):
+                if args.apply and (entries or failures or checked_utf8 or direct_entries or tombstones):
                     for entry in entries:
                         tombstones.update(matching_retired_keys(
                             previous, {"repo": entry.get("repo", ""),
@@ -681,10 +747,12 @@ def _convert_checkpoints(args, token, workers, previous, selected, overrides, se
                     if tombstones:
                         extra["retired_keys"] = sorted(tombstones)
                     previous = publish_checkpoint(previous, entries, failures, uploads, root, args.bucket, token,
-                                                  unchanged_utf8=checked_utf8, **extra)
-                    report["published"] += len(entries)
+                                                  unchanged_utf8=checked_utf8, direct_entries=direct_entries,
+                                                  **extra)
+                    report["published"] += len(entries) + len(direct_entries)
                 report["attempted"] = cursor
                 report["converted"] += len(entries)
+                report["native_direct"] += len(direct_entries)
                 report["converted_sources"].extend({key:entry[key] for key in
                     ("key", "source_revision", "source_sha256", "source_bytes", "source_encoding", "encoding_decision",
                      "object", "manifest", "sha256", "bytes", "characters", "preserved_controls", "source_roundtrip_verified",

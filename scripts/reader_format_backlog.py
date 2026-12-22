@@ -309,7 +309,8 @@ def _failure_current(item, entry, failure_rows, *, kind, include_ebook_profile_u
     return False
 
 
-def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, include_ebook_profile_upgrades):
+def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, include_ebook_profile_upgrades,
+                    native_direct_keys=None):
     key = item['key']
     failure_current = _failure_current(item, entry, failure_rows, kind=kind,
                                        include_ebook_profile_upgrades=include_ebook_profile_upgrades)
@@ -317,12 +318,28 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
     # A canonical success for this exact source without a projected route
     # is an inconsistency to investigate, not proof of a first conversion.
     if route is None and entry is None:
+        direct_proof = None
         if (kind == 'image-stream-index'
                 and avif.is_native_direct_image(item['extension'], item.get('bytes'))):
-            # Native browser images within the byte budget need no converted
-            # object; keep them in the complete inventory without backlog.
+            # Native browser images need no converted object; keep them in the
+            # complete inventory without backlog.
+            direct_proof = 'native-browser-image-direct'
+        elif (kind == 'media-stream-index'
+              and reader_assets.is_native_browser_media_extension(item['extension'])):
+            direct_proof = 'native-browser-media-direct'
+        elif kind == 'text-stream-index' and native_direct_keys is not None:
+            proof = native_direct_keys.get(key)
+            if proof is not None and proof.get('extension') == item['extension']:
+                direct_proof = proof.get('proof', 'strict-utf8-direct-v1')
+                if proof['source_revision'] != item['revision']:
+                    row['state'] = 'compare_source'
+                    row['previous_revision'] = proof['source_revision']
+                    row['previous_source_sha256'] = proof['source_sha256']
+                    row['native_direct_proof'] = direct_proof
+                    return row
+        if direct_proof is not None:
             row['state'] = 'native_direct'
-            row['proof'] = 'native-browser-image-direct'
+            row['proof'] = direct_proof
             row['recorded_failure'] = False
         else:
             row['state'] = 'not_mapped'
@@ -342,14 +359,15 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
 
 
 def _initial_rows(source, routes, entries, merged_entries, failure_rows, route_modes, *, kind,
-                  include_ebook_profile_upgrades):
+                  include_ebook_profile_upgrades, native_direct_keys=None):
     rows, current_requests = {}, set()
     for item in source:
         key, route = item['key'], routes.get(item['key'])
         entry = entries.get(key)
         staged = merged_entries.get(key)
         row = _classify_route(item, route, entry, failure_rows, route_modes, kind=kind,
-                              include_ebook_profile_upgrades=include_ebook_profile_upgrades)
+                              include_ebook_profile_upgrades=include_ebook_profile_upgrades,
+                              native_direct_keys=native_direct_keys)
         if row['state'] == 'compare_source':
             current_requests.add((item['repo'], item['revision'], item['path']))
         if staged and staged != entry:
@@ -370,6 +388,10 @@ def _compare_current_source(item, row, current, old_requests):
         row['proof'] = 'current-lfs-sha256'
         if row['state'] == 'content_changed':
             row['current_source_sha256'] = lfs
+        elif row.get('native_direct_proof'):
+            row['state'] = 'native_direct'
+            row['proof'] = row.pop('native_direct_proof')
+            row['recorded_failure'] = False
     elif not lfs and _blob_identity(value):
         old_requests.add((item['repo'], row['previous_revision'], item['path']))
     else:
@@ -395,6 +417,10 @@ def _compare_source_blobs(row, before, after):
             row['proof'] = 'exact-revision-git-blobs'
             if row['state'] == 'content_changed':
                 row.update(previous_git_blob=before_blob, current_git_blob=after_blob)
+            elif row.get('native_direct_proof'):
+                row['state'] = 'native_direct'
+                row['proof'] = row.pop('native_direct_proof')
+                row['recorded_failure'] = False
     else:
         row['state'] = 'source_identity_unknown'
 
@@ -535,7 +561,8 @@ def _classify_web_profiles(source, routes, rows, entries, failure_rows, old):
 
 def classify_indexed(records, routes, canonical, shards, api, *, extensions, kind, route_modes, shard_count=8,
                      merge=reader_stream_index.merge_shards, include_profile_upgrades=True,
-                     include_web_profile_upgrades=False, include_ebook_profile_upgrades=False):
+                     include_web_profile_upgrades=False, include_ebook_profile_upgrades=False,
+                     native_direct_keys=None):
     """Compare exact source bytes without treating repository commits as content."""
     web_profile_enabled = include_web_profile_upgrades and kind == WEB_INDEX_KIND
     source = [value for value in records.values() if value['extension'] in extensions]
@@ -547,10 +574,24 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
     failure_rows = _checkpoint_failures(canonical, shards, shard_count)
     rows, current_requests = _initial_rows(source, routes, entries, merged_entries, failure_rows, route_modes,
                                            kind=kind,
-                                           include_ebook_profile_upgrades=include_ebook_profile_upgrades)
+                                           include_ebook_profile_upgrades=include_ebook_profile_upgrades,
+                                           native_direct_keys=native_direct_keys)
     old = _compare_source_revisions(api, source, rows, current_requests)
     for item in source:
         row = rows[item['key']]
+        if (kind == 'image-stream-index' and item['extension'] in avif.NATIVE_BROWSER_FORMATS
+                and row['state'] == 'content_changed'):
+            row['state'] = 'native_direct'
+            row['proof'] = 'native-browser-image-direct'
+            row['recorded_failure'] = False
+            row['stale_conversion_route'] = True
+        elif (kind == 'media-stream-index'
+              and reader_assets.is_native_browser_media_extension(item['extension'])
+              and row['state'] == 'content_changed'):
+            row['state'] = 'native_direct'
+            row['proof'] = 'native-browser-media-direct'
+            row['recorded_failure'] = False
+            row['stale_conversion_route'] = True
         if (item['extension'] != 'chm' or row['state'] not in {'same_revision', 'content_unchanged'}
                 or not chm_profile_upgrade(entries[item['key']].get('profile'))):
             continue
@@ -739,8 +780,16 @@ def _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_e
     text = matrix.read_json(fs, READER_BUCKET, 'documents/text/index.json')
     if text:
         extensions = set(FAMILIES['text'][0])
+        direct_entries = text.get('native_direct', [])
+        if not isinstance(direct_entries, list) or any(
+                not reader_assets.valid_native_direct_checkpoint(entry) for entry in direct_entries):
+            raise ValueError('invalid native direct text checkpoint')
+        direct_keys = {entry['key']: entry for entry in direct_entries}
+        if len(direct_keys) != len(direct_entries):
+            raise ValueError('duplicate native direct text checkpoint')
         checked.update(classify_indexed(records, routes, text, [], api, extensions=extensions,
-                                        kind='text-stream-index', route_modes={'t', 'k'}))
+                                        kind='text-stream-index', route_modes={'t', 'k'},
+                                        native_direct_keys=direct_keys))
         checked_extensions.update(extensions)
     web = _inspect_web(fs, api, records, routes, checked, checked_extensions,
                        include_web_profile_upgrades)

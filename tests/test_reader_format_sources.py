@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts import reader_format_sources as subject
-from scripts import reader_assets, reader_stream_index, search_publication_pointer
+from scripts import reader_assets, reader_image_avif as image_avif, reader_stream_index, search_publication_pointer
 from scripts import reader_format_daily as daily, pilot_epub_chapters as chapters
 from scripts import pilot_text_stream as text, pilot_web_stream as web
 from scripts import pilot_image_page_stream as image, pilot_media_stream as media
@@ -239,17 +239,27 @@ class SourcesTests(unittest.TestCase):
         reports = {row['extension']: row for row in summary['formats']}
         self.assertFalse(summary['publication_ready'])
         self.assertEqual((summary['remote_writes'], summary['dispatches']), (0, 0))
+        def native_direct_extension(ext):
+            family = backlog.EXTENSIONS[ext][0]
+            return ((family == 'image' and ext in image_avif.NATIVE_BROWSER_FORMATS)
+                    or (family == 'media' and reader_assets.is_native_browser_media_extension(ext)))
         for ext, (orphan, new, mapped) in keys.items():
             with self.subTest(extension=ext):
+                direct = native_direct_extension(ext)
                 self.assertEqual([details['rows'][key]['state'] for key in (orphan, new, mapped)],
-                                 ['route_or_index_mismatch', 'not_mapped', 'same_revision'])
+                                 ['route_or_index_mismatch',
+                                  'native_direct' if direct else 'not_mapped', 'same_revision'])
                 report = reports[ext]
-                self.assertEqual((report['sources'], report['not_mapped'], report['source_identity_unknown'],
-                                  report['source_content_unchanged'], report['definite_backlog']), (3, 1, 1, 1, 1))
+                self.assertEqual((report['sources'], report['not_mapped'], report['native_direct'],
+                                  report['source_identity_unknown'], report['source_content_unchanged'],
+                                  report['definite_backlog']),
+                                 (3, 0 if direct else 1, 1 if direct else 0, 1, 1, 0 if direct else 1))
                 self.assertFalse(report['all_source_identities_checked'])
                 self.assertFalse(report['trigger_ready'])
                 self.assertEqual(decisions[ext]['state'], 'blocked')
                 self.assertIn('source_identity_unknown', decisions[ext]['reasons'])
+                if direct:
+                    continue
                 self.output = self.root / (ext + '-filtered.json')
                 self.assertEqual(self.prepare(ext)['selected_records'], 1)
                 self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {new})
@@ -260,8 +270,11 @@ class SourcesTests(unittest.TestCase):
         restored, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(), threshold=1)
         for ext, decision in daily.plan(restored)['formats'].items():
             with self.subTest(restored_extension=ext):
-                self.assertEqual(decision['state'], 'triggered')
-                self.assertEqual(decision['counts']['definite_backlog'], 1)
+                direct = native_direct_extension(ext)
+                self.assertEqual(decision['state'], 'complete' if direct else 'triggered')
+                self.assertEqual(decision['counts']['definite_backlog'], 0 if direct else 1)
+                if direct:
+                    self.assertEqual(decision['counts']['native_direct'], 1)
         self.assertFalse(restored['publication_ready'])
         self.assertTrue(all(not row['trigger_ready'] for row in restored['formats']))
 
@@ -505,53 +518,28 @@ class SourcesTests(unittest.TestCase):
         self.metadata[(REPO, NEW, path)].size = size
         return key
 
-    def test_boosted_subset_follows_both_workers_order_and_budgets_without_filling_from_exclusions(self):
+    def test_boosted_subset_never_selects_browser_native_jpg_or_mp3(self):
         for extension, budget in (('jpg', 256 * 1024**2), ('mp3', 512 * 1024**2)):
             with self.subTest(extension=extension):
-                start = len(self.rows)
-                rows = []
-                native_size = 2 * 1024 * 1024 if extension == 'jpg' else 10
-                for n, size in enumerate((budget // 3, budget // 3, budget // 3, native_size, native_size)):
-                    rows.append((self.boost_source('regular', n, extension, 'changed' if n == 1 else 'new', size, 2), size))
-                changed = rows[1][0]
-                other_keys = [self.boost_source('another-shard', n, extension, 'new', native_size, 6) for n in reversed(range(6))]
-                for state, size in (('new', 0), ('new', budget + 1), ('failure', 1), ('unchanged', 1)):
-                    self.boost_source('000-' + state, size % 100, extension, state, size, 2)
-                staged = self.boost_source('000-pending', 0, extension, 'new', 1, 2)
-                index_root, index_base, kind = (('pages/image', 'index-v2', 'image-stream-index') if extension == 'jpg' else
-                                               ('media/audio', 'index', 'media-stream-index'))
-                shard_index = self.index(kind)
-                shard_index['files'].append({'key': staged, 'extension': extension, 'source_revision': NEW})
-                self.indexes[f'{index_root}/{index_base}-02.json'] = shard_index
+                self.boost_source('regular', 0, extension, 'new', budget // 3, 2)
+                self.boost_source('regular', 1, extension, 'changed', budget // 3, 2)
+                self.boost_source('another-shard', 0, extension, 'new', 10, 6)
                 self.write_source()
-                # The fresh fetch gives misleading sizes; pinned sizes must win both admission and worker ordering.
-                sizes = {path: item.size for (repo, revision, path), item in self.metadata.items() if path.endswith('.' + extension)}
-                for row in self.published['rc'][start:]:
-                    row[4] = sizes[f'{row[1]}.{extension}']
                 self.output = self.root / f'{extension}.json'
-                report = self.prepare(extension, boost_limit=4)
-                self.assertEqual(report['skipped_unknown_or_oversized'], 2)
-                self.assertEqual(report['source_byte_budget_per_shard'], budget)
-                workers = (image.source_records(self.output, self.pins, 0, 'jpg') if extension == 'jpg' else
-                           media.select_records(self.output, self.pins, 'audio', 'mp3'))
-                key_for = lambda row: f"{row['repo']}\0{row['path']}"
-                size_field = 'bytes' if extension == 'jpg' else 'source_bytes'
-                shards = {2: [], 6: []}
-                for row in workers:
-                    self.assertEqual(row[size_field], sizes[row['path']])
-                    shard = (image if extension == 'jpg' else media).shard_for(key_for(row), 8)
-                    shards[shard].append(row)
-                expected = ([key for key, _ in sorted(rows, key=lambda pair: (pair[1], pair[0]))][:4]
-                            if extension == 'jpg' else [key for key, _ in rows[:3]])
-                self.assertEqual([key_for(row) for row in shards[2]], expected)
-                self.assertIn(changed, expected)
-                self.assertEqual([key_for(row) for row in shards[6]], sorted(other_keys)[:4])
-                self.assertTrue(all(sum(row[size_field] for row in part) <= budget for part in shards.values()))
-                self.assertEqual(json.loads(self.revisions.read_text()), self.pins)
-                planner_kind, wanted = ('image', {'jpg'}) if extension == 'jpg' else ('media', {'audio'})
-                planned = backlog.matrix.selected_records(self.output, self.pins, planner_kind, wanted,
-                                                          'mp3' if extension == 'mp3' else 'all')
-                self.assertEqual({row['key'] for row in planned}, {key_for(row) for row in workers})
+                with self.assertRaisesRegex(ValueError, 'no actionable sources'):
+                    self.prepare(extension, boost_limit=4)
+                self.assertFalse(self.output.exists())
+
+    def test_boost_fails_closed_on_missing_or_mismatched_budget_metadata_without_legacy_fallback(self):
+        self.boost_source('candidate', 0, 'jpg', 'new', 2 * 1024 * 1024 + 1, 3)
+        self.write_source()
+        with self.assertRaisesRegex(ValueError, 'boost limit outside'):
+            self.prepare('jpg', boost_limit=99)
+        with self.assertRaisesRegex(ValueError, 'no actionable sources'):
+            self.prepare('jpg', boost_limit=4)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.prepare('jpg')['selected_records'], 0)
+        self.assertEqual(json.loads(self.output.read_text())['rc'], [])
 
     def test_pinned_generation_prepare_survives_pointer_advancing_to_new_generation(self):
         key = self.add('new')
@@ -564,17 +552,6 @@ class SourcesTests(unittest.TestCase):
         self.capture.assert_not_called()
         self.assertEqual(report['selected_records'], 1)
         self.assertEqual(set(backlog.source_records(json.loads(self.output.read_text()), self.pins)), {key})
-
-    def test_boost_fails_closed_on_missing_or_mismatched_budget_metadata_without_legacy_fallback(self):
-        self.boost_source('candidate', 0, 'jpg', 'new', 2 * 1024 * 1024 + 1, 3)
-        self.write_source()
-        for pinned_size in (0, 2 * 1024 * 1024 + 2):
-            self.published['rc'][0][4] = pinned_size
-            with self.assertRaisesRegex(ValueError, 'positive pinned size|differs from pinned file metadata'):
-                self.prepare('jpg', boost_limit=4)
-            self.assertFalse(self.output.exists())
-        self.assertEqual(self.prepare('jpg')['selected_records'], 1)
-        self.assertEqual(json.loads(self.output.read_text()), self.payload)
 
     def test_selected_not_mapped_requires_exact_metadata_hash(self):
         self.add('new')

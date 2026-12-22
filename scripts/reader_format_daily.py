@@ -143,7 +143,7 @@ def _validate_source_counts(row, ext, family):
     if (row['definite_backlog'] != row['not_mapped'] + row['source_content_changed'] + row['profile_outdated']
             or row['profile_outdated'] + row['profile_upgrade_deferred'] > row['source_content_unchanged']
             or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook'})
-            or (row['native_direct'] and family != 'image')
+            or (row['native_direct'] and family not in {'image', 'media', 'text'})
             or sum(row[k] for k in ('not_mapped', 'source_content_changed', 'source_content_unchanged',
                                     'native_direct', 'source_identity_unknown',
                                     'mapped_content_not_checked')) != row['sources']):

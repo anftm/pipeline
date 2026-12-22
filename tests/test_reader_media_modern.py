@@ -27,18 +27,19 @@ class ModernMediaContractTests(unittest.TestCase):
             entry = {"profile": profile, "object": "media/audio/x/hash/" + name}
             self.assertTrue(__import__("scripts.reader_stream_index", fromlist=["x"]).reusable_entry(entry))
 
-    def test_media_upgrade_profiles_selects_only_non_target_media(self):
-        key_native = "repo\0a.mp3"
+    def test_media_upgrade_profiles_selects_only_non_target_non_native_media(self):
+        key_old = "repo\0a.wma"
         key_modern = "repo\0b.aac"
-        key_new = "repo\0c.mp3"
+        key_new = "repo\0c.wma"
         items = [
-            {"repo": "repo", "path": "a.mp3", "extension": "mp3", "revision": "rev", "source_bytes": 1},
+            {"repo": "repo", "path": "a.wma", "extension": "wma", "revision": "rev", "source_bytes": 1},
             {"repo": "repo", "path": "b.aac", "extension": "aac", "revision": "rev", "source_bytes": 1},
-            {"repo": "repo", "path": "c.mp3", "extension": "mp3", "revision": "rev", "source_bytes": 1},
+            {"repo": "repo", "path": "c.wma", "extension": "wma", "revision": "rev", "source_bytes": 1},
+            {"repo": "repo", "path": "d.mp3", "extension": "mp3", "revision": "rev", "source_bytes": 1},
         ]
         previous = {"files": [
-            {"key": key_native, "profile": reader_assets.NATIVE_MEDIA_PROFILE,
-             "source_revision": "rev", "object": "media/audio/mp3/x/audio.mp3"},
+            {"key": key_old, "profile": "ffmpeg-audio-opus-webm-v1",
+             "source_revision": "rev", "object": "media/audio/wma/x/audio.webm"},
             {"key": key_modern, "profile": reader_assets.AUDIO_OPUS_PROFILE,
              "source_revision": "rev", "object": "media/audio/aac/y/audio.webm"},
         ], "failures": []}
@@ -47,16 +48,16 @@ class ModernMediaContractTests(unittest.TestCase):
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()) as unchanged:
             selected, unchanged_keys = media._pending_items(args, {}, previous, None)
-        self.assertEqual([item["path"] for item in selected], ["a.mp3", "c.mp3"])
+        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma"])
         self.assertEqual(unchanged_keys, set())
         self.assertEqual([entry["key"] for entry in unchanged.call_args.args[1]["files"]], [key_modern])
         args.upgrade_profiles = False
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, previous, None)
-        self.assertEqual([item["path"] for item in selected], ["c.mp3"])
+        self.assertEqual([item["path"] for item in selected], ["c.wma"])
 
-    def test_forced_modern_contract_transcodes_native_source(self):
+    def test_forced_modern_contract_transcodes_non_native_source(self):
         def fake_convert(queue_item, bundle, **kwargs):
             self.assertEqual(queue_item["profile"], reader_assets.AUDIO_OPUS_PROFILE)
             self.assertEqual(queue_item["output_name"], "audio.webm")
@@ -67,7 +68,7 @@ class ModernMediaContractTests(unittest.TestCase):
                     "source_sha256": "a" * 64, "sha256": "b" * 64,
                     "profile": queue_item["profile"], "source_bytes": 10}
 
-        item = {"repo": "repo", "path": "a.mp3", "extension": "mp3",
+        item = {"repo": "repo", "path": "a.aac", "extension": "aac",
                 "revision": "rev", "source_bytes": 10}
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(media, "convert_item", side_effect=fake_convert):
@@ -148,11 +149,11 @@ class ModernImageWorkflowTests(unittest.TestCase):
         self.assertEqual((args.codec, args.upgrade_profiles), ("avif", False))
 
     def test_native_direct_image_policy_is_bounded_to_browser_formats(self):
-        self.assertEqual(avif.NATIVE_DIRECT_MAX_BYTES, 1024 * 1024)
         for extension in ('jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'):
             self.assertTrue(avif.is_native_direct_image(extension, 1))
-            self.assertTrue(avif.is_native_direct_image(extension, avif.NATIVE_DIRECT_MAX_BYTES))
-            self.assertFalse(avif.is_native_direct_image(extension, avif.NATIVE_DIRECT_MAX_BYTES + 1))
+            self.assertTrue(avif.is_native_direct_image(extension, 1024 * 1024))
+            self.assertTrue(avif.is_native_direct_image(extension, 1024 * 1024 + 1))
+            self.assertTrue(avif.is_native_direct_image(extension, 100 * 1024 * 1024))
         for extension in ('tif', 'tiff'):
             self.assertFalse(avif.is_native_direct_image(extension, 1))
         self.assertFalse(avif.is_native_direct_image('jpg', 0))

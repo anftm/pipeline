@@ -222,7 +222,7 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertFalse(report['trigger_ready'])
         self.assertFalse(report['conversion_dependencies_checked'])
 
-    def test_small_browser_native_images_are_direct_not_conversion_backlog(self):
+    def test_browser_native_images_are_direct_not_conversion_backlog(self):
         small = item('small', 'jpg'); small['bytes'] = 1024 * 1024
         large = item('large', 'jpg'); large['bytes'] = 1024 * 1024 + 1
         tiff = item('scan', 'tif'); tiff['bytes'] = 100
@@ -232,12 +232,12 @@ class ReaderFormatBacklogTests(unittest.TestCase):
                                         kind=index['kind'], route_modes={'i', 'f'},
                                         merge=lambda before, *args: before)
         self.assertEqual(rows[small['key']]['state'], 'native_direct')
-        self.assertEqual(rows[large['key']]['state'], 'not_mapped')
+        self.assertEqual(rows[large['key']]['state'], 'native_direct')
         self.assertEqual(rows[tiff['key']]['state'], 'not_mapped')
         report = {row['extension']: row for row in subject.summarize(
             records, {}, rows, threshold=1, checked_extensions={'jpg', 'tif'})}
         self.assertEqual((report['jpg']['native_direct'], report['jpg']['not_mapped'],
-                          report['jpg']['definite_backlog']), (1, 1, 1))
+                          report['jpg']['definite_backlog']), (2, 0, 0))
         self.assertEqual((report['tif']['native_direct'], report['tif']['not_mapped']), (0, 1))
 
     def test_image_content_uses_image_path_and_preserves_canonical_merge_rules(self):
@@ -252,10 +252,12 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         rows = subject.classify_indexed({key: source}, {key: route}, canonical, [], api,
                                         extensions={'jpg'}, kind='image-stream-index', route_modes={'i', 'f'},
                                         merge=image_merge)
-        self.assertEqual(rows[key]['state'], 'content_changed')
+        self.assertEqual(rows[key]['state'], 'native_direct')
+        self.assertTrue(rows[key]['stale_conversion_route'])
         report = {row['extension']: row for row in subject.summarize(
             {key: source}, {key: route}, rows, threshold=0, checked_extensions={'jpg'})}['jpg']
-        self.assertEqual(report['source_content_changed'], 1)
+        self.assertEqual(report['native_direct'], 1)
+        self.assertEqual(report['source_content_changed'], 0)
         self.assertTrue(report['all_source_identities_checked'])
         foreign = {'version': 1, 'kind': 'image-stream-index', 'files': [{**entry, 'key': 'other'}]}
         bad_shard = (reader_stream_index.shard_for('other', 8) + 1) % 8
@@ -273,10 +275,12 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
                                        Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_B)}),
                                        extensions={'mp3'}, kind='media-stream-index', route_modes={'a', 'v', 'f'})
-        self.assertEqual(rows[key]['state'], 'content_changed')
+        self.assertEqual(rows[key]['state'], 'native_direct')
+        self.assertTrue(rows[key]['stale_conversion_route'])
         report = {r['extension']: r for r in subject.summarize(
             {key: source}, {key: route}, rows, threshold=0, checked_extensions={'mp3'})}['mp3']
-        self.assertEqual(report['source_content_changed'], 1)
+        self.assertEqual(report['native_direct'], 1)
+        self.assertEqual(report['source_content_changed'], 0)
         self.assertTrue(report['all_source_identities_checked'])
         self.assertFalse(report['trigger_ready'])
 

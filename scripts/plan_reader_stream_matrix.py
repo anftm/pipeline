@@ -14,14 +14,16 @@ from huggingface_hub import HfFileSystem
 
 try:
     from .reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
-                                bucket_conversion_contract, decode_search_payload, relative_path)
+                                bucket_conversion_contract, decode_search_payload,
+                                is_native_browser_media_extension, relative_path)
     from .reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from .reader_bucket_store import retry_read
     from .pilot_media_stream import MEDIA_EXTENSIONS
     from . import reader_image_avif as avif
 except ImportError:
     from reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
-                               bucket_conversion_contract, decode_search_payload, relative_path)
+                               bucket_conversion_contract, decode_search_payload,
+                               is_native_browser_media_extension, relative_path)
     from reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from reader_bucket_store import retry_read
     from pilot_media_stream import MEDIA_EXTENSIONS
@@ -95,6 +97,8 @@ def _media_selection(record, ext, repo, rel, media_extension, wanted):
         return False, None
     contract = bucket_conversion_contract(repo, rel, ext, int(record.get("Size") or 0))
     media_kind = contract[1] if contract else ("swf" if ext == "swf" else "")
+    if is_native_browser_media_extension(ext):
+        return False, media_kind
     # Media worker names are audio/video/swf, while source extensions vary.
     return media_kind in wanted, media_kind
 
@@ -119,7 +123,7 @@ def selected_records(path: Path, revisions: dict, kind: str, wanted: set[str],
         if kind == 'image':
             size = int(record.get('Size') or 0)
             # The image worker verifies the pinned source length before upload;
-            # small browser-native originals remain direct dataset sources.
+            # browser-native originals remain direct dataset sources.
             if size <= 0 or avif.is_native_direct_image(ext, size):
                 continue
         if kind == "media":

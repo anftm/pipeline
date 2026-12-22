@@ -15,7 +15,8 @@ from pathlib import Path
 try:
     from .convert_reader_assets import convert_item
     from .reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
-                                bucket_conversion_contract, decode_search_payload, relative_path, source_url)
+                                bucket_conversion_contract, decode_search_payload,
+                                is_native_browser_media_extension, relative_path, source_url)
     from .reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -24,7 +25,8 @@ try:
 except ImportError:
     from convert_reader_assets import convert_item
     from reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
-                               bucket_conversion_contract, decode_search_payload, relative_path, source_url)
+                               bucket_conversion_contract, decode_search_payload,
+                               is_native_browser_media_extension, relative_path, source_url)
     from reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -94,6 +96,9 @@ def _contract_matches(contract, kind: str, extension: str) -> bool:
 def _media_entry(record: dict, revisions: dict, kind: str, wanted_extension: str) -> dict | None:
     extension = str(record.get("Extension") or "").lower().lstrip(".")
     if not _extension_selected(extension, wanted_extension):
+        return None
+    if is_native_browser_media_extension(extension):
+        # Browsers already play these formats from the pinned dataset source.
         return None
     contract = _record_contract(record, extension)
     if not _contract_matches(contract, kind, extension):
@@ -213,7 +218,8 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
                            if entry['key'] not in failed_keys and entry.get('profile') == profile]
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,
                                                  getattr(args, "extension", "all"))
-                  if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
+                  if not is_native_browser_media_extension(item['extension'])
+                  and shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
     reuse = {**previous, 'files': reuse_files}
     unchanged = unchanged_sources(candidates, reuse, token)
     selected = [item for item in candidates if f"{item['repo']}\0{item['path']}" not in unchanged

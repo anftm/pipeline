@@ -322,7 +322,7 @@ class ReaderPagesReleaseTests(unittest.TestCase):
             self.assertIn("inputs.operation == 'verify-pages-lane' && !inputs.apply",op['env'][key])
         self.assertLess(publish.index('check-page-window'),publish.index('reader_pages_release --publication'))
         self.assertIn('"$OPERATION" == unify || "$OPERATION" == repair-gbk-pdf || "$OPERATION" == optimize-caj-pdf || "$OPERATION" == publish-generation',publish)
-        self.assertIn('contains(fromJSON(\'["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation","reclaim-native-images"]\'), inputs.operation)',pf['env']['READER_PAGES_DISPATCH_TOKEN'])
+        self.assertIn('contains(fromJSON(\'["unify","repair-gbk-pdf","optimize-caj-pdf","publish-generation","reclaim-native-images","reclaim-native-assets"]\'), inputs.operation)',pf['env']['READER_PAGES_DISPATCH_TOKEN'])
         self.assertIn('else\n  python scripts/publish_search_reader_index.py --pinned-only',publish)
 
     def test_persisted_null_claim_is_not_an_absent_claim(self):

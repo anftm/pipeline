@@ -34,6 +34,16 @@ BUCKET_NATIVE_MEDIA_EXTENSIONS = {
         "mp4", "mov",
     )},
 }
+NATIVE_TEXT_EXTENSIONS = frozenset({"txt", "md", "markdown", "vcf", "ini"})
+NATIVE_TEXT_PROFILES = frozenset({
+    "strict-utf8-bom-v1", "strict-utf8-bom-v1-markdown-images-v1",
+})
+NATIVE_TEXT_DIRECT_PROOFS = frozenset({
+    "strict-utf8-worker-v1", "strict-utf8-ledger-v1",
+    "strict-utf8-profile-v1", "strict-utf8-object-v1",
+})
+MAX_NATIVE_TEXT_SOURCE_BYTES = 512 * 1024 * 1024
+NATIVE_MEDIA_EXTENSIONS = frozenset(BUCKET_NATIVE_MEDIA_EXTENSIONS)
 BUCKET_NATIVE_EXTENSIONS = {
     "txt": ("native-text-v1", "text", "document.txt"),
     "md": ("native-markdown-v1", "markdown", "document.md"),
@@ -273,6 +283,38 @@ def _validate_epub_search_index(search_index):
         raise ValueError("invalid EPUB search index metadata")
     if "text_profile" in search_index and search_index["text_profile"] != "dom-text-v1":
         raise ValueError("unsupported EPUB search text profile")
+
+
+def expected_native_text_profile(extension: str) -> str:
+    ext = str(extension or "").lower().lstrip(".")
+    return "strict-utf8-bom-v1-markdown-images-v1" if ext in {"md", "markdown"} else "strict-utf8-bom-v1"
+
+
+def is_native_text_extension(extension: str) -> bool:
+    return str(extension or "").lower().lstrip(".") in NATIVE_TEXT_EXTENSIONS
+
+
+def is_native_browser_media_extension(extension: str) -> bool:
+    return str(extension or "").lower().lstrip(".") in NATIVE_MEDIA_EXTENSIONS
+
+
+def valid_native_direct_checkpoint(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    extension = entry.get("extension")
+    key = entry.get("key")
+    if (not isinstance(key, str) or key.count("\0") != 1
+            or not isinstance(extension, str)
+            or extension.lower().lstrip(".") not in NATIVE_TEXT_EXTENSIONS):
+        return False
+    source_bytes = entry.get("source_bytes")
+    return (entry.get("profile") == expected_native_text_profile(extension)
+            and entry.get("proof") in NATIVE_TEXT_DIRECT_PROOFS
+            and re.fullmatch(r"[0-9a-f]{40}", str(entry.get("source_revision", ""))) is not None
+            and re.fullmatch(r"[0-9a-f]{64}", str(entry.get("source_sha256", ""))) is not None
+            and entry.get("source_encoding") in {"utf-8", "utf-8-sig"}
+            and (source_bytes is None or (type(source_bytes) is int
+                 and 0 <= source_bytes <= MAX_NATIVE_TEXT_SOURCE_BYTES)))
 
 
 def source_conversion_contract(repo: str, path: str, extension: str, source_bytes: int = 0):

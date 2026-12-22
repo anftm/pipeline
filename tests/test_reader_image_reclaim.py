@@ -179,18 +179,20 @@ class Fixture:
         self.store.objects[(ASSETS, publication.POINTER)] = publication.encode(pointer)
         self.initial_pointer = pointer
         self.old_objects = [
-            self.webp["path"], self.avif["path"],
+            self.webp["path"], self.avif["path"], self.large["path"],
             self.legacy["files"][0]["manifest"],
-            self.legacy["files"][1]["manifest"],
+            self.legacy["files"][1]["manifest"], self.v1_large["manifest"],
         ]
         for path in self.old_objects:
             self.store.objects[(ASSETS, path)] = b"original-content-" + path.encode()
         self.options = {
             "reclaim_id": "test-reclaim-0001",
-            "expected_selected_count": 2,
-            "expected_selected_keys_sha256": keys_digest([self.webp_key, self.avif_key]),
-            "expected_v1_removed_count": 2,
-            "expected_v1_removed_keys_sha256": keys_digest([self.webp_key, self.v1_only_key]),
+            "expected_selected_count": 3,
+            "expected_selected_keys_sha256": keys_digest(
+                [self.webp_key, self.avif_key, self.large_key]),
+            "expected_v1_removed_count": 3,
+            "expected_v1_removed_keys_sha256": keys_digest(
+                [self.webp_key, self.v1_only_key, "repo\0large.jpg"]),
             "expected_sidecar_sha256": sha(self.sidecar_raw),
             "expected_v2_canonical_sha256": sha(self.canonical_raw),
             "expected_v1_index_sha256": sha(self.legacy_raw),
@@ -211,12 +213,12 @@ class ReaderImageReclaimTests(unittest.TestCase):
         writes = list(self.store.writes)
         report = reclaim.reclaim(self.store, self.fixture.options, apply=False)
         self.assertFalse(report["applied"])
-        self.assertEqual(report["changed_keys"], 2)
-        self.assertEqual(report["legacy_webp"], 1)
+        self.assertEqual(report["changed_keys"], 3)
+        self.assertEqual(report["legacy_webp"], 2)
         self.assertEqual(report["avif"], 1)
-        self.assertEqual(report["v1_removed_keys"], 2)
-        self.assertEqual(report["distinct_objects"], 2)
-        self.assertEqual(report["row_bytes"], 1300)
+        self.assertEqual(report["v1_removed_keys"], 3)
+        self.assertEqual(report["distinct_objects"], 3)
+        self.assertEqual(report["row_bytes"], 2000)
         self.assertEqual(report["removed_objects_urls"], 0)
         self.assertFalse(report["objects_deleted"])
         self.assertTrue(report["ordinary_gc_required"])
@@ -226,7 +228,7 @@ class ReaderImageReclaimTests(unittest.TestCase):
     def test_apply_advances_base_and_v3_without_deleting_objects(self):
         report = reclaim.reclaim(self.store, self.fixture.options, apply=True)
         self.assertTrue(report["applied"])
-        self.assertEqual(report["changed_keys"], 2)
+        self.assertEqual(report["changed_keys"], 3)
         self.assertEqual(report["retirement_hints"][0], report["retirement_hints"][0])
         self.assertEqual(len(report["retirement_hints"]), 1)
         self.assertNotEqual(report["generation"], self.fixture.initial_pointer["generation"])
@@ -234,26 +236,24 @@ class ReaderImageReclaimTests(unittest.TestCase):
 
         # v2 canonical, all shards and v1 removed only the frozen rows; failures stay byte-identical.
         canonical = json.loads(self.store.read_bytes(ASSETS, reclaim.CANONICAL))
-        self.assertEqual([row["key"] for row in canonical["files"]], [self.fixture.large_key])
+        self.assertEqual(canonical["files"], [])
         self.assertEqual(canonical["failures"], [self.fixture.failure])
         for path in reclaim.SHARDS:
             shard = json.loads(self.store.read_bytes(ASSETS, path))
-            self.assertFalse({row["key"] for row in shard["files"]} &
-                             {self.fixture.webp_key, self.fixture.avif_key})
+            self.assertEqual(shard["files"], [])
         legacy = json.loads(self.store.read_bytes(ASSETS, reclaim.LEGACY_INDEX))
-        self.assertEqual([row["key"] for row in legacy["files"]], ["repo\0large.jpg"])
+        self.assertEqual(legacy["files"], [])
         self.assertEqual(legacy["failures"], [{"key": "repo\0legacy-failure.png", "error": "old"}])
 
         # canonical sidecar and v3 projection no longer expose selected routes.
         sidecar = json.loads(gzip.decompress(self.store.read_bytes(ASSETS, reclaim.SIDECAR)))
-        self.assertEqual(set(sidecar["f"]), {self.fixture.large_key})
+        self.assertEqual(sidecar["f"], {})
         self.assertEqual(sha(self.store.read_bytes(ASSETS, reclaim.SIDECAR)),
                          report["sidecar_sha256"])
         pointer, catalog = publication.current(self.store)
         self.assertEqual(pointer["generation"], report["generation"])
         self.assertEqual(catalog["base_sidecar"]["sha256"], report["sidecar_sha256"])
-        self.assertEqual(publication.pinned_base(self.store, catalog, {})["f"],
-                         {self.fixture.large_key: self.fixture.routes[self.fixture.large_key]})
+        self.assertEqual(publication.pinned_base(self.store, catalog, {})["f"], {})
 
         # legacy catalog points at the new generation and snapshot.
         legacy_catalog = json.loads(self.store.read_bytes(ASSETS, reclaim.CATALOG))

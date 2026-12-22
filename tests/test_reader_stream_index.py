@@ -427,8 +427,8 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(b"complete").hexdigest())
 
     def test_media_publishes_actual_transcoded_filename_kind_and_digest(self):
-        cases = [("m4a", "audio", "audio.webm"), ("aac", "audio", "audio.webm"),
-                 ("mov", "video", "video.mp4"), ("asx", "audio", "audio.webm")]
+        cases = [("wma", "audio", "audio.webm"), ("aac", "audio", "audio.webm"),
+                 ("mkv", "video", "video.mp4"), ("asx", "audio", "audio.webm")]
         for extension, mode, filename in cases:
             with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
                 work = Path(temporary)
@@ -615,8 +615,8 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertIn('--apply --strict', commands)
 
     def test_media_retry_does_not_reuse_an_older_same_sha_success(self):
-        key = 'VoiceOfML/Test\0bad.mp3'
-        source = {'repo': 'VoiceOfML/Test', 'path': 'bad.mp3', 'extension': 'mp3',
+        key = 'VoiceOfML/Test\0bad.wma'
+        source = {'repo': 'VoiceOfML/Test', 'path': 'bad.wma', 'extension': 'wma',
                   'revision': 'new', 'source_bytes': 42}
         previous = {'files': [{'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64}],
                     'failures': [{'key': key, 'source_revision': 'new', 'error': 'bad'}]}
