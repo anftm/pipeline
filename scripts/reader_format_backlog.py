@@ -324,13 +324,13 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
             # Native browser images need no converted object; keep them in the
             # complete inventory without backlog.
             direct_proof = 'native-browser-image-direct'
-        elif (kind == 'media-stream-index'
-              and reader_assets.is_native_browser_media_extension(item['extension'])):
-            direct_proof = 'native-browser-media-direct'
-        elif kind == 'text-stream-index' and native_direct_keys is not None:
+        elif kind in {'media-stream-index', 'text-stream-index'} and native_direct_keys is not None:
             proof = native_direct_keys.get(key)
             if proof is not None and proof.get('extension') == item['extension']:
-                direct_proof = proof.get('proof', 'strict-utf8-direct-v1')
+                direct_proof = proof.get('proof')
+                if not isinstance(direct_proof, str) or not direct_proof:
+                    direct_proof = ('native-browser-media-codec-v1'
+                                    if kind == 'media-stream-index' else 'strict-utf8-direct-v1')
                 if proof['source_revision'] != item['revision']:
                     row['state'] = 'compare_source'
                     row['previous_revision'] = proof['source_revision']
@@ -585,19 +585,6 @@ def classify_indexed(records, routes, canonical, shards, api, *, extensions, kin
             row['proof'] = 'native-browser-image-direct'
             row['recorded_failure'] = False
             row['stale_conversion_route'] = True
-        elif (kind == 'media-stream-index'
-              and reader_assets.is_native_browser_media_extension(item['extension'])
-              and row['state'] == 'content_changed'
-              and (item['key'] not in entries
-                   or entries[item['key']].get('profile') == reader_assets.NATIVE_MEDIA_PROFILE)):
-            # Only an unindexed source or the converter's verified native copy
-            # may become direct. A native extension carrying a converted
-            # profile (for example non-H.264 mp4 or ALAC m4a) stays backlog so
-            # changed bytes are probed and transcoded instead of bypassing.
-            row['state'] = 'native_direct'
-            row['proof'] = 'native-browser-media-direct'
-            row['recorded_failure'] = False
-            row['stale_conversion_route'] = True
         if (item['extension'] != 'chm' or row['state'] not in {'same_revision', 'content_unchanged'}
                 or not chm_profile_upgrade(entries[item['key']].get('profile'))):
             continue
@@ -729,9 +716,17 @@ def _inspect_media(fs, api, records, routes, checked, checked_extensions):
             continue
         extensions = {ext for ext in FAMILIES['media'][0]
                       if (reader_assets.bucket_conversion_contract('', '', ext) or (None, None))[1] == media_kind}
+        direct_entries = index.get('native_direct', [])
+        if not isinstance(direct_entries, list) or any(
+                not reader_assets.valid_native_media_direct_checkpoint(entry) for entry in direct_entries):
+            raise ValueError('invalid native direct media checkpoint')
+        direct_keys = {entry['key']: entry for entry in direct_entries}
+        if len(direct_keys) != len(direct_entries):
+            raise ValueError('duplicate native direct media checkpoint')
         parts = _read_shards(fs, root)
         checked.update(classify_indexed(records, routes, index, parts, api, extensions=extensions,
-                                        kind='media-stream-index', route_modes={'a', 'v', 'f'}))
+                                        kind='media-stream-index', route_modes={'a', 'v', 'f'},
+                                        native_direct_keys=direct_keys))
         checked_extensions.update(extensions)
         indexes[media_kind] = index
         shards[media_kind] = dict(parts)

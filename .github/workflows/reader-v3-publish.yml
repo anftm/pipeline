@@ -12,7 +12,7 @@ on:
         default: ''
       operation:
         type: choice
-        options: [inspect, unify, ack, acknowledge-legacy, retire, retire-rollback-roots, retire-abandoned-generations, retire-image-history-archives, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, reclaim-native-assets, audit-native-media, repair-native-media, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
+        options: [inspect, unify, ack, acknowledge-legacy, retire, retire-rollback-roots, retire-abandoned-generations, retire-image-history-archives, detach-processing-roots, retire-processing-roots, cleanup-image-v1-shards, withdraw, reset-documents, reclaim-native-images, reclaim-native-assets, audit-native-media, repair-native-media, record-native-media-proofs, remove-route, restore-route, verify-route, migrate-derived, resume-derived, redirect-derived, finalize-derived-redirects, replace-derived-history, replace-exact-web, verify-exact-web, replace-managed-web, verify-managed-web, prepare-managed-web, upgrade-web-profile, record-web-retirement-hints, verify-exact-office-report, replace-exact-office-report, prepare-exact-ebook, replace-exact-ebook, recover-exact-ebook, prepare-single-chm, acknowledge-exact-promotion, stage-web-history, refresh-reader-consumers, reconcile-derived-index, reconcile-sidecar, compact-legacy-history, repair-gbk-pdf, optimize-caj-pdf, publish-generation, verify-generation, verify-pages-lane]
         default: inspect
       resource_json:
         description: 'Migration requires root identities; optional read-only check_s3=true; apply/resume require external_writers_stopped=true'
@@ -102,6 +102,9 @@ jobs:
       - name: Test native media route repair
         if: inputs.operation == 'repair-native-media'
         run: python -B -m unittest tests.test_reader_native_media_repair tests.test_reader_native_media_audit tests.test_reader_native_reclaim
+      - name: Test native media direct proofs
+        if: inputs.operation == 'record-native-media-proofs'
+        run: python -B -m unittest tests.test_reader_native_media_proofs tests.test_reader_media_modern tests.test_reader_format_backlog tests.test_reader_native_reclaim
       - name: Install ffmpeg for native media codec operations
         if: inputs.operation == 'audit-native-media' || inputs.operation == 'repair-native-media'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
@@ -354,6 +357,17 @@ jobs:
           if [[ "$OPERATION" == verify-pages-lane ]]; then
             [[ "$APPLY" == false ]]
             python -B -m scripts.reader_pages_release --preflight
+            exit 0
+          fi
+          if [[ "$OPERATION" == record-native-media-proofs ]]; then
+            set -euo pipefail
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+            [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+            mkdir -p output/v3
+            args=(--resource-json "$RESOURCE_JSON" --output output/v3/publication.json)
+            if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+            python -B -m scripts.reader_native_media_proofs "${args[@]}"
+            echo "changed=$(jq -r '.changed // false' output/v3/publication.json)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "$OPERATION" == repair-native-media ]]; then

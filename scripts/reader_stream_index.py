@@ -21,11 +21,13 @@ try:
     from .reader_chapter_profiles import EPUB_PROFILE, ebook_profile_upgrade
     from .shared import batch_bucket_files_with_retry, hash_file
     from .reader_bucket_store import S3_RETRY_CODES, retry_read, retry_s3, s3_error_code
+    from . import reader_assets
 except ImportError:
     import reader_lifecycle
     from reader_chapter_profiles import EPUB_PROFILE, ebook_profile_upgrade
     from shared import batch_bucket_files_with_retry, hash_file
     from reader_bucket_store import S3_RETRY_CODES, retry_read, retry_s3, s3_error_code
+    import reader_assets
 
 
 S3_READBACK_COOLDOWN_SECONDS = 300
@@ -60,6 +62,12 @@ def validate_index(value: dict, path: str) -> dict:
             raise ValueError(f"invalid Reader stream {field}: {path}")
     if RETIRED_INDEX_FIELD in value:
         _validate_source_keys(value[RETIRED_INDEX_FIELD], f"Reader stream {RETIRED_INDEX_FIELD}: {path}")
+    if "native_direct" in value:
+        direct = value["native_direct"]
+        if (not isinstance(direct, list)
+                or any(not reader_assets.valid_native_media_direct_checkpoint(entry) for entry in direct)
+                or len({entry["key"] for entry in direct}) != len(direct)):
+            raise ValueError(f"invalid native direct media checkpoint: {path}")
     return value
 
 
@@ -78,6 +86,11 @@ def clean_index_tombstones(index: dict, tombstones) -> dict:
         if field in result:
             result[field] = [entry for entry in result[field]
                              if not (isinstance(entry, dict) and entry.get("key") in keys)]
+    if "native_direct" in result:
+        result["native_direct"] = [entry for entry in result["native_direct"]
+                                   if not (isinstance(entry, dict) and entry.get("key") in keys)]
+        if not result["native_direct"]:
+            result.pop("native_direct")
     return result
 
 
@@ -379,33 +392,58 @@ def _merge_failure_entry(files, errors, failure, kind, source_revisions=None):
 
 
 def merge_indexes(previous: dict, entries: list[dict], failures: list[dict], kind: str, *,
-                  source_revisions=None, retired_keys=None, persist_tombstones=False) -> dict:
+                  source_revisions=None, retired_keys=None, persist_tombstones=False,
+                  native_direct_entries=None) -> dict:
     source_revisions = source_revisions_authority(source_revisions)
     tombstones = set(retired_keys or ()) | index_tombstones(previous)
     files = {entry["key"]: entry for entry in previous.get("files", [])
              if entry.get("key") not in tombstones}
     errors = {entry["key"]: entry for entry in previous.get("failures", [])
               if entry.get("key") not in tombstones}
+    direct = {}
+    if kind == "media-stream-index":
+        for entry in previous.get("native_direct", []):
+            if not reader_assets.valid_native_media_direct_checkpoint(entry):
+                raise ValueError("invalid native direct media checkpoint")
+            if entry["key"] not in tombstones and entry["key"] not in files and entry["key"] not in errors:
+                direct[entry["key"]] = entry
     for entry in entries:
         if entry.get("key") in tombstones:
             continue
+        direct.pop(entry.get("key"), None)
         _merge_success_entry(files, errors, entry, kind, source_revisions)
     for failure in failures:
         if failure.get("key") in tombstones:
             continue
+        direct.pop(failure.get("key"), None)
         _merge_failure_entry(files, errors, failure, kind, source_revisions)
+    for entry in native_direct_entries or ():
+        if (kind != "media-stream-index" or not reader_assets.valid_native_media_direct_checkpoint(entry)
+                or entry["key"] in tombstones
+                or any(item.get("key") == entry["key"] for item in list(entries) + list(failures))):
+            raise ValueError("invalid native direct media entry")
+        files.pop(entry["key"], None)
+        errors.pop(entry["key"], None)
+        direct[entry["key"]] = entry
     result = {"version": 1, "kind": kind,
               "files": [files[key] for key in sorted(files)],
               "failures": [errors[key] for key in sorted(errors)]}
+    if direct or "native_direct" in previous:
+        result["native_direct"] = [direct[key] for key in sorted(direct)]
     if persist_tombstones and tombstones:
         result[RETIRED_INDEX_FIELD] = sorted(tombstones)
     return result
 
 
-def completed_revisions(index: dict, retry_failures: bool = False) -> dict[str, str]:
+def completed_revisions(index: dict, retry_failures: bool = False,
+                        include_native_direct: bool = False) -> dict[str, str]:
     result = {entry["key"]: entry.get("source_revision") for entry in index.get("files", []) if reusable_entry(entry)}
     if not retry_failures:
         result.update({entry["key"]: entry.get("source_revision") for entry in index.get("failures", [])})
+    if include_native_direct:
+        result.update({entry["key"]: entry.get("source_revision")
+                       for entry in index.get("native_direct", [])
+                       if reader_assets.valid_native_media_direct_checkpoint(entry)})
     return result
 
 
@@ -640,7 +678,7 @@ def _commit_checkpoint(bucket, path, checkpoint, payload, token, kind):
 def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dict],
                        failures: list[dict], uploads: dict[str, str], work: Path,
                        token: str | None, *, apply: bool, kind: str, source_revisions=None,
-                       retired_keys=None, persist_tombstones=False) -> dict:
+                       retired_keys=None, persist_tombstones=False, native_direct_entries=None) -> dict:
     """Protect/upload content before the index; even all-failed batches persist."""
     # No chapter producer, including repair jobs, may recreate the retired
     # CHM full-book EPUB namespace. Check before writing processing roots or
@@ -650,7 +688,8 @@ def publish_checkpoint(bucket: str, path: str, previous: dict, entries: list[dic
     _stamp_failures(failures)
     roots = _stage_entries(bucket, entries, kind, work)
     payload = merge_indexes(previous, entries, failures, kind, source_revisions=source_revisions,
-                            retired_keys=retired_keys, persist_tombstones=persist_tombstones)
+                            retired_keys=retired_keys, persist_tombstones=persist_tombstones,
+                            native_direct_entries=native_direct_entries)
     checkpoint = work / "checkpoint.json"
     checkpoint.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     if apply:
@@ -696,10 +735,14 @@ def _merge_shard_payload(kind, result, payload, shard, source_extensions, shard_
             continue
         previous = current_files.get(entry['key'])
         selected.append(_sanitize_chm_entry(kind, previous, entry))
+    direct = [entry for entry in payload.get('native_direct', [])
+              if kind == 'media-stream-index'
+              and str(entry.get('extension') or '').lower() in source_extensions
+              and shard_for(entry['key'], shard_count) == shard]
     return merge_indexes(result, selected,
                          [e for e in payload.get("failures", [])
                           if _owned_shard_entry(e, source_extensions, shard_count, shard)], kind,
-                         source_revisions=source_revisions)
+                         source_revisions=source_revisions, native_direct_entries=direct)
 
 
 def merge_shards(canonical: dict, shards: list[tuple[int, dict]], kind: str,

@@ -266,7 +266,7 @@ class ReaderFormatBacklogTests(unittest.TestCase):
                                      extensions={'jpg'}, kind='image-stream-index', route_modes={'i', 'f'},
                                      merge=image_merge)
 
-    def test_media_changed_bytes_are_counted_even_when_route_exists(self):
+    def test_media_changed_bytes_with_native_profile_still_need_probe(self):
         source = item('audio', 'mp3');key = source['key']
         entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A, 'bucket': subject.READER_BUCKET,
                  'object': 'media/audio/mp3/hash/audio.mp3', 'profile': 'native-media-cdn-v1'}
@@ -275,14 +275,39 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
                                        Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_B)}),
                                        extensions={'mp3'}, kind='media-stream-index', route_modes={'a', 'v', 'f'})
-        self.assertEqual(rows[key]['state'], 'native_direct')
-        self.assertTrue(rows[key]['stale_conversion_route'])
+        self.assertEqual(rows[key]['state'], 'content_changed')
+        self.assertNotIn('stale_conversion_route', rows[key])
         report = {r['extension']: r for r in subject.summarize(
             {key: source}, {key: route}, rows, threshold=0, checked_extensions={'mp3'})}['mp3']
-        self.assertEqual(report['native_direct'], 1)
-        self.assertEqual(report['source_content_changed'], 0)
+        self.assertEqual((report['native_direct'], report['source_content_changed']), (0, 1))
         self.assertTrue(report['all_source_identities_checked'])
-        self.assertFalse(report['trigger_ready'])
+        self.assertTrue(report['threshold_exceeded'])
+
+    def test_media_direct_requires_revision_matched_codec_proof(self):
+        source = item('audio', 'mp3'); key = source['key']
+        proof = {'key': key, 'repo': source['repo'], 'path': source['path'], 'extension': 'mp3',
+                 'mode': 'audio', 'profile': subject.reader_assets.NATIVE_MEDIA_PROFILE,
+                 'proof': 'native-browser-media-codec-v1', 'source_revision': OLD,
+                 'source_sha256': SHA_A, 'source_bytes': 1}
+        canonical = {'version': 1, 'kind': 'media-stream-index', 'files': [], 'failures': [],
+                     'native_direct': [proof]}
+        proven = subject.classify_indexed({key: source}, {}, canonical, [],
+                                          Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_A)}),
+                                          extensions={'mp3'}, kind='media-stream-index',
+                                          route_modes={'a', 'v', 'f'},
+                                          native_direct_keys={key: proof})
+        self.assertEqual(proven[key]['state'], 'native_direct')
+        self.assertEqual(proven[key]['proof'], 'native-browser-media-codec-v1')
+        changed = subject.classify_indexed({key: source}, {}, canonical, [],
+                                           Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_B)}),
+                                           extensions={'mp3'}, kind='media-stream-index',
+                                           route_modes={'a', 'v', 'f'},
+                                           native_direct_keys={key: proof})
+        self.assertEqual(changed[key]['state'], 'content_changed')
+        unproven = subject.classify_indexed({key: source}, {}, canonical, [],
+                                            Metadata({}), extensions={'mp3'},
+                                            kind='media-stream-index', route_modes={'a', 'v', 'f'})
+        self.assertEqual(unproven[key]['state'], 'not_mapped')
 
     def test_media_changed_bytes_keep_codec_converted_routes_in_backlog(self):
         source = item('video', 'mp4'); key = source['key']

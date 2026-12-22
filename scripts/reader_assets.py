@@ -38,6 +38,7 @@ NATIVE_TEXT_EXTENSIONS = frozenset({"txt", "md", "markdown", "vcf", "ini"})
 NATIVE_TEXT_PROFILES = frozenset({
     "strict-utf8-bom-v1", "strict-utf8-bom-v1-markdown-images-v1",
 })
+NATIVE_MEDIA_DIRECT_PROOFS = frozenset({"native-browser-media-codec-v1"})
 NATIVE_TEXT_DIRECT_PROOFS = frozenset({
     "strict-utf8-worker-v1", "strict-utf8-ledger-v1",
     "strict-utf8-profile-v1", "strict-utf8-object-v1",
@@ -296,6 +297,29 @@ def is_native_text_extension(extension: str) -> bool:
 
 def is_native_browser_media_extension(extension: str) -> bool:
     return str(extension or "").lower().lstrip(".") in NATIVE_MEDIA_EXTENSIONS
+
+
+def valid_native_media_direct_checkpoint(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    key = entry.get("key")
+    repo, path = entry.get("repo"), entry.get("path")
+    extension = entry.get("extension")
+    if (not isinstance(key, str) or key.count("\0") != 1
+            or not all(key.split("\0", 1))
+            or repo != key.split("\0", 1)[0] or path != key.split("\0", 1)[1]
+            or not isinstance(extension, str)
+            or extension.lower().lstrip(".") not in NATIVE_MEDIA_EXTENSIONS
+            or entry.get("mode") not in {"audio", "video", "swf"}):
+        return False
+    contract = BUCKET_NATIVE_MEDIA_EXTENSIONS.get(extension.lower().lstrip("."))
+    if contract is None or (entry.get("mode"), entry.get("profile")) != (contract[1], contract[0]):
+        return False
+    source_bytes = entry.get("source_bytes")
+    return (entry.get("proof") in NATIVE_MEDIA_DIRECT_PROOFS
+            and re.fullmatch(r"[0-9a-f]{40}", str(entry.get("source_revision", ""))) is not None
+            and re.fullmatch(r"[0-9a-f]{64}", str(entry.get("source_sha256", ""))) is not None
+            and type(source_bytes) is int and source_bytes > 0)
 
 
 def valid_native_direct_checkpoint(entry) -> bool:

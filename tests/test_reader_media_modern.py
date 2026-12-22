@@ -35,7 +35,7 @@ class ModernMediaContractTests(unittest.TestCase):
             {"repo": "repo", "path": "a.wma", "extension": "wma", "revision": "rev", "source_bytes": 1},
             {"repo": "repo", "path": "b.aac", "extension": "aac", "revision": "rev", "source_bytes": 1},
             {"repo": "repo", "path": "c.wma", "extension": "wma", "revision": "rev", "source_bytes": 1},
-            {"repo": "repo", "path": "d.mp3", "extension": "mp3", "revision": "rev", "source_bytes": 1},
+            {"repo": "repo", "path": "d.mp3", "extension": "mp3", "revision": "d" * 40, "source_bytes": 1},
         ]
         previous = {"files": [
             {"key": key_old, "profile": "ffmpeg-audio-opus-webm-v1",
@@ -48,13 +48,22 @@ class ModernMediaContractTests(unittest.TestCase):
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()) as unchanged:
             selected, unchanged_keys = media._pending_items(args, {}, previous, None)
-        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma"])
+        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma", "d.mp3"])
         self.assertEqual(unchanged_keys, set())
         self.assertEqual([entry["key"] for entry in unchanged.call_args.args[1]["files"]], [key_modern])
         args.upgrade_profiles = False
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, previous, None)
+        self.assertEqual([item["path"] for item in selected], ["c.wma", "d.mp3"])
+        proof = {"key": "repo\0d.mp3", "repo": "repo", "path": "d.mp3", "extension": "mp3",
+                 "mode": "audio", "profile": reader_assets.NATIVE_MEDIA_PROFILE,
+                 "proof": "native-browser-media-codec-v1", "source_revision": "d" * 40,
+                 "source_sha256": "a" * 64, "source_bytes": 1}
+        proven = {**previous, "native_direct": [proof]}
+        with patch.object(media, "select_records", return_value=items), \
+                patch.object(media, "unchanged_sources", return_value=set()):
+            selected, _ = media._pending_items(args, {}, proven, None)
         self.assertEqual([item["path"] for item in selected], ["c.wma"])
 
     def test_forced_modern_contract_transcodes_non_native_source(self):
@@ -101,6 +110,57 @@ class ModernMediaContractTests(unittest.TestCase):
                         patch.object(matrix, "unchanged_sources", return_value=set()):
                     self.assertEqual(matrix.main(), 0)
                 self.assertEqual(len(json.loads(args.output.read_text())["include"]), expected)
+
+    def test_native_direct_proof_requires_exact_source_copy(self):
+        item = {"repo": "repo", "path": "a.mp3", "extension": "mp3",
+                "revision": "a" * 40, "source_bytes": 12}
+        entry = {"key": "repo\0a.mp3", "repo": "repo", "path": "a.mp3", "extension": "mp3",
+                 "source_revision": item["revision"], "source_sha256": "c" * 64,
+                 "source_bytes": 12, "mode": "audio",
+                 "profile": reader_assets.NATIVE_MEDIA_PROFILE, "bucket": "b",
+                 "object": "media/audio/mp3/" + "c" * 64 + "/audio.mp3",
+                 "bytes": 12, "sha256": "c" * 64}
+        proof = media._native_direct_proof(item, entry)
+        self.assertEqual(proof["proof"], "native-browser-media-codec-v1")
+        self.assertTrue(reader_assets.valid_native_media_direct_checkpoint(proof))
+        for field, value in (("profile", reader_assets.AUDIO_OPUS_PROFILE),
+                             ("mode", "video"), ("bytes", 13),
+                             ("object", entry["object"].replace("audio.mp3", "audio.webm"))):
+            broken = {**entry, field: value}
+            self.assertIsNone(media._native_direct_proof(item, broken))
+
+    def test_media_publish_direct_proof_ignores_duplicate_object_upload(self):
+        item = {"repo": "repo", "path": "a.mp3", "extension": "mp3",
+                "revision": "a" * 40, "source_bytes": 12}
+        entry = {"key": "repo\0a.mp3", "repo": "repo", "path": "a.mp3", "extension": "mp3",
+                 "source_revision": item["revision"], "source_sha256": "c" * 64,
+                 "source_bytes": 12, "mode": "audio",
+                 "profile": reader_assets.NATIVE_MEDIA_PROFILE, "bucket": "b",
+                 "object": "media/audio/mp3/" + "c" * 64 + "/audio.mp3",
+                 "bytes": 12, "sha256": "c" * 64}
+        args = SimpleNamespace(kind="audio", bucket="bucket", apply=True, strict=True,
+                               workers=1, checkpoint_every=1, upgrade_profiles=False,
+                               boost_canary=False)
+        calls = []
+        def fake_build(_item, work, _bucket, **_options):
+            work.mkdir(parents=True, exist_ok=True)
+            local = work / "audio.mp3"
+            local.write_bytes(b"x" * 12)
+            return entry, {entry["object"]: str(local)}
+        def fake_checkpoint(_bucket, _path, previous, entries, failures, uploads, _work,
+                            _token, *, apply, kind, **extra):
+            calls.append((entries, failures, uploads, extra, apply, kind))
+            return previous
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(media, "build_one", side_effect=fake_build), \
+                patch.object(media, "publish_checkpoint", side_effect=fake_checkpoint):
+            self.assertEqual(media._publish_selected(
+                args, [item], {"files": []}, "media/audio", "index-00.json", None), 0)
+        self.assertEqual(len(calls), 1)
+        entries, failures, uploads, extra, apply, kind = calls[0]
+        self.assertEqual((entries, failures, uploads, apply, kind), ([], [], {}, True, "media-stream-index"))
+        self.assertEqual(len(extra["native_direct_entries"]), 1)
+        self.assertEqual(extra["native_direct_entries"][0]["key"], item["repo"] + "\0" + item["path"])
 
     def test_media_publish_checkpoint_batches_chunked_items(self):
         items = [{"repo": "repo", "path": f"a{i}.aac", "extension": "aac",

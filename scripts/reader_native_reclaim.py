@@ -454,11 +454,50 @@ def _transform_text_index(raw: bytes, keys: set[str], entries: list[dict]) -> by
     return _encode_index(result)
 
 
-def _transform_media_index(raw: bytes, keys: set[str], path: str) -> bytes:
+def _media_direct_entry(row: dict) -> dict:
+    extension = str(row["extension"]).lower()
+    contract = reader_assets.BUCKET_NATIVE_MEDIA_EXTENSIONS.get(extension)
+    if contract is None or not _native_media_copy(row, row["mode"]):
+        raise ValueError(f"not a verified native media copy: {row.get('key')}")
+    entry = {
+        "key": row["key"], "repo": row["repo"], "path": row["path"],
+        "extension": extension, "mode": contract[1], "profile": contract[0],
+        "proof": "native-browser-media-codec-v1",
+        "source_revision": row["source_revision"],
+        "source_sha256": row["source_sha256"], "source_bytes": row["source_bytes"],
+    }
+    if not reader_assets.valid_native_media_direct_checkpoint(entry):
+        raise ValueError(f"invalid native direct media proof: {row.get('key')}")
+    return entry
+
+
+def _transform_media_index(raw: bytes, keys: set[str], path: str,
+                           entries: list[dict] | None = None) -> bytes:
     payload = _load_index(raw, path, "media-stream-index")
     rows = payload["files"]
     kept = [row for row in rows if row["key"] not in keys]
+    direct = {}
+    for entry in payload.get("native_direct", []):
+        if not reader_assets.valid_native_media_direct_checkpoint(entry):
+            raise ValueError("invalid existing native direct media checkpoint")
+        if entry["key"] in keys:
+            raise ValueError("selected media key already has a native direct checkpoint")
+        direct[entry["key"]] = entry
+    if entries is not None:
+        expected = {row["key"] for row in rows if row["key"] in keys}
+        entry_keys = set()
+        for entry in entries:
+            if not reader_assets.valid_native_media_direct_checkpoint(entry):
+                raise ValueError("invalid native direct media entry")
+            if entry["key"] in entry_keys:
+                raise ValueError("duplicate native direct media entry")
+            entry_keys.add(entry["key"])
+            direct[entry["key"]] = entry
+        if entry_keys != expected:
+            raise ValueError("native direct media entries do not cover selected index rows")
     result = {**payload, "files": kept}
+    if direct or "native_direct" in payload:
+        result["native_direct"] = [direct[key] for key in sorted(direct)]
     return _encode_index(result)
 
 
@@ -476,6 +515,7 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
     selected_media = {"audio": {}, "video": {}}
     media_raw = {}
     media_paths = []
+    media_entries = {kind: [] for kind in MEDIA_KINDS}
 
     if "text" in families:
         raw_text = store.read_bytes(ASSETS, TEXT_INDEX)
@@ -532,10 +572,16 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
         }
         if sidecar_native_media != selected_media_keys | set(kept_native):
             raise ValueError("canonical sidecar native media routes differ from the media index rows")
+        media_entries = {
+            kind: [_media_direct_entry(selected_media[kind][key]) for key in sorted(selected_media[kind])]
+            for kind in MEDIA_KINDS
+        }
         for path in media_paths:
             raw = raw_media[path]
             payload = media_payloads[path]
-            new_raw = _transform_media_index(raw, selected_media_keys, path)
+            kind = path.split("/")[1]
+            new_raw = _transform_media_index(raw, selected_media_keys, path,
+                                             media_entries[kind] if path == f"media/{kind}/index.json" else None)
             removed = sum(1 for row in payload["files"] if row["key"] in selected_media_keys)
             updates.append({
                 "path": path, "kind": "media-index",
@@ -638,6 +684,7 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
             "media_object_paths": media_object_paths,
         },
         "native_direct_entries": text_entries,
+        "media_native_direct_entries": media_entries,
         "index_updates": updates,
         "sidecar": {
             "path": SIDECAR, "previous_sha256": _sha(raw_sidecar),
@@ -792,7 +839,11 @@ def _catalog_change(store, plan: dict, plan_raw: bytes, *, apply: bool) -> dict:
             if update["kind"] == "text-index":
                 new_raw = _transform_text_index(raw, text_keys, entries)
             else:
-                new_raw = _transform_media_index(raw, media_keys, update["path"])
+                kind = update["path"].split("/")[1]
+                media_map = plan.get("media_native_direct_entries")
+                media_direct = (media_map.get(kind, []) if media_map is not None
+                                and update["path"] == f"media/{kind}/index.json" else None)
+                new_raw = _transform_media_index(raw, media_keys, update["path"], media_direct)
             if _sha(new_raw) != update["new_sha256"]:
                 raise ValueError(f"native index transformation mismatch: {update['path']}")
         elif digest == update["new_sha256"]:

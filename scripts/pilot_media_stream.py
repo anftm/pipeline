@@ -16,7 +16,8 @@ try:
     from .convert_reader_assets import convert_item
     from .reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                 bucket_conversion_contract, decode_search_payload,
-                                is_native_browser_media_extension, relative_path, source_url)
+                                is_native_browser_media_extension, relative_path, source_url,
+                                valid_native_media_direct_checkpoint)
     from .reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -26,7 +27,8 @@ except ImportError:
     from convert_reader_assets import convert_item
     from reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                bucket_conversion_contract, decode_search_payload,
-                               is_native_browser_media_extension, relative_path, source_url)
+                               is_native_browser_media_extension, relative_path, source_url,
+                               valid_native_media_direct_checkpoint)
     from reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -96,9 +98,6 @@ def _contract_matches(contract, kind: str, extension: str) -> bool:
 def _media_entry(record: dict, revisions: dict, kind: str, wanted_extension: str) -> dict | None:
     extension = str(record.get("Extension") or "").lower().lstrip(".")
     if not _extension_selected(extension, wanted_extension):
-        return None
-    if is_native_browser_media_extension(extension):
-        # Browsers already play these formats from the pinned dataset source.
         return None
     contract = _record_contract(record, extension)
     if not _contract_matches(contract, kind, extension):
@@ -179,6 +178,30 @@ def build_one(item: dict, work: Path, bucket: str, *, boost_canary: bool = False
     return entry, {remote_path: str(target)}
 
 
+def _native_direct_proof(item: dict, entry: dict) -> dict | None:
+    extension = item["extension"]
+    contract = bucket_conversion_contract(item["repo"], item["path"], extension, item["source_bytes"])
+    if contract is None or contract[0] != NATIVE_MEDIA_PROFILE:
+        return None
+    profile, mode, output_name = contract
+    if (entry.get("profile") != profile or entry.get("mode") != mode
+            or entry.get("sha256") != entry.get("source_sha256")
+            or entry.get("bytes") != entry.get("source_bytes")
+            or entry.get("source_bytes") != item["source_bytes"]
+            or not str(entry.get("object") or "").endswith("/" + output_name)):
+        return None
+    proof = {
+        "key": f"{item['repo']}\0{item['path']}", "repo": item["repo"], "path": item["path"],
+        "extension": extension, "mode": mode, "profile": profile,
+        "proof": "native-browser-media-codec-v1",
+        "source_revision": item["revision"],
+        "source_sha256": entry["source_sha256"], "source_bytes": entry["source_bytes"],
+    }
+    if not valid_native_media_direct_checkpoint(proof):
+        return None
+    return proof
+
+
 def _validate_args(args: argparse.Namespace) -> None:
     if args.limit < 0 or args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("invalid limit or shard")
@@ -195,14 +218,22 @@ def _shard_index(bucket: str, token: str | None, root: str, index_name: str,
     canonical = existing_index(bucket, token, root, "index.json") if canonical is None else canonical
     # Historical shards contained complete canonical copies; retain only this
     # shard's keys and let the canonical newer checkpoint win on conflicts.
-    previous = merge_indexes(previous, canonical.get("files", []), canonical.get("failures", []), "media-stream-index")
+    direct = [entry for entry in canonical.get("native_direct", [])
+              if shard_for(entry["key"], shard_count) == shard_index]
+    previous = merge_indexes(previous, canonical.get("files", []), canonical.get("failures", []),
+                             "media-stream-index", native_direct_entries=direct)
     return {**previous, **{field: [e for e in previous.get(field, [])
-                if shard_for(e["key"], shard_count) == shard_index] for field in ("files", "failures")}}
+                if shard_for(e["key"], shard_count) == shard_index]
+                for field in ("files", "failures", "native_direct")}}
 
 
 def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
                    token: str | None) -> tuple[list[dict], set]:
-    completed = completed_revisions(previous, args.retry_failures)
+    direct_entries = [entry for entry in previous.get('native_direct', [])
+                      if valid_native_media_direct_checkpoint(entry)]
+    if any(not valid_native_media_direct_checkpoint(entry) for entry in previous.get('native_direct', [])):
+        raise ValueError('invalid native direct media checkpoint')
+    completed = completed_revisions(previous, args.retry_failures, include_native_direct=True)
     failed_keys = {entry['key'] for entry in previous.get('failures', [])}
     reuse_files = [entry for entry in previous.get('files', []) if entry['key'] not in failed_keys]
     if getattr(args, "upgrade_profiles", False):
@@ -214,13 +245,13 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
             if not args.retry_failures:
                 completed.update({entry['key']: entry.get('source_revision')
                                   for entry in previous.get('failures', [])})
+            completed.update({entry['key']: entry.get('source_revision') for entry in direct_entries})
             reuse_files = [entry for entry in previous.get('files', [])
                            if entry['key'] not in failed_keys and entry.get('profile') == profile]
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,
                                                  getattr(args, "extension", "all"))
-                  if not is_native_browser_media_extension(item['extension'])
-                  and shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
-    reuse = {**previous, 'files': reuse_files}
+                  if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
+    reuse = {**previous, 'files': reuse_files + direct_entries}
     unchanged = unchanged_sources(candidates, reuse, token)
     selected = [item for item in candidates if f"{item['repo']}\0{item['path']}" not in unchanged
                 and completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]
@@ -284,18 +315,22 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
                     built = list(pool.map(build_item, chunk))
             else:
                 built = [build_item(pair) for pair in chunk]
-            entries, failures, uploads = [], [], {}
+            entries, failures, uploads, direct_entries = [], [], {}, []
             for checkpoint_work, item, result, error in built:
                 if error is None:
                     entry, item_uploads = result
-                    entries.append(entry)
-                    uploads.update(item_uploads)
+                    proof = _native_direct_proof(item, entry) if entry.get("key") else None
+                    if proof is not None:
+                        direct_entries.append(proof)
+                    else:
+                        entries.append(entry)
+                        uploads.update(item_uploads)
                     converted += 1
                 else:
                     failures.append(source_failure(item, error))
                     failed += 1
                     print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}", flush=True)
-            if entries or failures:
+            if entries or failures or direct_entries:
                 for entry in entries:
                     tombstones.update(matching_retired_keys(
                         base_index, {"repo": entry.get("repo", ""), "extension": entry.get("extension", "")},
@@ -306,6 +341,8 @@ def _publish_selected(args: argparse.Namespace, selected: list[dict], previous: 
                 if tombstones or previous.get("retired_keys"):
                     extra["retired_keys"] = sorted(tombstones)
                     extra["persist_tombstones"] = getattr(args, "shard_count", 1) > 1
+                if direct_entries:
+                    extra["native_direct_entries"] = direct_entries
                 previous = publish_checkpoint(args.bucket, f"{root}/{index_name}", previous,
                                               entries, failures, uploads, checkpoint_dir, token,
                                               apply=args.apply, kind="media-stream-index", **extra)
