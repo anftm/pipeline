@@ -364,6 +364,46 @@ class StaticPublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "generation changed"):
             assets.verify_publication(self.store, observation, self.revision, "c" * 64)
 
+
+    def test_wait_for_ready_observation_retries_transient_reads_then_returns(self):
+        results = [
+            {"ready": False, "reason": "root-app-asset-missing"},
+            RuntimeError("transient HTTP failure"),
+            {"ready": True, "reason": "ready", "revision": "a" * 40},
+        ]
+        def fetch():
+            item = results.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        ticks = iter([0.0, 0.0, 1.0])
+        sleeps = []
+        observation = assets.wait_for_ready_observation(
+            10, fetch=fetch, monotonic=lambda: next(ticks), sleep=sleeps.append)
+        self.assertTrue(observation["ready"])
+        self.assertEqual(sleeps, [5.0, 5.0])
+        # A non-transient reason is returned immediately without waiting.
+        self.assertEqual(assets.wait_for_ready_observation(
+            10, fetch=lambda: {"ready": False, "reason": "other"}, sleep=lambda _: self.fail("slept")),
+            {"ready": False, "reason": "other"})
+        for value in (-1, 301, "5"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "wait"):
+                    assets.wait_for_ready_observation(value)
+
+    def test_wait_for_ready_observation_times_out_without_blind_polling(self):
+        ticks = iter([0.0, 0.0, 10.0])
+        sleeps = []
+        observation = assets.wait_for_ready_observation(
+            10,
+            fetch=lambda: {"ready": False, "reason": "runtime-not-running"},
+            monotonic=lambda: next(ticks), sleep=sleeps.append)
+        self.assertEqual(observation["reason"], "runtime-not-running")
+        self.assertEqual(sleeps, [5.0])
+        with self.assertRaisesRegex(RuntimeError, "HTTP"):
+            assets.wait_for_ready_observation(
+                0, fetch=lambda: (_ for _ in ()).throw(RuntimeError("HTTP outage")))
+
     def test_live_observation_parses_runtime_repo_generation_and_root_shell(self):
         runtime = {"stage": "RUNNING", "sha": "a" * 40}
         info = {"sha": "a" * 40}

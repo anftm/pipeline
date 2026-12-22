@@ -100,7 +100,8 @@ jobs:
         run: |
           set -euo pipefail
           python -B scripts/search_static_assets.py live-check \
-            --revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION"
+            --revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION" \
+            --wait-live-seconds 30
       - name: Publish and read back static bucket objects
         if: steps.status.outputs.ready == 'true' && steps.status.outputs.should_publish == 'true'
         env:
@@ -125,6 +126,7 @@ jobs:
           set -euo pipefail
           python -B scripts/search_static_assets.py verify \
             --revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION" \
+            --wait-live-seconds 60 \
             --wait-cdn-seconds 330 \
             --receipt "$RUNNER_TEMP/search-static-verify.json"
       - name: Apply bounded static bucket GC

@@ -77,6 +77,7 @@ class SearchStaticWorkflowTests(unittest.TestCase):
         self.assertEqual(live_check['if'], state)
         self.assertIn('search_static_assets.py live-check', live_check['run'])
         self.assertIn('--revision "$EXPECTED_REVISION" --generation "$EXPECTED_GENERATION"', live_check['run'])
+        self.assertIn('--wait-live-seconds 30', live_check['run'])
         self.assertLess(
             [step.get('name') for step in self.job['steps']].index('Fetch exact running Space commit and LFS objects'),
             [step.get('name') for step in self.job['steps']].index('Recheck live Space before publishing'),
@@ -99,6 +100,7 @@ class SearchStaticWorkflowTests(unittest.TestCase):
         self.assertEqual(verify['env']['EXPECTED_GENERATION'], '${{ steps.status.outputs.generation }}')
         self.assertIn('scripts/search_static_assets.py verify', verify['run'])
         self.assertIn('--receipt "$RUNNER_TEMP/search-static-verify.json"', verify['run'])
+        self.assertIn('--wait-live-seconds 60', verify['run'])
         self.assertIn('--wait-cdn-seconds 330', verify['run'])
         gc = self.steps['Apply bounded static bucket GC']
         self.assertEqual(gc['if'], "steps.status.outputs.ready == 'true'")

@@ -468,6 +468,39 @@ def fetch_live_observation() -> dict:
     }
 
 
+TRANSIENT_LIVE_REASONS = frozenset({
+    "runtime-not-running", "runtime-revision-not-current",
+    "generation-not-verified", "root-app-asset-missing", "live-space-not-ready",
+})
+
+
+def wait_for_ready_observation(timeout_seconds: int = 0, *, fetch=None,
+                               monotonic=None, sleep=None) -> dict:
+    """Retry read-only live Space observation during a brief rollout window."""
+    if type(timeout_seconds) is not int or timeout_seconds < 0 or timeout_seconds > 300:
+        raise ValueError("invalid live Space wait")
+    fetch = fetch or fetch_live_observation
+    monotonic = monotonic or time.monotonic
+    sleep = sleep or time.sleep
+    deadline = monotonic() + timeout_seconds
+    observation = None
+    last_error = None
+    while True:
+        last_error = None
+        try:
+            observation = fetch()
+            if observation.get("ready") or observation.get("reason") not in TRANSIENT_LIVE_REASONS:
+                return observation
+        except Exception as error:
+            last_error = error
+        now = monotonic()
+        if now >= deadline:
+            if last_error is not None:
+                raise last_error
+            return observation
+        sleep(min(5.0, max(0.1, deadline - now)))
+
+
 def require_live_observation(observation: dict, revision: str, generation: str) -> None:
     if not observation.get("ready"):
         raise ValueError("live Space is not ready: " + str(observation.get("reason")))
@@ -795,6 +828,7 @@ def main(argv: list[str] | None = None) -> int:
     live_check = commands.add_parser("live-check", help="verify live Space still matches the planned revision and generation")
     live_check.add_argument("--revision", required=True)
     live_check.add_argument("--generation", required=True)
+    live_check.add_argument("--wait-live-seconds", type=int, default=0)
     publish = commands.add_parser("publish", help="publish an exact static-assets build to the bucket")
     publish.add_argument("--out", required=True)
     publish.add_argument("--revision", required=True)
@@ -804,6 +838,7 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--revision", required=True)
     verify.add_argument("--generation", required=True)
     verify.add_argument("--receipt")
+    verify.add_argument("--wait-live-seconds", type=int, default=0)
     verify.add_argument("--wait-cdn-seconds", type=int, default=0)
     args = parser.parse_args(argv)
 
@@ -824,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     if args.command == "live-check":
-        observation = fetch_live_observation()
+        observation = wait_for_ready_observation(args.wait_live_seconds)
         require_live_observation(observation, args.revision, args.generation)
         print(json.dumps({"kind": "search-static-assets-live-check", "revision": args.revision,
                           "generation": args.generation, "current_apps": observation.get("current_apps", [])},
@@ -838,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
         return 0
     if args.command == "verify":
-        observation = fetch_live_observation()
+        observation = wait_for_ready_observation(args.wait_live_seconds)
         store = S3StaticAssetStore.from_env()
         receipt = verify_publication(store, observation, args.revision, args.generation,
                                      wait_cdn_seconds=args.wait_cdn_seconds)
