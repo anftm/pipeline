@@ -143,6 +143,7 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
 
     targets = []
     supported = []
+    supported_evidence = []
     kinds = set()
     for key in options["keys"]:
         record = records.get(key)
@@ -157,8 +158,18 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
         url = reader_assets.source_url(record["repo"], record["revision"], record["path"])
         verdict = audit.probe_remote(url, extension, mode, timeout=60)
         if verdict.get("supported"):
-            supported.append(key)
-            continue
+            # A remote ffprobe can stop after partial range reads. Confirm a
+            # supported verdict independently before keeping a direct route.
+            confirmed = audit.probe_remote(url, extension, mode, timeout=60)
+            if confirmed.get("supported"):
+                supported.append(key)
+                supported_evidence.append({
+                    "key": key, "reason": confirmed.get("reason", ""),
+                    "format_names": confirmed.get("format_names", []),
+                    "streams": confirmed.get("streams", []),
+                })
+                continue
+            verdict = confirmed
         if str(verdict.get("reason", "")).startswith(
                 ("ffprobe timeout", "ffprobe unavailable", "ffprobe failed")):
             raise ValueError(f"codec probe failed for {key}: {verdict.get('reason')}")
@@ -195,6 +206,7 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
         },
         "targets": targets,
         "supported_direct": supported,
+        "supported_evidence": supported_evidence,
         "objects_deleted": False,
     }
     return plan, gzip.compress(publication.encode(plan), mtime=0)
@@ -213,6 +225,7 @@ def _summary(plan: dict, *, applied: bool, entries=None, skipped=None,
         "target_keys": [target["key"] for target in plan["targets"]],
         "targets": plan["targets"],
         "supported_direct": list(plan.get("supported_direct", [])),
+        "supported_evidence": list(plan.get("supported_evidence", [])),
         "converted_keys": [entry["key"] for entry in (entries or [])],
         "skipped_supported": list(skipped or []),
         "previous_generation": base["v3_generation"],
