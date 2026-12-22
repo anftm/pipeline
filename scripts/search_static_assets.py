@@ -430,7 +430,9 @@ def fetch_live_observation() -> dict:
     runtime = _http_json(f"https://huggingface.co/api/spaces/{SPACE}/runtime?t={stamp}")
     info = _http_json(f"https://huggingface.co/api/spaces/{SPACE}?expand%5B%5D=sha&t={stamp}")
     generation = _http_json(f"{SITE}/api/search-data-generation?t={stamp}")
-    html = _http_get(f"{SITE}/?t={stamp}", max_bytes=MAX_HTTP_BYTES).decode("utf-8")
+    # Keep the same-origin shell marker: without sw-shell=1 the Space backend
+    # rewrites /static/ links to signed CDN URLs, hiding the asset filenames.
+    html = _http_get(f"{SITE}/?sw-shell=1&t={stamp}", max_bytes=MAX_HTTP_BYTES).decode("utf-8")
     refs = sorted({match.group(1)[len("/static/"):] for match in STATIC_REF_RE.finditer(html)
                    if is_cdn_static_asset_path(match.group(1)[len("/static/"):])})
     apps = [path for path in refs if re.fullmatch(r"app\.[0-9a-f]{12}\.js", path)]

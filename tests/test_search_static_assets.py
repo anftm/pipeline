@@ -410,8 +410,9 @@ class StaticPublishTests(unittest.TestCase):
         generation = {"generation": "b" * 64, "surface": "space", "verified": True}
         html = b'<script src="/static/app.0123456789ab.js"></script><link href="/static/sw.js">'
         with mock.patch.object(assets, "_http_json", side_effect=[runtime, info, generation]), \
-             mock.patch.object(assets, "_http_get", return_value=html):
+             mock.patch.object(assets, "_http_get", return_value=html) as http_get:
             observation = assets.fetch_live_observation()
+        self.assertIn("sw-shell=1", http_get.call_args.args[0])
         self.assertTrue(observation["ready"])
         self.assertEqual(observation["revision"], "a" * 40)
         self.assertEqual(observation["generation"], "b" * 64)
