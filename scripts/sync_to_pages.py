@@ -183,30 +183,7 @@ def normalize_browser_entry(entry: dict | None, repo: str, path: str = "") -> di
     }
 
 
-def sidebar_tree_payload(nodes: list[dict] | None, parent: str = "", is_root: bool = True) -> list[dict]:
-    """Decode the precomputed compact folder tree into the filter UI shape."""
-    decoded = []
-    for node in nodes or []:
-        name = node.get("n", node.get("name", ""))
-        path = "" if is_root else (f"{parent}/{name}" if parent else name)
-        children = sidebar_tree_payload(node.get("ch", node.get("children", [])), path, False)
-        item = {
-            "name": name,
-            "path": path,
-            "count": node.get("c", node.get("count", 0)) or 0,
-            "hasDirectFiles": bool(node.get("df", node.get("hasDirectFiles", False))),
-            "hasChildren": bool(children),
-            "showSelfToggle": bool(path and node.get("df", node.get("hasDirectFiles", False)) and children),
-            "children": children,
-        }
-        if is_root:
-            item["isRoot"] = True
-        decoded.append(item)
-    return decoded
-
-
-def write_sidebar_payloads(data_dir: Path, records: list[dict], browser_data: dict,
-                            tree_data: dict | None = None) -> list[str]:
+def write_sidebar_payloads(data_dir: Path, records: list[dict], browser_data: dict) -> list[str]:
     sidebar_dir = data_dir / "sidebar"
     repos_dir = sidebar_dir / "repos"
     if sidebar_dir.exists():
@@ -228,9 +205,6 @@ def write_sidebar_payloads(data_dir: Path, records: list[dict], browser_data: di
         short = repo.split("/")[-1]
         safe_short = urllib.parse.quote(short, safe="")
         payload = normalize_browser_entry((browser_data.get(repo) or {}).get(""), repo, "")
-        tree = sidebar_tree_payload((tree_data or {}).get(repo))
-        if tree:
-            payload["tree"] = tree
         (repos_dir / f"{safe_short}.json").write_text(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
@@ -418,8 +392,7 @@ def main():
     browser_text = json.dumps(browser_data, ensure_ascii=False, separators=(",", ":"))
     (data_dir / "folder_browser.json.gz").write_bytes(gzip.compress(browser_text.encode("utf-8"), compresslevel=9, mtime=0))
     initial_urls = write_initial_payloads(data_dir, records)
-    tree_data = json.loads(FOLDER_TREE_JSON.read_text(encoding="utf-8"))
-    sidebar_urls = write_sidebar_payloads(data_dir, records, browser_data, tree_data)
+    sidebar_urls = write_sidebar_payloads(data_dir, records, browser_data)
 
     file_size_mb = len(json_text.encode("utf-8")) / 1024 / 1024
     gz_size_mb = gz_path.stat().st_size / 1024 / 1024

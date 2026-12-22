@@ -26,7 +26,7 @@ class SearchGenerationTests(unittest.TestCase):
             [0, "Book", "pdf", 0, 20, 1], [0, "中文", "txt", 1, "", 0],
         ]}
         self.source.write_bytes(compact_bytes(self.payload))
-        self.tree.write_bytes(compact_bytes({"VoiceOfML/Test": []}))
+        self.tree.write_bytes(compact_bytes({"VoiceOfML/Test": [{"n": "Docs", "c": 1, "df": False, "ch": []}]}))
         self.browser.write_bytes(compact_bytes({"VoiceOfML/Test": {
             "": {"d": [], "f": [{"n": "Book", "e": "pdf", "t": True, "s": 20}]},
         }}))
@@ -54,6 +54,11 @@ class SearchGenerationTests(unittest.TestCase):
             self.assertEqual(json.loads(gzip.decompress(path.read_bytes())), normalized)
             browser = json.loads(gzip.decompress((self.output / surface / "folder_browser.json.gz").read_bytes()))
             self.assertFalse(browser["VoiceOfML/Test"][""]["f"][0]["t"])
+            tree = json.loads(gzip.decompress((self.output / surface / "folder_tree.json.gz").read_bytes()))
+            self.assertEqual(tree["VoiceOfML/Test"][0]["n"], "Docs")
+            sidebar = json.loads((self.output / surface / "sidebar/repos/Test.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(sidebar), {"repo", "path", "folders", "files"})
+            self.assertNotIn("tree", sidebar)
         self.assertEqual(search_snapshot.verify_manifest(first, self.output / "pages", self.output / "space",
                                                          self.output / "normalized-source.json"), first)
         self.assertEqual(set(first["files"]["space"]) - set(first["files"]["pages"]),
