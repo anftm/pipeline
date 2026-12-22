@@ -65,15 +65,28 @@ class NativeMediaAuditTests(unittest.TestCase):
         self.assertEqual(audit._sample_records(rows, 0), rows)
 
     def test_options_are_exact_and_bounded(self):
-        self.assertEqual(audit._parse_options(""), {"workers": 16, "sample_per_extension": 0})
-        self.assertEqual(audit._parse_options('{"workers": 2, "sample_per_extension": 1}'),
-                         {"workers": 2, "sample_per_extension": 1})
+        self.assertEqual(audit._parse_options(""),
+                         {"workers": 16, "sample_per_extension": 0, "requests_per_second": 8.0})
+        self.assertEqual(audit._parse_options(
+            '{"workers": 2, "sample_per_extension": 1, "requests_per_second": 4}'),
+            {"workers": 2, "sample_per_extension": 1, "requests_per_second": 4.0})
         with self.assertRaises(ValueError):
             audit._parse_options('{"extra": true}')
         with self.assertRaises(ValueError):
             audit._parse_options('{"workers": 0}')
         with self.assertRaises(ValueError):
             audit._parse_options('{"sample_per_extension": -1}')
+        with self.assertRaises(ValueError):
+            audit._parse_options('{"requests_per_second": 40}')
+
+    def test_error_sanitizer_keeps_reason_after_long_url(self):
+        raw = ("https://huggingface.co/datasets/Org/Repo/resolve/" + "a" * 300
+               + "/%E4%B8%AD: Server returned 429 Too Many Requests")
+        clean = audit._sanitize_error(raw)
+        self.assertIn("Server returned 429", clean)
+        self.assertNotIn("huggingface.co", clean)
+        self.assertLessEqual(len(clean), 400)
+        self.assertIn("?<redacted>", audit._sanitize_error("https://x/y?token=secret timed out"))
 
 
 if __name__ == "__main__":

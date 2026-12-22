@@ -28,7 +28,7 @@ except ImportError:
 AUDIO_EXTENSIONS = frozenset({"mp3", "wav", "m4a", "flac", "mpga"})
 VIDEO_EXTENSIONS = frozenset({"mp4", "mov"})
 NATIVE_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
-FFPROBE_READ_TIMEOUT_US = "20000000"
+FFPROBE_READ_TIMEOUT_US = "30000000"
 FFPROBE_PROBE_BYTES = "262144"
 FFPROBE_ANALYZE_US = "2000000"
 
@@ -137,41 +137,74 @@ def classify_probe(extension: str, mode: str, probe: dict) -> dict:
     return {**base, "supported": True, "reason": "verified native H.264/AAC video codec"}
 
 
-def _sanitize_error(text: str, limit: int = 240) -> str:
+def _sanitize_error(text: str, limit: int = 400) -> str:
     text = " ".join(str(text or "").replace("\x00", " ").split())
+    # Error text starts with the request URL followed by ": <reason>". Keep the
+    # reason instead of truncating inside a long percent-encoded public path.
+    if text.startswith(("http://", "https://")):
+        marker = text.find(": ", 8)
+        if marker != -1:
+            text = "<url>" + text[marker:]
     # Error text may echo a redirect URL; never keep query credentials.
     text = re.sub(r"(https?://[^\s?]+)\?[^\s]*", r"\1?<redacted>", text)
     return text[:limit]
 
 
+class _RateLimiter:
+    def __init__(self, requests_per_second: float):
+        self.interval = 1.0 / requests_per_second
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            at = max(now, self.next_at)
+            self.next_at = at + self.interval
+        if at > now:
+            time.sleep(at - now)
+
+
 def probe_remote(url: str, extension: str, mode: str, *, ffprobe: str = "ffprobe",
-                 timeout: int = 60) -> dict:
+                 timeout: int = 60, rate_limiter: "_RateLimiter | None" = None,
+                 attempts: int = 2) -> dict:
     command = [
         ffprobe, "-v", "error", "-rw_timeout", FFPROBE_READ_TIMEOUT_US,
         "-probesize", FFPROBE_PROBE_BYTES, "-analyzeduration", FFPROBE_ANALYZE_US,
         "-show_streams", "-show_format", "-of", "json", url,
     ]
-    try:
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"supported": False, "reason": "ffprobe timeout", "streams": []}
-    except OSError as error:
-        return {"supported": False, "reason": f"ffprobe unavailable: {_sanitize_error(str(error))}",
-                "streams": []}
-    if completed.returncode != 0:
-        return {"supported": False,
-                "reason": "ffprobe failed: " + _sanitize_error(completed.stderr or completed.stdout),
-                "streams": []}
-    try:
-        probe = json.loads(completed.stdout)
-    except (TypeError, json.JSONDecodeError):
-        return {"supported": False, "reason": "ffprobe returned invalid JSON", "streams": []}
-    return classify_probe(extension, mode, probe)
+    failure = ""
+    for attempt in range(attempts):
+        if rate_limiter is not None:
+            rate_limiter.wait()
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            failure = "ffprobe timeout"
+            completed = None
+        except OSError as error:
+            return {"supported": False, "reason": f"ffprobe unavailable: {_sanitize_error(str(error))}",
+                    "streams": []}
+        if completed is not None:
+            if completed.returncode == 0:
+                try:
+                    probe = json.loads(completed.stdout)
+                except (TypeError, json.JSONDecodeError):
+                    return {"supported": False, "reason": "ffprobe returned invalid JSON", "streams": []}
+                return classify_probe(extension, mode, probe)
+            failure = "ffprobe failed: " + _sanitize_error(completed.stderr or completed.stdout)
+        if attempt + 1 < attempts and re.search(
+                r"4XX Client Error|5XX Server Error|429|Connection|timed out|Timeout", failure):
+            time.sleep(min(15, 3 * (attempt + 1)))
+            continue
+        break
+    return {"supported": False, "reason": failure, "streams": []}
 
 
-def _audit_one(item: dict, *, ffprobe: str, timeout: int) -> dict:
+def _audit_one(item: dict, *, ffprobe: str, timeout: int, rate_limiter=None) -> dict:
     url = reader_assets.source_url(item["repo"], item["source_revision"], item["path"])
-    verdict = probe_remote(url, item["extension"], item["mode"], ffprobe=ffprobe, timeout=timeout)
+    verdict = probe_remote(url, item["extension"], item["mode"], ffprobe=ffprobe,
+                           timeout=timeout, rate_limiter=rate_limiter)
     status = "supported" if verdict.get("supported") else "unsupported"
     if verdict.get("reason", "").startswith(("ffprobe timeout", "ffprobe unavailable", "ffprobe failed")):
         status = "error"
@@ -182,17 +215,22 @@ def _audit_one(item: dict, *, ffprobe: str, timeout: int) -> dict:
 
 def _parse_options(raw: str | None) -> dict:
     if raw is None or not str(raw).strip():
-        return {"workers": 16, "sample_per_extension": 0}
+        return {"workers": 16, "sample_per_extension": 0, "requests_per_second": 8.0}
     value = json.loads(raw)
-    if not isinstance(value, dict) or set(value) - {"workers", "sample_per_extension"}:
-        raise ValueError("audit options require exact keys workers/sample_per_extension")
+    if not isinstance(value, dict) or set(value) - {"workers", "sample_per_extension",
+                                                     "requests_per_second"}:
+        raise ValueError("audit options require exact keys workers/sample_per_extension/requests_per_second")
     workers = value.get("workers", 16)
     sample = value.get("sample_per_extension", 0)
+    rate = value.get("requests_per_second", 8.0)
     if type(workers) is not int or not 1 <= workers <= 32:
         raise ValueError("workers must be between 1 and 32")
     if type(sample) is not int or sample < 0:
         raise ValueError("sample_per_extension must be a nonnegative int")
-    return {"workers": workers, "sample_per_extension": sample}
+    if type(rate) not in (int, float) or not 0.1 <= float(rate) <= 32:
+        raise ValueError("requests_per_second must be between 0.1 and 32")
+    return {"workers": workers, "sample_per_extension": sample,
+            "requests_per_second": float(rate)}
 
 
 def _sample_records(records: list[dict], sample: int) -> list[dict]:
@@ -211,13 +249,18 @@ def _sample_records(records: list[dict], sample: int) -> list[dict]:
 
 def run(*, store=None, options: dict | None = None, ffprobe: str = "ffprobe",
         timeout: int = 60) -> dict:
-    options = {"workers": 16, "sample_per_extension": 0} if options is None else options
+    if options is None:
+        options = {"workers": 16, "sample_per_extension": 0, "requests_per_second": 8.0}
     workers = options.get("workers")
     sample = options.get("sample_per_extension", 0)
+    rate = options.get("requests_per_second", 8.0)
     if type(workers) is not int or not 1 <= workers <= 32:
         raise ValueError("workers must be between 1 and 32")
     if type(sample) is not int or sample < 0:
         raise ValueError("sample_per_extension must be a nonnegative int")
+    if type(rate) not in (int, float) or not 0.1 <= float(rate) <= 32:
+        raise ValueError("requests_per_second must be between 0.1 and 32")
+    rate_limiter = _RateLimiter(float(rate))
     store = HubBucketStore() if store is None else store
     pointer_raw = store.read_bytes(backlog.SEARCH_BUCKET, backlog.CURRENT)
     generation = backlog.search_publication_pointer.decode_pointer(pointer_raw)["desired"]
@@ -228,10 +271,12 @@ def run(*, store=None, options: dict | None = None, ffprobe: str = "ffprobe",
     start = time.monotonic()
     if workers == 1 or len(selected) <= 1:
         for item in selected:
-            results.append(_audit_one(item, ffprobe=ffprobe, timeout=timeout))
+            results.append(_audit_one(item, ffprobe=ffprobe, timeout=timeout,
+                                      rate_limiter=rate_limiter))
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_audit_one, item, ffprobe=ffprobe, timeout=timeout)
+            futures = [pool.submit(_audit_one, item, ffprobe=ffprobe, timeout=timeout,
+                                   rate_limiter=rate_limiter)
                        for item in selected]
             for index, future in enumerate(futures, start=1):
                 results.append(future.result())
@@ -267,6 +312,7 @@ def run(*, store=None, options: dict | None = None, ffprobe: str = "ffprobe",
         "unsupported_keys": [row["key"] for row in results if row["status"] == "unsupported"],
         "error_keys": [row["key"] for row in results if row["status"] == "error"],
         "workers": workers,
+        "requests_per_second": float(rate),
         "elapsed_seconds": round(time.monotonic() - start, 1),
         "remote_writes": 0,
         "publication_ready": False,
