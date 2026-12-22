@@ -1315,6 +1315,15 @@ def _retire_abandoned_generations_command(store, args, _parser):
     return retirement.retire_abandoned_generations(store, options, apply=args.apply)
 
 
+def _retire_image_history_archives_command(store, args, _parser):
+    try:
+        from . import reader_v3_retirement as retirement
+    except ImportError:
+        import reader_v3_retirement as retirement
+    options = json.loads(args.resource_json or "{}")
+    return retirement.retire_image_history_archives(store, options, apply=args.apply)
+
+
 def _detach_processing_roots_command(store, args, _parser):
     try:
         from . import reader_processing_retirement as processing
@@ -1423,6 +1432,7 @@ _COMMANDS = {
     'retire': _retire_command,
     'retire-rollback-roots': _retire_rollback_roots_command,
     'retire-abandoned-generations': _retire_abandoned_generations_command,
+    'retire-image-history-archives': _retire_image_history_archives_command,
     'detach-processing-roots': _detach_processing_roots_command,
     'retire-processing-roots': _retire_processing_roots_command,
     'cleanup-image-v1-shards': _cleanup_image_v1_shards_command,

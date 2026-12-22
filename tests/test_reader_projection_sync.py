@@ -186,6 +186,7 @@ class ReaderProjectionSyncTests(unittest.TestCase):
             'retire': [],
             'ack': ['--surface', 'pages'],
             'acknowledge-legacy': [],
+            'retire-image-history-archives': ['--resource-json', '{"key":"fixture"}'],
             'withdraw': ['--resource-json', '{"key":"fixture"}', '--expected-parent', 'parent'],
             'unify': ['--resource-json', '{"key":"fixture"}'],
             'reset-documents': ['--resource-json', '{"key":"fixture"}'],

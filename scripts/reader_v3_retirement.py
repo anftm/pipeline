@@ -140,7 +140,15 @@ RETIRED_PATH = re.compile(
     r"reader-index/(?:v3/(?:promotions/[0-9a-f]{64}\.json|"
     r"generations/[0-9a-f]{64}/catalog\.json|candidates/[0-9a-f]{64}\.json|"
     r"history-replacements/derived-pdf/[0-9a-f]{64}/[0-9a-f]{64}/catalog\.json)|"
+    r"gc/image-history-catalog-parents/(?:v1/[0-9a-f]{64}\.json|v2/[0-9a-f]{64}\.json\.gz)|"
     r"processing/[a-z0-9][a-z0-9_-]*\.json)\Z")
+IMAGE_ARCHIVE_PATH = re.compile(
+    r"reader-index/gc/image-history-catalog-parents/(?:v1/([0-9a-f]{64})\.json|"
+    r"v2/([0-9a-f]{64})\.json\.gz)\Z")
+IMAGE_ARCHIVE_PREFIX = "reader-index/gc/image-history-catalog-parents/"
+IMAGE_LEGACY_PREFIX = "reader-index/gc/image-history-legacy/v1/"
+IMAGE_V3_PREFIX = "reader-index/gc/image-history-v3/v1/"
+IMAGE_CLAIMS_PREFIX = "reader-index/gc/image-history-claims/v1/"
 
 
 def _sha(raw):
@@ -375,6 +383,224 @@ def retire_rollback_roots(store, options, *, apply=False, conditional_store=None
     return _rollback_report(prepared, options, applied=outcome == "applied",
                             outcome=outcome, cas_error=cas_error)
 
+
+
+def _validate_image_archive_options(options):
+    if (not isinstance(options, dict)
+            or set(options) != {"expected_generation", "expected_retirement_sha256", "archive_paths"}):
+        raise ValueError("retire-image-history-archives requires exact generation, retirement digest and archive paths")
+    generation = options["expected_generation"]
+    digest = options["expected_retirement_sha256"]
+    paths = options["archive_paths"]
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation):
+        raise ValueError("invalid expected generation")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid expected retirement digest")
+    if (not isinstance(paths, list) or not paths or len(paths) > 256
+            or paths != sorted(set(paths))
+            or any(not isinstance(path, str) or not IMAGE_ARCHIVE_PATH.fullmatch(path) for path in paths)):
+        raise ValueError("archive_paths must be a sorted unique bounded list of exact image history archive paths")
+    return copy.deepcopy(options)
+
+
+def _image_archive_key(path):
+    match = IMAGE_ARCHIVE_PATH.fullmatch(path)
+    if match is None:
+        raise ValueError("invalid image history archive path")
+    return match.group(1) or match.group(2)
+
+
+def _image_history_permits(store):
+    try:
+        from . import reader_image_history as history
+    except ImportError:
+        import reader_image_history as history
+    permits = {}
+    for path in store.list_files(publication.ASSETS, (IMAGE_V3_PREFIX,)):
+        name = path[len(IMAGE_V3_PREFIX):]
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", name):
+            raise ValueError("invalid image history v3 permit path")
+        key = name[:-5]
+        raw = store.read_bytes(publication.ASSETS, path)
+        try:
+            value = json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ValueError("invalid image history v3 permit JSON") from error
+        if (not isinstance(value, dict)
+                or set(value) != {"version", "kind", "parent_sha256", "pointer", "canonical_sha256", "legacy_seal"}
+                or value.get("version") != 1
+                or value.get("kind") not in {"reader-image-v3-permit", "reader-web-v3-permit", "reader-office-v3-permit"}
+                or value.get("parent_sha256") != key
+                or history._encode(value) != raw):
+            raise ValueError("invalid image history v3 permit")
+        for field in ("canonical_sha256", "legacy_seal"):
+            history._hex(value.get(field))
+        pointer = value.get("pointer")
+        if not isinstance(pointer, dict) or pointer.get("generation") is None:
+            raise ValueError("invalid image history v3 permit pointer")
+        history._hex(pointer["generation"])
+        for resource in pointer.get("resources") or []:
+            publication.index_resource(resource)
+        permits.setdefault(value["legacy_seal"], []).append(path)
+    return permits
+
+
+def _image_archive_journal(store, path):
+    try:
+        from . import reader_image_history_publish_journal as journals
+    except ImportError:
+        import reader_image_history_publish_journal as journals
+    key = _image_archive_key(path)
+    try:
+        raw = store.read_bytes(publication.ASSETS, IMAGE_LEGACY_PREFIX + key + ".json")
+    except FileNotFoundError as error:
+        raise ValueError("image history archive lacks its legacy journal") from error
+    try:
+        record = journals._decode(key, raw)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("invalid image history archive legacy journal") from error
+    if record.state != "legacy-observed" or not record.catalog_etag or not record.sidecar_etag:
+        raise ValueError("image history transition is not final")
+    return key, record
+
+
+def _assert_no_image_archive_references(store, selected):
+    paths = store.list_files(publication.ASSETS, ("reader-index/",))
+    for path in paths:
+        if path in selected or path == "reader-index/reader_assets.json.gz":
+            continue
+        if path.startswith(("reader-index/gc/", "reader-index/snapshots/", "reader-index/generations/")):
+            continue
+        if not path.endswith((".json", ".json.gz")):
+            continue
+        try:
+            value = _read_retained_json(store, path)
+        except FileNotFoundError:
+            continue
+        except Exception as error:
+            raise ValueError("unreadable retained root during archive retirement: " + path) from error
+        if _contains_path(value, selected):
+            raise ValueError("selected archive remains referenced by retained root: " + path)
+
+
+def _prepare_image_archive_retirement(store, raw, options, now):
+    if _sha(raw) != options["expected_retirement_sha256"]:
+        raise ValueError("retirement journal differs from the frozen baseline")
+    state = json.loads(raw)
+    _validate_retirement_state(state)
+    pointer, catalog = publication.current(store)
+    if not pointer or pointer["generation"] != options["expected_generation"]:
+        raise ValueError("current Reader generation changed")
+    current_promotion_path = f"{PROMOTIONS}{pointer['generation']}.json"
+    try:
+        from .reader_page_history_publish import _verified_current_promotion
+    except ImportError:
+        from reader_page_history_publish import _verified_current_promotion
+    promotion_raw = _verified_current_promotion(store, pointer["generation"], pointer)
+    promotion = json.loads(promotion_raw)
+    if promotion.get("acks") != ACKED:
+        raise ValueError("current generation lacks dual ACK promotion")
+    selected = set(options["archive_paths"])
+    if selected & set(state["retired_paths"]):
+        raise ValueError("selected image history archive is already retired")
+    if (_contains_path(pointer, selected) or _contains_path(catalog, selected)
+            or _contains_path(state.get("resources"), selected)
+            or _contains_path(state.get("rollback_replacements"), selected)):
+        raise ValueError("selected archive is still referenced by a retained root")
+    claims = store.list_files(publication.ASSETS, (IMAGE_CLAIMS_PREFIX,))
+    if claims:
+        raise ValueError("image history claims remain; archive retirement is not authorized")
+    permits = _image_history_permits(store)
+    present_archives = set(store.list_files(publication.ASSETS, (IMAGE_ARCHIVE_PREFIX,)))
+    for path in options["archive_paths"]:
+        if path not in present_archives:
+            raise ValueError("image history archive object is missing")
+        key, record = _image_archive_journal(store, path)
+        matches = permits.get(record.seal, [])
+        if len(matches) != 1:
+            raise ValueError("image history archive lacks a unique final v3 permit: " + key)
+    _assert_no_image_archive_references(store, selected)
+    after = copy.deepcopy(state)
+    after["retired_paths"] = sorted(set(state["retired_paths"]) | selected)
+    after["replacement_generation"] = pointer["generation"]
+    after["replacement_acks"] = copy.deepcopy(promotion["acks"])
+    if any(not RETIRED_PATH.fullmatch(path) for path in after["retired_paths"]):
+        raise ValueError("retirement journal contains an unsupported root path")
+    if current_promotion_path in after["retired_paths"] or pointer["catalog"]["path"] in after["retired_paths"]:
+        raise ValueError("current generation cannot be retired")
+    return {
+        "before_raw": raw, "after_raw": publication.encode(after),
+        "after": after, "pointer": pointer, "selected_paths": sorted(selected),
+        "added_paths": sorted(selected),
+    }
+
+
+def _image_archive_report(prepared, options, *, applied, outcome, cas_error=None):
+    report = {
+        "version": 1, "kind": "reader-image-history-archive-retirement",
+        "applied": applied, "outcome": outcome,
+        "expected_generation": options["expected_generation"],
+        "retirement_path": STATE,
+        "before_sha256": _sha(prepared["before_raw"]),
+        "after_sha256": _sha(prepared["after_raw"]),
+        "selected_archive_paths": copy.deepcopy(prepared["selected_paths"]),
+        "added_retired_paths": copy.deepcopy(prepared["added_paths"]),
+        "retired_paths_after": len(prepared["after"]["retired_paths"]),
+        "replacement_generation": prepared["after"]["replacement_generation"],
+        "objects_deleted": False, "deletion_authorized": False,
+        "ordinary_gc_required": True, "graph_complete": False, "fully_unreferenced": False,
+    }
+    if cas_error is not None:
+        report["cas_error"] = cas_error
+    return report
+
+
+def retire_image_history_archives(store, options, *, apply=False, conditional_store=None, now=None):
+    """Retire final image-history transaction inputs; ordinary GC deletes them."""
+    options = _validate_image_archive_options(options)
+    now = now or datetime.now(timezone.utc)
+    if not apply:
+        raw = store.read_bytes(publication.ASSETS, STATE)
+        prepared = _prepare_image_archive_retirement(store, raw, options, now)
+        return _image_archive_report(prepared, options, applied=False, outcome="planned")
+    publication.assert_writer(store)
+    if conditional_store is None:
+        try:
+            from .reader_page_history_store import ConditionalPageHistoryStore
+        except ImportError:
+            from reader_page_history_store import ConditionalPageHistoryStore
+        conditional_store = ConditionalPageHistoryStore(store)
+    before, token = conditional_store.read_for_update(publication.ASSETS, STATE)
+    if before is None:
+        raise FileNotFoundError(STATE)
+    if token is None:
+        raise ValueError("conditional retirement token is required")
+    if _sha(before) != options["expected_retirement_sha256"]:
+        raise ValueError("retirement journal differs from the frozen baseline")
+    prepared = _prepare_image_archive_retirement(store, before, options, now)
+    observed, latest_token = conditional_store.read_for_update(publication.ASSETS, STATE)
+    if observed != before or latest_token != token:
+        raise ValueError("retirement journal changed before conditional write")
+    if publication.current(store)[0] != prepared["pointer"]:
+        raise ValueError("current Reader generation changed before retirement write")
+    publication.assert_writer(store)
+    cas_error = None
+    try:
+        conditional_store.put_if_match(publication.ASSETS, STATE, prepared["after_raw"], token)
+    except Exception as error:
+        cas_error = type(error).__name__
+    try:
+        actual, _ = conditional_store.read_for_update(publication.ASSETS, STATE)
+        if actual == prepared["after_raw"]:
+            outcome = "applied"
+        elif actual == before:
+            outcome = "unknown"
+        else:
+            outcome = "conflict"
+    except Exception:
+        outcome = "unknown"
+    return _image_archive_report(prepared, options, applied=outcome == "applied",
+                                 outcome=outcome, cas_error=cas_error)
 
 
 def _validate_abandoned_options(options):

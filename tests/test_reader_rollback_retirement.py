@@ -31,6 +31,10 @@ class MemoryStore:
         self.objects[ASSETS, path] = raw
         return raw
 
+    def list_files(self, bucket, prefixes):
+        return sorted(path for (b, path) in self.objects
+                      if b == bucket and any(path.startswith(prefix) for prefix in prefixes))
+
     def assert_serialized_writer(self, protocol):
         if not self.writer:
             raise ValueError("writer window missing")
@@ -320,6 +324,121 @@ class RollbackRetirementTests(unittest.TestCase):
         self.assertIn(history_path, after["buckets"][ASSETS]["candidates"])
         self.assertIn(sidecar_path, after["buckets"][ASSETS]["candidates"])
         self.assertIn(old_media, after["buckets"][ASSETS]["candidates"])
+
+    def _image_archive(self, key=None, *, legacy_state="legacy-observed", permit_seal=None,
+                       with_archive=True, with_legacy=True, with_permit=True, claims=False,
+                       retained_ref=False):
+        from scripts import reader_image_history as image_history
+        from scripts import reader_image_history_publish as image_publish
+        from scripts import reader_image_history_publish_journal as legacy_journal
+        key = key or "e" * 64
+        path = f"reader-index/gc/image-history-catalog-parents/v2/{key}.json.gz"
+        if with_archive:
+            self.store.put(path, b"archive-transaction-input")
+        seal = "1" * 64
+        if with_legacy:
+            tags = {"legacy-observed": ('"' + "2" * 64 + '"', '"' + "3" * 64 + '"'),
+                    "sidecar-permitted": ('"' + "2" * 64 + '"', None),
+                    "catalog-permitted": (None, None)}[legacy_state]
+            record = image_publish.Record(seal, legacy_state, *tags)
+            raw = legacy_journal._encode(key, record)
+            self.store.put(f"reader-index/gc/image-history-legacy/v1/{key}.json", raw)
+        if with_permit:
+            permit_key = "f" * 64
+            pointer = {"version": 1, "kind": "reader-reading-pointer",
+                       "generation": self.current_gen, "resources": [self.current_ref]}
+            permit = {"version": 1, "kind": "reader-image-v3-permit",
+                      "parent_sha256": permit_key, "pointer": pointer,
+                      "canonical_sha256": "4" * 64,
+                      "legacy_seal": permit_seal or seal}
+            self.store.put(f"reader-index/gc/image-history-v3/v1/{permit_key}.json",
+                           image_history._encode(permit))
+        if claims:
+            self.store.put("reader-index/gc/image-history-claims/v1/claim.json", b"{}")
+        if retained_ref:
+            self.store.put("reader-index/retained-test.json", {"resources": [{"path": path}]})
+        options = {
+            "expected_generation": self.current_gen,
+            "expected_retirement_sha256": hashlib.sha256(
+                self.store.read_bytes(ASSETS, retirement.STATE)).hexdigest(),
+            "archive_paths": [path],
+        }
+        return path, options
+
+    def test_image_archive_retirement_preview_writes_nothing(self):
+        path, options = self._image_archive()
+        before = copy.deepcopy(self.store.objects)
+        report = retirement.retire_image_history_archives(self.store, options, now=NOW)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["outcome"], "planned")
+        self.assertEqual(report["selected_archive_paths"], [path])
+        self.assertFalse(report["objects_deleted"])
+        self.assertFalse(report["deletion_authorized"])
+        self.assertTrue(report["ordinary_gc_required"])
+        self.assertEqual(self.store.objects, before)
+        self.assertEqual(self.store.writes, [])
+
+    def test_image_archive_retirement_apply_and_gc_candidate(self):
+        path, options = self._image_archive()
+        before = copy.deepcopy(self.store.objects)
+        report = retirement.retire_image_history_archives(
+            self.store, options, apply=True, conditional_store=ConditionalStore(self.store), now=NOW)
+        self.assertTrue(report["applied"])
+        self.assertEqual(report["outcome"], "applied")
+        self.assertFalse(report["objects_deleted"])
+        after = json.loads(self.store.read_bytes(ASSETS, retirement.STATE))
+        self.assertIn(path, after["retired_paths"])
+        self.assertEqual(after["unknown_metadata"], self.state["unknown_metadata"])
+        self.assertEqual(after["retired_inputs"], self.state["retired_inputs"])
+        for key, raw in before.items():
+            if key != (ASSETS, retirement.STATE):
+                self.assertEqual(self.store.objects[key], raw)
+        self.assertEqual(self.store.writes, [(ASSETS, retirement.STATE)])
+        graph_view = graph.ReferenceGraph(self.store)
+        graph_view.merge_retirement(after)
+        self.assertIn((ASSETS, path), graph_view.retired_roots)
+        self.assertNotIn("invalid retired root path", graph_view.blockers)
+
+    def test_image_archive_retirement_requires_final_journal_and_permit(self):
+        _, options = self._image_archive(legacy_state="sidecar-permitted")
+        with self.assertRaisesRegex(ValueError, "not final"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+        self.setUp()
+        _, options = self._image_archive(permit_seal="9" * 64)
+        with self.assertRaisesRegex(ValueError, "unique final v3 permit"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+        self.setUp()
+        _, options = self._image_archive(with_legacy=False)
+        with self.assertRaisesRegex(ValueError, "legacy journal"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+
+    def test_image_archive_retirement_rejects_missing_archive_claims_and_roots(self):
+        path, options = self._image_archive(with_archive=False)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+        self.setUp()
+        path, options = self._image_archive(claims=True)
+        with self.assertRaisesRegex(ValueError, "claims remain"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+        self.setUp()
+        path, options = self._image_archive(retained_ref=True)
+        with self.assertRaisesRegex(ValueError, "remains referenced"):
+            retirement.retire_image_history_archives(self.store, options, now=NOW)
+
+    def test_image_archive_retirement_rejects_baseline_and_generation_drift(self):
+        path, options = self._image_archive()
+        wrong = copy.deepcopy(options)
+        wrong["expected_retirement_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            retirement.retire_image_history_archives(self.store, wrong, now=NOW)
+        wrong = copy.deepcopy(options)
+        wrong["expected_generation"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "generation changed"):
+            retirement.retire_image_history_archives(self.store, wrong, now=NOW)
+        wrong = copy.deepcopy(options)
+        wrong["archive_paths"] = ["reader-index/gc/image-history-catalog-parents/v2/short.json.gz"]
+        with self.assertRaisesRegex(ValueError, "archive_paths"):
+            retirement.retire_image_history_archives(self.store, wrong, now=NOW)
 
 
 if __name__ == "__main__":
