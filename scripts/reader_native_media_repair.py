@@ -208,9 +208,10 @@ def _summary(plan: dict, *, applied: bool, entries=None, skipped=None,
         "repair_id": plan["repair_id"],
         "status": "applied" if applied else "planned",
         "applied": applied,
-        "changed": bool(plan["targets"]) and applied,
+        "changed": bool(entries) if entries is not None else False,
         "target_count": len(plan["targets"]),
         "target_keys": [target["key"] for target in plan["targets"]],
+        "targets": plan["targets"],
         "supported_direct": list(plan.get("supported_direct", [])),
         "converted_keys": [entry["key"] for entry in (entries or [])],
         "skipped_supported": list(skipped or []),
@@ -505,7 +506,7 @@ def run(*, store=None, raw_options: str, apply: bool = False) -> dict:
                     "existing_receipt": True}
     publication.immutable_put(store, ASSETS, _plan_path(plan["repair_id"]), plan_raw)
     if not plan["targets"]:
-        return _summary(plan, applied=True)
+        return _summary(plan, applied=True, entries=[])
     intent = _convert_targets(store, plan, plan_raw)
     result = _apply_controls(store, plan, plan_raw, intent)
     receipt = _save_receipt(store, plan, plan_raw, intent, result)
