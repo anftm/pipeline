@@ -514,7 +514,8 @@ class SourcesTests(unittest.TestCase):
                 break
         else:
             self.fail('could not find a fixture key for shard')
-        key = self.add(name, ext, state)
+        key = self.add(name, ext, state,
+                       profile=reader_assets.NATIVE_MEDIA_PROFILE if ext == 'mp3' else None)
         self.metadata[(REPO, NEW, path)].size = size
         return key
 
