@@ -410,11 +410,22 @@ def _image_archive_key(path):
     return match.group(1) or match.group(2)
 
 
+def _image_history_encode(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2,
+                       allow_nan=False) + "\n").encode("utf8")
+
+
+def _valid_history_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _valid_history_etag(value):
+    return (isinstance(value, str) and len(value) >= 2
+            and value.startswith('"') and value.endswith('"')
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value))
+
+
 def _image_history_permits(store):
-    try:
-        from . import reader_image_history as history
-    except ImportError:
-        import reader_image_history as history
     permits = {}
     for path in store.list_files(publication.ASSETS, (IMAGE_V3_PREFIX,)):
         name = path[len(IMAGE_V3_PREFIX):]
@@ -431,14 +442,14 @@ def _image_history_permits(store):
                 or value.get("version") != 1
                 or value.get("kind") not in {"reader-image-v3-permit", "reader-web-v3-permit", "reader-office-v3-permit"}
                 or value.get("parent_sha256") != key
-                or history._encode(value) != raw):
+                or _image_history_encode(value) != raw):
             raise ValueError("invalid image history v3 permit")
-        for field in ("canonical_sha256", "legacy_seal"):
-            history._hex(value.get(field))
+        if not (_valid_history_digest(value.get("canonical_sha256"))
+                and _valid_history_digest(value.get("legacy_seal"))):
+            raise ValueError("invalid image history v3 permit digests")
         pointer = value.get("pointer")
-        if not isinstance(pointer, dict) or pointer.get("generation") is None:
+        if not isinstance(pointer, dict) or not _valid_history_digest(pointer.get("generation")):
             raise ValueError("invalid image history v3 permit pointer")
-        history._hex(pointer["generation"])
         for resource in pointer.get("resources") or []:
             publication.index_resource(resource)
         permits.setdefault(value["legacy_seal"], []).append(path)
@@ -446,20 +457,39 @@ def _image_history_permits(store):
 
 
 def _image_archive_journal(store, path):
-    try:
-        from . import reader_image_history_publish_journal as journals
-    except ImportError:
-        import reader_image_history_publish_journal as journals
     key = _image_archive_key(path)
     try:
         raw = store.read_bytes(publication.ASSETS, IMAGE_LEGACY_PREFIX + key + ".json")
     except FileNotFoundError as error:
         raise ValueError("image history archive lacks its legacy journal") from error
+    if len(raw) > 8192:
+        raise ValueError("invalid image history archive legacy journal")
     try:
-        record = journals._decode(key, raw)
-    except (KeyError, TypeError, ValueError) as error:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, ValueError) as error:
         raise ValueError("invalid image history archive legacy journal") from error
-    if record.state != "legacy-observed" or not record.catalog_etag or not record.sidecar_etag:
+    if (not isinstance(value, dict)
+            or set(value) != {"version", "kind", "parent_sha256", "record"}
+            or value.get("version") != 1
+            or value.get("kind") != "reader-image-legacy-journal"
+            or value.get("parent_sha256") != key
+            or _image_history_encode(value) != raw):
+        raise ValueError("invalid image history archive legacy journal")
+    record = value.get("record")
+    if (not isinstance(record, dict)
+            or set(record) != {"seal", "state", "catalog_etag", "sidecar_etag"}
+            or not _valid_history_digest(record.get("seal"))
+            or record.get("state") not in {"catalog-permitted", "sidecar-permitted", "legacy-observed"}):
+        raise ValueError("invalid image history archive legacy journal")
+    tags = {"catalog-permitted": (False, False), "sidecar-permitted": (True, False),
+            "legacy-observed": (True, True)}
+    if tags[record["state"]] != (record.get("catalog_etag") is not None,
+                                 record.get("sidecar_etag") is not None):
+        raise ValueError("invalid image history archive legacy journal")
+    for field in ("catalog_etag", "sidecar_etag"):
+        if record.get(field) is not None and not _valid_history_etag(record[field]):
+            raise ValueError("invalid image history archive legacy journal")
+    if record["state"] != "legacy-observed":
         raise ValueError("image history transition is not final")
     return key, record
 
@@ -516,7 +546,7 @@ def _prepare_image_archive_retirement(store, raw, options, now):
         if path not in present_archives:
             raise ValueError("image history archive object is missing")
         key, record = _image_archive_journal(store, path)
-        matches = permits.get(record.seal, [])
+        matches = permits.get(record["seal"], [])
         if len(matches) != 1:
             raise ValueError("image history archive lacks a unique final v3 permit: " + key)
     _assert_no_image_archive_references(store, selected)
