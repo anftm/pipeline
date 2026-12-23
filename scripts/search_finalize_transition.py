@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import secrets
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 try:
@@ -51,16 +53,28 @@ def _verify_pinned_revisions(api, revisions):
     # Dataset branches advance independently. Promotion binds the immutable
     # source revisions recorded in the verified generation and only checks that
     # those exact revisions remain readable with identical identity.
-    for repo, expected in sorted(revisions.items()):
+    items = sorted(revisions.items())
+    def verify(item):
+        repo, expected = item
         info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', revision=expected, timeout=30))
         if getattr(info, 'sha', None) != expected:
             raise ValueError('pinned search source revision is unavailable or differs: ' + repo)
+    if items:
+        with ThreadPoolExecutor(max_workers=min(2, len(items))) as pool:
+            list(pool.map(verify, items))
+
+
+def _phase(name):
+    print('search-finalize-phase', name, file=sys.stderr, flush=True)
 
 
 def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, bytes]:
+    _phase('validate-generation')
     candidate = current.record['candidate']; manifest = adoption.validate_generation(hub, candidate)
     revisions = _candidate_source_revisions(manifest, current.record['source_revisions_sha256'])
+    _phase('verify-revisions-first')
     _verify_pinned_revisions(api, revisions)
+    _phase('space-runtime')
     configured, _ = space.variable(api)
     if configured != candidate:
         raise ValueError('Space default is not the candidate')
@@ -69,8 +83,13 @@ def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, byte
         raise ValueError('Space runtime is not running')
     space.runtime(api, expected_sha=runtime.raw.get('sha', ''))
     pages.assert_idle(session)
-    first = consumers.observe('pages', candidate, manifest, get=get)
-    second = consumers.observe('space', candidate, manifest, get=get)
+    _phase('observe-consumers')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pages_future = pool.submit(consumers.observe, 'pages', candidate, manifest, get=get)
+        space_future = pool.submit(consumers.observe, 'space', candidate, manifest, get=get)
+        first = pages_future.result()
+        second = space_future.result()
+    _phase('verify-revisions-second')
     _verify_pinned_revisions(api, revisions)
     if space.variable(api)[0] != candidate:
         raise ValueError('Space configuration changed during promotion')

@@ -68,6 +68,7 @@ jobs:
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
           OPERATION: ${{ inputs.operation }}
           WRITERS: ${{ inputs.known_writers_coordinated }}
+          PYTHONUNBUFFERED: '1'
         run: |
           set -euo pipefail
           [[ "$WRITERS" == 'true' ]]
