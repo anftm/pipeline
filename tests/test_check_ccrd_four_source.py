@@ -116,6 +116,12 @@ class FourSourceCheckTests(unittest.TestCase):
         self.assertEqual(flow['concurrency']['group'], 'publish-ccrd-index')
         commands = '\n'.join(step.get('run', '') for job in flow['jobs'].values() for step in job['steps'])
         self.assertIn('scripts/check_ccrd_four_source.py', commands)
+        compare = next(step for step in flow['jobs']['stage']['steps'] if 'check_ccrd_four_source.py' in step.get('run', ''))
+        stage = next(step for step in flow['jobs']['stage']['steps'] if step.get('id') == 'stage')
+        self.assertEqual(compare.get('id'), 'compare')
+        self.assertEqual(stage['env']['SOURCE_CHANGED'], '${{ steps.compare.outputs.source_changed }}')
+        self.assertIn('ccrd_auto_stage.py --work', stage['run'])
+        self.assertIn('ccrd_auto_stage.py --stage --work', stage['run'])
         for dangerous in ('publish_ccrd_index.py', 'update_ccrd_source_txt.py', 'promote_ccrd_generation.py'):
             self.assertNotIn(dangerous, commands)
 

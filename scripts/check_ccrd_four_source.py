@@ -98,6 +98,10 @@ def main(argv=None):
     report = check(HubBucketStore(), capture=lambda: snapshot.capture(token))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+    output_file = os.environ.get('GITHUB_OUTPUT')
+    if output_file:
+        with open(output_file, 'a', encoding='utf-8') as stream:
+            stream.write('source_changed=' + ('true' if report['source_changed'] else 'false') + '\n')
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     return 0
 

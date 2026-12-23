@@ -42,6 +42,7 @@ jobs:
             tests.test_ccrd_stage_objects tests.test_ccrd_stage_manifest tests.test_ccrd_publication_end_to_end \
             tests.test_ccrd_stage_producer_workflow
       - name: Compare upstream text and actual four-source consumer
+        id: compare
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -53,10 +54,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           HF_S3_ACCESS_KEY_ID: ${{ secrets.HF_S3_ACCESS_KEY_ID }}
           HF_S3_SECRET_ACCESS_KEY: ${{ secrets.HF_S3_SECRET_ACCESS_KEY }}
+          SOURCE_CHANGED: ${{ steps.compare.outputs.source_changed }}
         run: |
           set -euo pipefail
-          python -B scripts/ccrd_auto_stage.py --stage --work "$RUNNER_TEMP/ccrd-stage" \
-            --report "$RUNNER_TEMP/ccrd-stage-report.json"
+          [[ "$SOURCE_CHANGED" == true || "$SOURCE_CHANGED" == false ]]
+          if [[ "$SOURCE_CHANGED" == true ]]; then
+            python -B scripts/ccrd_auto_stage.py --stage --work "$RUNNER_TEMP/ccrd-stage" \
+              --report "$RUNNER_TEMP/ccrd-stage-report.json"
+          else
+            # Post-cutover unchanged source: read-only check without legacy writes.
+            python -B scripts/ccrd_auto_stage.py --work "$RUNNER_TEMP/ccrd-stage" \
+              --report "$RUNNER_TEMP/ccrd-stage-report.json"
+          fi
       - name: Preserve exact staged candidate for recovery
         if: steps.stage.outputs.status == 'staged'
         uses: actions/upload-artifact@v7
