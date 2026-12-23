@@ -51,15 +51,23 @@ def hex_id(value, length):
 
 
 def get_json(session, path, *, params=None):
-    with session.get(API + path, params=params, timeout=20, allow_redirects=False, stream=True) as r:
-        if r.status_code != 200:
-            raise RuntimeError(f'Pages metadata HTTP {r.status_code}')
-        raw = bytearray()
-        for piece in r.iter_content(65536):
-            raw.extend(piece)
-            if len(raw) > 2 * 1024 * 1024:
-                raise ValueError('oversized Pages metadata')
-        return json.loads(raw), bool(r.links.get('next'))
+    # Bounded retry for read-only metadata transport drops; never retry HTTP
+    # status, payload validation or any mutation/dispatch operation.
+    for attempt in range(3):
+        try:
+            with session.get(API + path, params=params, timeout=20, allow_redirects=False, stream=True) as r:
+                if r.status_code != 200:
+                    raise RuntimeError(f'Pages metadata HTTP {r.status_code}')
+                raw = bytearray()
+                for piece in r.iter_content(65536):
+                    raw.extend(piece)
+                    if len(raw) > 2 * 1024 * 1024:
+                        raise ValueError('oversized Pages metadata')
+                return json.loads(raw), bool(r.links.get('next'))
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(1)
 
 
 def list_runs(session, *, created=None):

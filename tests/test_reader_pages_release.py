@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+import requests
 import yaml
 
 from scripts import reader_pages_release as release
@@ -340,6 +341,41 @@ class ReaderPagesReleaseTests(unittest.TestCase):
         client.put_object.assert_called_once()
         self.assertEqual(client.put_object.call_args.kwargs['IfNoneMatch'],'*')
         client.get_object.assert_not_called()
+
+
+class _JsonResponse:
+    status_code = 200
+    links = {}
+    def __enter__(self): return self
+    def __exit__(self, *_args): return None
+    def iter_content(self, _size): yield b'{"ok":true}'
+
+
+class GetJsonTests(unittest.TestCase):
+    def test_transient_read_only_transport_error_is_retried_with_a_bound(self):
+        session = MagicMock()
+        session.get.side_effect = [requests.ConnectionError('drop'), _JsonResponse()]
+        with patch.object(release.time, 'sleep') as sleep:
+            self.assertEqual(release.get_json(session, '/x'), ({'ok': True}, False))
+        self.assertEqual(session.get.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+        session = MagicMock()
+        session.get.side_effect = requests.ConnectionError('drop')
+        with patch.object(release.time, 'sleep') as sleep, self.assertRaises(requests.ConnectionError):
+            release.get_json(session, '/x')
+        self.assertEqual(session.get.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_http_status_is_not_retried(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status_code = 503
+        session = MagicMock()
+        session.get.return_value = response
+        with self.assertRaisesRegex(RuntimeError, 'HTTP 503'):
+            release.get_json(session, '/x')
+        session.get.assert_called_once()
 
 
 if __name__=='__main__':
