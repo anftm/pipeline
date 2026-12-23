@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import secrets
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 try:
@@ -51,20 +50,11 @@ def _current(store, state: str) -> tx.Current:
 def _verify_pinned_revisions(api, revisions):
     # Dataset branches advance independently. Promotion binds the immutable
     # source revisions recorded in the verified generation and only checks that
-    # those exact revisions remain readable with identical identity. The checks
-    # are independent reads; run a bounded batch concurrently so a slow hub
-    # response does not serially delay publication by tens of minutes.
-    def verify(item):
-        repo, expected = item
+    # those exact revisions remain readable with identical identity.
+    for repo, expected in sorted(revisions.items()):
         info = retry_read(lambda: api.repo_info(repo, repo_type='dataset', revision=expected, timeout=30))
         if getattr(info, 'sha', None) != expected:
             raise ValueError('pinned search source revision is unavailable or differs: ' + repo)
-
-    items = sorted(revisions.items())
-    if not items:
-        return
-    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
-        list(pool.map(verify, items))
 
 
 def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, bytes]:
@@ -79,11 +69,8 @@ def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, byte
         raise ValueError('Space runtime is not running')
     space.runtime(api, expected_sha=runtime.raw.get('sha', ''))
     pages.assert_idle(session)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pages_read = pool.submit(consumers.observe, 'pages', candidate, manifest, get=get)
-        space_read = pool.submit(consumers.observe, 'space', candidate, manifest, get=get)
-        first = pages_read.result()
-        second = space_read.result()
+    first = consumers.observe('pages', candidate, manifest, get=get)
+    second = consumers.observe('space', candidate, manifest, get=get)
     _verify_pinned_revisions(api, revisions)
     if space.variable(api)[0] != candidate:
         raise ValueError('Space configuration changed during promotion')
