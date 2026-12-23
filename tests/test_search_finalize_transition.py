@@ -220,6 +220,20 @@ class FinalizeTests(unittest.TestCase):
         self.assertIsNone(prepared.record['pending']['write_claim'])
         self.session.patch.assert_not_called()
 
+    def test_space_default_tracks_serving_revision_after_space_code_changes(self):
+        self.pointer_observed()
+        self.api.get_space_runtime.return_value = __import__('types').SimpleNamespace(
+            stage='RUNNING', raw={'sha': REV})
+        serving = {'sha': 'e' * 40, 'stage': 'RUNNING'}
+        with patch.object(subject.space, 'runtime', return_value=serving), \
+                patch.object(subject.defaults, 'observe_space', return_value=default_receipt('space', B)):
+            current = subject.observe_space_default(self.store, **self.common,
+                                                     expected_revision='d' * 40, operation=OP,
+                                                     created_at=TIME)
+        self.assertEqual(current.record['defaults']['space']['generation'], B)
+        self.assertIsNone(current.record['pending'])
+        self.assertEqual(self.session.patch.call_count, 0)
+
     def test_space_default_read_only_recovery_after_interruption(self):
         self.pointer_observed()
         with patch.object(subject.space, 'runtime'), \

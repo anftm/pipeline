@@ -119,28 +119,23 @@ def reconcile_pointer(store, *, hub, api, session, get) -> tx.Current:
 
 def observe_space_default(store, *, hub, api, session, get, expected_revision, operation,
                           created_at, follow_space_code=False) -> tx.Current:
+    """Observe the Space data default independent of unrelated Space code churn."""
     current = _current(store, 'pointer-observed')
     _actual(current, hub=hub, api=api, session=session, get=get)
-    if follow_space_code:
-        live_revision = space.runtime(api, require_repository_head=False)['sha']
-    else:
-        space.runtime(api, expected_sha=expected_revision, require_repository_head=False)
-        live_revision = expected_revision
+    serving = space.runtime(api, require_repository_head=False)
+    live_revision = (serving.get('sha') if isinstance(serving, dict)
+                     and isinstance(serving.get('sha'), str) else expected_revision)
     pending = current.record['pending']
     if pending is None:
         current = tx.start_default(store, current, site='space', operation_id=operation,
                                    expected_revision=live_revision, created_at=created_at)
         pending = current.record['pending']
-    elif (pending.get('site') != 'space' or pending.get('operation') != 'set-default'
-          or (not follow_space_code and pending.get('expected_revision') != live_revision)):
+    elif pending.get('site') != 'space' or pending.get('operation') != 'set-default':
         raise ValueError('no matching Space default observation intent')
     # The prior process may have stopped after persisting the intent. Re-read
     # the live default for both first acceptance and recovery; never mutate it.
     receipt = defaults.observe_space(current.record['candidate'], api=api)
-    if follow_space_code:
-        space.runtime(api, require_repository_head=False)
-    else:
-        space.runtime(api, expected_sha=expected_revision, require_repository_head=False)
+    space.runtime(api, require_repository_head=False)
     return tx.observe_default(store, current, site='space', receipt=receipt)
 
 
