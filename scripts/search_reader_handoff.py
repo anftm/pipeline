@@ -51,7 +51,14 @@ def receipt(rid, sha, before, after, journal):
 
 
 def send(api, rid, sha):
-    api.check_main(sha)
+    try:
+        api.check_main(sha)
+    except RuntimeError as error:
+        if str(error) != 'pipeline main differs from expected HEAD':
+            raise
+        return {'kind': 'search-reader-handoff', 'status': 'skipped',
+                'reason': 'pipeline-main-advanced-after-publication',
+                'run': rid, 'sha': sha, 'remote_writes': 0}
     run=api.get_run(rid)
     source_identity(run,rid,sha)
     if run.get('status')!='in_progress':raise ValueError('Sender must be the running Search workflow')
@@ -59,6 +66,8 @@ def send(api, rid, sha):
     if any(r.get('display_title')==f'reader-search-handoff/{rid}' for r in matches):
         raise ValueError('Handoff already observed; do not resend')
     api.dispatch(DAILY,{'search_source_run':str(rid)})
+    return {'kind': 'search-reader-handoff', 'status': 'dispatched',
+            'run': rid, 'sha': sha, 'remote_writes': 1}
 
 
 def wait_for_terminal_source(api,rid,sha,clock,sleep):
@@ -192,7 +201,9 @@ def main():
     if mode==['prepare']:
         _prepare_handoff(rid, sha, p, path)
     elif mode==['send']:
-        send(GitHub(env['GH_TOKEN']),rid,sha)
+        result=send(GitHub(env['GH_TOKEN']),rid,sha)
+        if result.get('status') == 'skipped':
+            print(json.dumps(result, sort_keys=True))
     elif mode==['verify']:
         _verify_handoff(env, rid, sha, p, path)
     else:raise ValueError('Unknown handoff mode')

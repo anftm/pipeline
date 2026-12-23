@@ -264,7 +264,14 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
             _require_space_claim(before, operation, 'apply')
         while True:
             identities()
-            result = reconcile(store, operation_id=operation, **kwargs)
+            try:
+                result = reconcile(store, operation_id=operation, **kwargs)
+            except ValueError as error:
+                if site != 'pages' or str(error) != pages.deploy.BUSY:
+                    raise
+                # Pages reconcile checks the queue before advancing the journal.
+                wait('pages-busy')
+                continue
             active = current()
             value = active.record
             if (value['pending'] is None and value['sequence'] > before.record['sequence']
@@ -443,22 +450,41 @@ def publish(*, generation, expected_parent, pages_revision, space_revision,
     pages_started = True
     operation = secrets.token_hex(16)
     intent = None
-    for attempt in range(5):
+    races = 0
+    while True:
         try:
             intent = step('pages-prepare', pages.prepare, **site_common, expected_revision=pages_revision,
                           operation_id=operation, created_at=_now())
             break
         except ValueError as error:
+            if str(error) == pages.deploy.BUSY:
+                if current().record['pending'] is not None:
+                    raise
+                wait('pages-busy')
+                continue
             raced = any(marker in str(error) for marker in (
                 'Pages main differs', 'Pages main changed', 'Pages revision differs'))
-            if not follow_space_code or attempt == 4 or not raced:
+            if not follow_space_code or races == 4 or not raced:
                 raise
+            races += 1
             pages_revision = pages._main(session)
             if not pages.REV.fullmatch(pages_revision):
                 raise ValueError('Pages main revision is unavailable')
     if intent is None:
         raise ValueError('Pages preparation did not produce an intent')
-    write_once('pages-dispatch', pages.apply_once, claim_operation=operation, operation_id=operation, **site_common)
+    while True:
+        try:
+            write_once('pages-dispatch', pages.apply_once, claim_operation=operation, operation_id=operation,
+                       **site_common)
+            break
+        except ValueError as error:
+            if str(error) != pages.deploy.BUSY:
+                raise
+            pending = current().record['pending']
+            if (not pending or pending.get('site') != 'pages' or pending.get('operation_id') != operation
+                    or pending.get('write_claim', 'missing') is not None):
+                raise
+            wait('pages-busy')
     await_site('pages', operation, pages.reconcile, **site_common)
 
     publish_pointer()

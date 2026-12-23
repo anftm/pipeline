@@ -87,6 +87,21 @@ class Handoff(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'do not resend'):h.send(self.api,RID,SHA)
         self.assertEqual(self.api.dispatch.call_count,1)
 
+    def test_main_advance_after_publication_skips_handoff_without_writes(self):
+        self.api.check_main.side_effect=RuntimeError('pipeline main differs from expected HEAD')
+        result=h.send(self.api,RID,SHA)
+        self.assertEqual(result,{'kind':'search-reader-handoff','status':'skipped',
+                                 'reason':'pipeline-main-advanced-after-publication',
+                                 'run':RID,'sha':SHA,'remote_writes':0})
+        self.api.get_run.assert_not_called()
+        self.api.runs.assert_not_called()
+        self.api.dispatch.assert_not_called()
+        for message in ('local pipeline HEAD changed','unexpected main failure'):
+            self.api.check_main.side_effect=RuntimeError(message)
+            with self.subTest(message=message),self.assertRaisesRegex(RuntimeError,message):
+                h.send(self.api,RID,SHA)
+        self.api.dispatch.assert_not_called()
+
     def test_new_bot_title_can_be_a_continuation_parent(self):
         row=RUN|{'name':DAILY_NAME,'path':'.github/workflows/'+h.DAILY,'display_title':f'reader-search-handoff/{RID}'}
         validate_daily_run(row,SHA,completed=True)

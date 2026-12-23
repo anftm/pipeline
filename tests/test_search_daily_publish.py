@@ -1045,6 +1045,66 @@ class DailyPublishTests(unittest.TestCase):
             self.run_publish(timeout_seconds=6)
         self.assertFalse(self.remote.calls)
 
+    def test_pages_prepare_waits_for_active_deployment_without_writing(self):
+        failed = False
+        def busy_once(_session, **_kwargs):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise ValueError(subject.pages.deploy.BUSY)
+        with patch.object(subject.pages.deploy, 'assert_idle', side_effect=busy_once):
+            result = self.run_publish()
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.elapsed, 5)
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        self.assertEqual(sum(e.get('status') == 'pages-busy' for e in self.events), 1)
+
+    def test_pages_dispatch_waits_before_claim_when_queue_became_active(self):
+        failed = False
+        def busy_once(session, **_kwargs):
+            nonlocal failed
+            pending = tx.load(self.store).record['pending']
+            if (not failed and pending and pending['site'] == 'pages'
+                    and pending.get('write_claim') is None):
+                failed = True
+                raise ValueError(subject.pages.deploy.BUSY)
+        with patch.object(subject.pages.deploy, 'assert_idle', side_effect=busy_once):
+            result = self.run_publish()
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.elapsed, 5)
+        self.assertEqual(self.remote.calls, ['space-write', 'pages-dispatch', 'default-write'])
+        self.assertEqual(sum(e.get('status') == 'pages-busy' for e in self.events), 1)
+
+    def test_pages_acceptance_waits_for_concurrent_deployment(self):
+        failed = False
+        def busy_once(session, **_kwargs):
+            nonlocal failed
+            pending = tx.load(self.store).record['pending']
+            if (not failed and pending and pending['site'] == 'pages'
+                    and self.remote.run is not None and not failed):
+                failed = True
+                raise ValueError(subject.pages.deploy.BUSY)
+        with patch.object(subject.pages.deploy, 'assert_idle', side_effect=busy_once):
+            result = self.run_publish()
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(self.elapsed, 5)
+        self.assertEqual(self.remote.calls.count('pages-dispatch'), 1)
+        self.assertEqual(self.store.pointer_writes, 1)
+        self.assertEqual(sum(e.get('status') == 'pages-busy' for e in self.events), 1)
+
+    def test_permanent_pages_busy_retains_journal_without_pages_claim(self):
+        def always_busy(_session, **_kwargs):
+            raise ValueError(subject.pages.deploy.BUSY)
+        with patch.object(subject.pages.deploy, 'assert_idle', side_effect=always_busy), \
+                self.assertRaisesRegex(subject.Blocked, 'pages-busy'):
+            self.run_publish(timeout_seconds=6)
+        self.assertEqual(self.remote.calls, ['space-write'])
+        current = tx.load(self.store)
+        self.assertEqual(current.record['state'], 'applying')
+        self.assertIsNone(current.record['pending'])
+        self.assertEqual(self.store.pointer_writes, 0)
+        self.assertEqual(self.elapsed, 6)
+
     def test_programming_error_is_not_treated_as_unknown_write(self):
         def broken(*args, **kwargs):
             raise TypeError('adapter bug')

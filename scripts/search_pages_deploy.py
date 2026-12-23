@@ -21,6 +21,7 @@ BASE = f"https://api.github.com/repos/{REPO}"
 WORKFLOW = "static.yml"
 OPERATION = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+BUSY = "Pages deployment is active, queued or incomplete to inspect"
 # Reviewed topology: the preparation job cannot deploy, and the only deploy
 # job requires its success. An exact workflow blob selects the topology.
 RECOVERY_WORKFLOW_BLOBS = frozenset({'3e13f0e4c9ca38d4019151cf07becc756d8da1f0'})
@@ -170,7 +171,7 @@ def assert_idle(session, *, allow_data_neutral: bool = False) -> None:
         if not runs:
             continue
         if not allow_data_neutral or any(not _data_neutral_activity(session, run) for run in runs):
-            raise ValueError("Pages deployment is active, queued or incomplete to inspect")
+            raise ValueError(BUSY)
 
 
 def _validate_failed_run_identity(run: dict, expected_sha: str) -> int:
