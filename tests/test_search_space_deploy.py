@@ -61,6 +61,22 @@ class SpaceDeployTests(unittest.TestCase):
             space.set_generation(api, expected=A, expected_updated_at=OLD, target=B, expected_sha=SHA)
         api.add_space_variable.assert_called_once()
 
+    def test_data_publication_uses_serving_runtime_not_unrelated_repo_head(self):
+        api = api_mock()
+        api.space_info.return_value.sha = "d" * 40
+        self.assertEqual(space.runtime(api, expected_sha=SHA, require_repository_head=False),
+                         {"sha": SHA, "stage": "RUNNING"})
+        self.assertEqual(space.runtime(api, require_repository_head=False),
+                         {"sha": SHA, "stage": "RUNNING"})
+        with self.assertRaisesRegex(ValueError, "repository or running"):
+            space.runtime(api, expected_sha=SHA)
+        with self.assertRaisesRegex(ValueError, "running revision differs"):
+            space.runtime(api, expected_sha="d" * 40, require_repository_head=False)
+        for stage in ("BUILDING", "RUNNING_APP_STARTING"):
+            api.get_space_runtime.return_value.stage = stage
+            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, "not running"):
+                space.runtime(api, expected_sha=SHA, require_repository_head=False)
+
     def test_running_revision_and_variable_are_both_required_for_receipt(self):
         api = api_mock()
         api.get_space_variables.return_value = variable(B, NEW)

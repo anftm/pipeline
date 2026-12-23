@@ -81,7 +81,7 @@ def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, byte
     runtime = api.get_space_runtime(space.SPACE)
     if runtime.stage != 'RUNNING' or not isinstance(runtime.raw, dict):
         raise ValueError('Space runtime is not running')
-    space.runtime(api, expected_sha=runtime.raw.get('sha', ''))
+    space.runtime(api, expected_sha=runtime.raw.get('sha', ''), require_repository_head=False)
     pages.assert_idle(session, allow_data_neutral=True)
     _phase('observe-consumers')
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -122,9 +122,9 @@ def observe_space_default(store, *, hub, api, session, get, expected_revision, o
     current = _current(store, 'pointer-observed')
     _actual(current, hub=hub, api=api, session=session, get=get)
     if follow_space_code:
-        live_revision = space.runtime(api)['sha']
+        live_revision = space.runtime(api, require_repository_head=False)['sha']
     else:
-        space.runtime(api, expected_sha=expected_revision)
+        space.runtime(api, expected_sha=expected_revision, require_repository_head=False)
         live_revision = expected_revision
     pending = current.record['pending']
     if pending is None:
@@ -138,9 +138,9 @@ def observe_space_default(store, *, hub, api, session, get, expected_revision, o
     # the live default for both first acceptance and recovery; never mutate it.
     receipt = defaults.observe_space(current.record['candidate'], api=api)
     if follow_space_code:
-        space.runtime(api)
+        space.runtime(api, require_repository_head=False)
     else:
-        space.runtime(api, expected_sha=expected_revision)
+        space.runtime(api, expected_sha=expected_revision, require_repository_head=False)
     return tx.observe_default(store, current, site='space', receipt=receipt)
 
 
@@ -297,14 +297,14 @@ def finish_rollback(store, *, session, api, hub, get, prepared_head=None) -> tx.
     if runtime.stage != 'RUNNING' or not isinstance(runtime.raw, dict):
         raise ValueError('Space runtime is not running')
     sha = runtime.raw.get('sha', '')
-    space.runtime(api, expected_sha=sha)
+    space.runtime(api, expected_sha=sha, require_repository_head=False)
     page_default = defaults.observe_pages(parent, session=session)
     space_default = defaults.observe_space(parent, api=api)
     first = consumers.observe('pages', parent, manifest, get=get)
     second = consumers.observe('space', parent, manifest, get=get)
     if space.variable(api) != (configured, updated):
         raise ValueError('Space configuration changed during rollback acceptance')
-    space.runtime(api, expected_sha=sha)
+    space.runtime(api, expected_sha=sha, require_repository_head=False)
     defaults.observe_pages(parent, session=session)
     pages.assert_idle(session, allow_data_neutral=True)
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()

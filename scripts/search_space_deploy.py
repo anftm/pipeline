@@ -67,7 +67,31 @@ def runtime_observation(api) -> dict:
     return {"stage": stage, "sha": repo, "runtime_sha": running if isinstance(running, str) else None}
 
 
-def runtime(api, *, expected_sha: str | None = None) -> dict:
+def _serving_runtime(api, *, expected_sha: str | None = None) -> dict:
+    """Observe the app actually serving data, independent of unrelated repo pushes."""
+    state = api.get_space_runtime(SPACE)
+    raw = getattr(state, "raw", {})
+    sha = raw.get("sha") if isinstance(raw, dict) else None
+    if state.stage != "RUNNING" or not isinstance(sha, str) or not SHA.fullmatch(sha):
+        raise ValueError("Space runtime is not running")
+    if expected_sha is not None:
+        if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
+            raise ValueError("invalid expected Space commit")
+        if sha != expected_sha:
+            raise ValueError("Space running revision differs")
+    return {"sha": sha, "stage": "RUNNING"}
+
+
+def runtime(api, *, expected_sha: str | None = None,
+            require_repository_head: bool = True) -> dict:
+    """Observe the Space runtime for code gates or data publication.
+
+    Code gates require repository HEAD and running revision to match. Data
+    publication may use require_repository_head=False: unrelated Space code
+    pushes waiting to rebuild must not invalidate the generation being served.
+    """
+    if not require_repository_head:
+        return _serving_runtime(api, expected_sha=expected_sha)
     if expected_sha is None:
         observed = runtime_observation(api)
         if observed["stage"] != "RUNNING":
