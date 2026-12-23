@@ -758,8 +758,17 @@ def _inspect_web(fs, api, records, routes, checked, checked_extensions, include_
         # In a Web-only pass, also fence the appearance of a missing index.
         if fence_missing or index:
             indexes[path] = index
-        if index:
-            checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
+        sources = [item for item in records.values() if item['extension'] == extension]
+        # A never-created canonical index is equivalent to an empty index only
+        # when no current source has a mapped route that would need checking.
+        # This lets first-time conversion bootstrap the index; any mapped route
+        # with a missing index remains unverified and fails closed.
+        unmapped_absent = (not index and bool(sources)
+                           and not any(routes.get(item['key']) is not None
+                                       for item in sources))
+        if index or unmapped_absent:
+            effective = index or {'version': 1, 'kind': WEB_INDEX_KIND, 'files': [], 'failures': []}
+            checked.update(classify_indexed(records, routes, effective, [], api, extensions={extension},
                                             kind=WEB_INDEX_KIND, route_modes={'h'},
                                             include_web_profile_upgrades=include_web_profile_upgrades))
             checked_extensions.add(extension)

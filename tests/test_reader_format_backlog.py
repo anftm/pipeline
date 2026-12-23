@@ -5,6 +5,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -617,7 +618,7 @@ class ReaderFormatBacklogTests(unittest.TestCase):
 
     def test_all_scope_missing_indexes_leave_mapped_sources_unverified(self):
         pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
-        extensions = ('mobi', 'mp3', 'xlsx', 'pptx', 'txt', 'html')
+        extensions = ('mobi', 'mp3', 'xlsx', 'pptx', 'txt', 'html', 'mhtml')
         payload = corpus([('mapped', extension) for extension in extensions])
         reader_pointer = {'generation': '3'*64}
         routes = {item('mapped', extension)['key']: {'s': 2} for extension in extensions}
@@ -649,6 +650,40 @@ class ReaderFormatBacklogTests(unittest.TestCase):
                 self.assertFalse(report['all_source_identities_checked'])
                 self.assertFalse(report['trigger_ready'])
         self.assertFalse(reports['html']['conversion_dependencies_checked'])
+
+    def test_missing_index_with_only_unmapped_sources_bootstraps_first_conversion(self):
+        pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
+        payload = corpus([('mhtml-page', 'mhtml')])
+        reader_pointer = {'generation': '3'*64}
+        routes = {}
+        hub = Mock()
+        hub.read_bytes.side_effect = lambda bucket, path: pointer if path == subject.CURRENT else b'manifest'
+        api = Mock(); api.repo_info.return_value = SimpleNamespace(sha=NEW)
+        ebook_index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': []}
+        image_index = {'version': 1, 'kind': 'image-stream-index', 'files': [{'key': 'historical-image'}]}
+        def read_index(_fs, _bucket, path):
+            return {'chapters/ebook/epub/index.json': ebook_index,
+                    'pages/image/index-v2.json': image_index}.get(path, {})
+        mocks = [
+            patch.object(subject, 'capture_search', return_value=(pointer, b'manifest', payload, {REPO: NEW}, {})),
+            patch.object(subject.publication, 'current', return_value=(reader_pointer, {'base_sidecar': {'sha256': '4'*64}})),
+            patch.object(subject.publication, 'pinned_base', return_value={'f': routes}),
+            patch.object(subject.publication, 'project_sidecar', return_value={'f': routes}),
+            patch.object(subject.publication, 'observe_consumer', return_value={'generation': '3'*64, 'projection_verified': True}),
+            patch.object(subject.matrix, 'read_json', side_effect=read_index),
+        ]
+        with ExitStack() as stack:
+            for mock in mocks:
+                stack.enter_context(mock)
+            summary, _details = subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock())
+        reports = {row['extension']: row for row in summary['formats']}
+        row = reports['mhtml']
+        self.assertEqual(row['sources'], 1)
+        self.assertEqual(row['not_mapped'], 1)
+        self.assertEqual(row['definite_backlog'], 1)
+        self.assertTrue(row['all_source_identities_checked'])
+        self.assertFalse(row['conversion_dependencies_checked'])
+        self.assertFalse(reports['html']['all_source_identities_checked'])
 
     def test_moving_snapshot_restarts_bounded_whole_observation(self):
         from unittest.mock import Mock
