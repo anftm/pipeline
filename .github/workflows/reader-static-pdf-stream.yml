@@ -31,7 +31,7 @@ on:
         required: true
         default: all
         type: choice
-        options: [all, ppt, pptx, pps, wps, ps]
+        options: [all, ppt, pptx, pps, wps, ps, caj, kdh, nh]
       limit:
         description: Maximum sources per extension; manual apply requires 1-10, automatic batch allows 1-50, plan allows 0 for all
         required: true
@@ -182,6 +182,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libreoffice ghostscript poppler-utils fontconfig fonts-noto-cjk fonts-wqy-microhei
+      - name: Install CAJ/KDH/NH conversion tools
+        if: contains(fromJSON('["caj","kdh","nh"]'), matrix.extension)
+        run: |
+          sudo apt-get install -y --no-install-recommends git mupdf-tools python3-dev pkg-config libpoppler-cpp-dev libjbig2dec0-dev
+          sudo git clone https://github.com/caj2pdf/caj2pdf.git /opt/caj2pdf
+          sudo git -C /opt/caj2pdf checkout --detach 6c4bc32b15ce748d211f45d536f5d5511ef9f368
+          sudo bash -c 'cd /opt/caj2pdf/lib && cc -Wall -fPIC --shared -o libjbigdec.so jbigdec.cc JBigDecode.cc && cc -Wall $(pkg-config --cflags poppler) -fPIC --shared -o libjbig2codec.so decode_jbig2data.cc $(pkg-config --libs poppler)'
+          sudo cp /opt/caj2pdf/lib/libjbigdec.so /opt/caj2pdf/lib/libjbig2codec.so /opt/caj2pdf/
+          python3 -m pip install PyPDF2==2.12.1
       - uses: actions/download-artifact@v8
         with:
           name: reader-static-pdf-plan
@@ -192,6 +201,7 @@ jobs:
       - name: Convert and publish static PDF
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          CAJ2PDF_DIR: /opt/caj2pdf
           EXTENSION: ${{ matrix.extension }}
           LIMIT: ${{ inputs.limit || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}

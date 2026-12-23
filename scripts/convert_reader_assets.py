@@ -47,15 +47,17 @@ try:
     from .reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json, needs_epub_chapters,
-        object_profile_path, reusable_object_key, source_password, validate_storage_path,
+        PASSWORD_RE, canonical_json, load_json, native_media_direct_allowed,
+        needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
+        validate_storage_path,
     )
 except ImportError:
     from reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json, needs_epub_chapters,
-        object_profile_path, reusable_object_key, source_password, validate_storage_path,
+        PASSWORD_RE, canonical_json, load_json, native_media_direct_allowed,
+        needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
+        validate_storage_path,
     )
 
 try:
@@ -814,7 +816,16 @@ def browser_native_media(path: Path, extension: str, reader_mode: str) -> bool:
 def prepare_native_media_item(item: dict, source: Path) -> dict:
     if item.get("profile") != NATIVE_MEDIA_PROFILE:
         return item
-    if browser_native_media(source, item["extension"], item["reader_mode"]):
+    source_bytes = item.get("source_bytes")
+    if type(source_bytes) is not int or source_bytes <= 0:
+        try:
+            source_bytes = source.stat().st_size
+        except OSError:
+            source_bytes = 0
+    # Large browser-native media is deliberately converted to Opus/WebM or
+    # AV1/MP4; skip the codec probe when the policy already forces transcoding.
+    if (native_media_direct_allowed(item["extension"], source_bytes)
+            and browser_native_media(source, item["extension"], item["reader_mode"])):
         return item
     prepared = dict(item)
     if item["reader_mode"] == "audio":
@@ -2648,11 +2659,12 @@ def _transcode_audio_with_black_video(source: Path, target: Path) -> None:
 
 def _convert_legacy_media(item: dict, source: Path, target: Path) -> None:
     ext = item["extension"]
-    if ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "mp3", "asx"} and (
-            ext != "asx" or item.get("source_media_mode") == "audio"):
+    if (ext in {"ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "mp3"}
+            or (ext in {"asx", "asf"} and item.get("source_media_mode") == "audio")):
         _transcode_audio(source, target)
-    elif ext in {"asx", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv", "mov", "mp4"}:
-        if ext in {"asx", "rm", "rmvb"} and item.get("source_media_mode") == "audio":
+    elif ext in {"asx", "asf", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg",
+                 "mts", "ts", "wmv", "mov", "mp4"}:
+        if ext in {"rm", "rmvb"} and item.get("source_media_mode") == "audio":
             _transcode_audio_with_black_video(source, target)
         else:
             _transcode_video(source, target)
@@ -2871,8 +2883,10 @@ def _convert_other_format(item: dict, source: Path, target: Path, work: Path, *,
             "gs", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.7",
             f"-sOutputFile={target}", str(source),
         ], timeout_seconds=POSTSCRIPT_COMMAND_TIMEOUT_SECONDS)
-    elif ext in {"caj", "kdh"}:
+    elif ext in {"caj", "kdh", "nh"}:
         convert_caj_family(source, target, work)
+    elif ext == "pdz":
+        raise RuntimeError("PDZ requires local ssReader conversion and scripts/import_reader_converted_pdf.py")
     else:
         _convert_legacy_media(item, source, target)
 
@@ -3005,10 +3019,10 @@ def validate_office_pdf(path: Path, item: dict, work: Path, source: Path | None 
 def _prepare_conversion_item(item: dict, source: Path, source_bytes: int) -> dict:
     if item.get("profile") == NATIVE_MEDIA_PROFILE:
         item = prepare_native_media_item(item, source)
-    if item["extension"] in {"asx", "rm", "rmvb"}:
+    if item["extension"] in {"asx", "asf", "rm", "rmvb"}:
         item = dict(item)
         item["source_media_mode"] = source_media_mode(source)
-        if item["extension"] == "asx":
+        if item["extension"] in {"asx", "asf"}:
             if item["source_media_mode"] == "audio":
                 item.update(profile=AUDIO_OPUS_PROFILE, reader_mode="audio", output_name="audio.webm")
             else:

@@ -231,6 +231,9 @@ def _build_plan(store, options: dict) -> tuple[dict, bytes]:
                 or record["revision"] != revision or record["bytes"] != size):
             skipped["stale_generation_record"] += 1
             continue
+        if not reader_assets.native_media_direct_allowed(extension, size):
+            skipped["policy_large_media"] += 1
+            continue
         if key in routed:
             skipped["existing_converted_route"] += 1
             continue

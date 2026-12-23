@@ -31,8 +31,8 @@ class ReaderAssetContractTests(unittest.TestCase):
         self.assertEqual(
             set(reader_assets.CONVERTIBLE_EXTENSIONS),
             {"doc", "docx", "epub", "htm", "html", "mobi", "azw3", "fb2", "odt", "rtf", "chm",
-             "ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps", "mht", "mhtml", "ps", "caj", "kdh",
-             "ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx", "swf", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg",
+             "ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps", "mht", "mhtml", "ps", "caj", "kdh", "nh",
+             "pdz", "ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx", "asf", "swf", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg",
              "mpeg", "mts", "ts", "wmv", "mov", "mp4"},
         )
         for extension in ("pdg", "dat", "mp3", "djvu"):
@@ -72,11 +72,14 @@ class ReaderAssetContractTests(unittest.TestCase):
             "ps": ("ghostscript-pdf-v5", "pdf", "document.pdf"),
             "caj": ("caj-family-pdf-v2", "pdf", "document.pdf"),
             "kdh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
+            "nh": ("caj-family-pdf-v2", "pdf", "document.pdf"),
+            "pdz": ("chaoxing-pdz-pdf-v1", "pdf", "document.pdf"),
             "ape": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "wma": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "amr": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "aac": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "asx": ("ffmpeg-media-auto-v1", "video", "video.mp4"),
+            "asf": ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4"),
             "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
             **{extension: ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4") for extension in (
                 "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv",
@@ -98,8 +101,16 @@ class ReaderAssetContractTests(unittest.TestCase):
             ("mov", "video", "video.mov"),
         ):
             self.assertEqual(
-                reader_assets.bucket_conversion_contract("repo", f"media.{extension}", extension),
+                reader_assets.bucket_conversion_contract("repo", f"media.{extension}", extension, 1024),
                 (reader_assets.NATIVE_MEDIA_PROFILE, mode, output),
+            )
+            self.assertEqual(
+                reader_assets.bucket_conversion_contract(
+                    "repo", f"media.{extension}", extension,
+                    reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1),
+                ((reader_assets.AUDIO_OPUS_PROFILE, "audio", "audio.webm")
+                 if mode == "audio"
+                 else (reader_assets.VIDEO_AV1_PROFILE, "video", "video.mp4")),
             )
         for extension in ("xls", "xlsx", "csv", "ods"):
             self.assertEqual(
@@ -1365,6 +1376,41 @@ aW1hZ2U=
             optimize.assert_called_once_with(target, work)
             self.assertEqual((work / "libjbigdec.so").read_bytes(), b"libjbigdec.so")
             self.assertEqual((work / "libjbig2codec.so").read_bytes(), b"libjbig2codec.so")
+
+    def test_nh_dispatches_to_caj_family_converter(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, target = work / "source.nh", work / "document.pdf"
+            source.write_bytes(b"HN\0\0payload")
+            with patch.object(convert_reader_assets, "convert_caj_family") as convert:
+                convert_reader_assets.convert_file({"extension": "nh"}, source, target, work)
+            convert.assert_called_once_with(source, target, work)
+
+    def test_pdz_fails_closed_for_automated_conversion(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, target = work / "source.pdz", work / "document.pdf"
+            source.write_bytes(b"%pdgzf")
+            with self.assertRaisesRegex(RuntimeError, "local ssReader conversion"):
+                convert_reader_assets._convert_other_format({"extension": "pdz"}, source, target, work)
+
+    def test_asf_uses_audio_or_video_transcode_branch(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, target = work / "source.asf", work / "audio.webm"
+            source.write_bytes(b"asf")
+            item = {"extension": "asf", "source_media_mode": "audio"}
+            with patch.object(convert_reader_assets, "_transcode_audio") as audio, \
+                    patch.object(convert_reader_assets, "_transcode_video") as video:
+                convert_reader_assets._convert_legacy_media(item, source, target)
+            audio.assert_called_once_with(source, target)
+            video.assert_not_called()
+            item = {"extension": "asf", "source_media_mode": "video"}
+            with patch.object(convert_reader_assets, "_transcode_audio") as audio, \
+                    patch.object(convert_reader_assets, "_transcode_video") as video:
+                convert_reader_assets._convert_legacy_media(item, source, target)
+            video.assert_called_once_with(source, target)
+            audio.assert_not_called()
 
     def test_kdh_extraction_decrypts_embedded_pdf_before_repair(self):
         with tempfile.TemporaryDirectory() as root:
@@ -3308,6 +3354,20 @@ class PublicationTests(unittest.TestCase):
         workflow = (Path(__file__).parents[1] / ".github/workflows/reader-media-stream.yml").read_text(encoding="utf-8")
         self.assertIn("fromJSON(needs.plan.outputs.matrix).include[0] != null", workflow)
         self.assertIn("python scripts/finalize_media_indexes.py", workflow)
+
+
+class ReaderStreamWorkflowOptionsTests(unittest.TestCase):
+    def test_static_pdf_workflow_installs_caj_family_tools_and_options(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/reader-static-pdf-stream.yml").read_text(encoding="utf-8")
+        self.assertIn("options: [all, ppt, pptx, pps, wps, ps, caj, kdh, nh]", workflow)
+        self.assertIn("6c4bc32b15ce748d211f45d536f5d5511ef9f368", workflow)
+        self.assertIn("CAJ2PDF_DIR: /opt/caj2pdf", workflow)
+        self.assertIn("PyPDF2==2.12.1", workflow)
+        self.assertIn("libpoppler-cpp-dev", workflow)
+
+    def test_media_workflow_accepts_asf_extension(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/reader-media-stream.yml").read_text(encoding="utf-8")
+        self.assertIn(", asf, ", workflow)
 
 
 class SearchIndexPublicationTests(unittest.TestCase):

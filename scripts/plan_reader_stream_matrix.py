@@ -15,6 +15,7 @@ from huggingface_hub import HfFileSystem
 try:
     from .reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
                                 bucket_conversion_contract, decode_search_payload,
+                                native_media_direct_allowed,
                                 valid_native_media_direct_checkpoint, relative_path)
     from .reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from .reader_bucket_store import retry_read
@@ -23,6 +24,7 @@ try:
 except ImportError:
     from reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
                                bucket_conversion_contract, decode_search_payload,
+                               native_media_direct_allowed,
                                valid_native_media_direct_checkpoint, relative_path)
     from reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from reader_bucket_store import retry_read
@@ -40,7 +42,7 @@ KINDS = {
     "office": {"extensions": ("doc", "docx", "odt", "rtf"), "sharded": False},
     "spreadsheet": {"extensions": ("xls", "xlsx", "csv", "ods"), "sharded": False},
     "web": {"extensions": ("html", "htm", "mht", "mhtml"), "sharded": False},
-    "static-pdf": {"extensions": ("ppt", "pptx", "pps", "wps", "ps"), "sharded": False},
+    "static-pdf": {"extensions": ("ppt", "pptx", "pps", "wps", "ps", "caj", "kdh", "nh"), "sharded": False},
 }
 
 LIBRARY_SCOPE = "VoiceOfML/MLMRL-Library"
@@ -167,7 +169,8 @@ def _add_completed_entry(completed, entry, field, profile):
 
 
 def completed_entries(index: dict, retry_failures: bool = False,
-                      profile: str | None = None) -> dict[str, str]:
+                      profile: str | None = None,
+                      native_direct_allowed=None) -> dict[str, str]:
     completed = {}
     fields = ("files",) if retry_failures else ("files", "failures")
     for field in fields:
@@ -176,6 +179,8 @@ def completed_entries(index: dict, retry_failures: bool = False,
     for entry in index.get("native_direct", []):
         if not valid_native_media_direct_checkpoint(entry):
             raise ValueError("invalid native direct media checkpoint")
+        if native_direct_allowed is not None and not native_direct_allowed(entry):
+            continue
         if profile is None or entry.get("profile") == profile:
             completed[entry["key"]] = entry.get("source_revision")
     if retry_failures:
@@ -446,9 +451,14 @@ def _pending_shards(a, shard_index, indexes, baselines, combined, candidates, ex
         if shard_index is not None and shard != shard_index:
             continue
         index = baselines[shard] if a.kind == 'image' else indexes[shard]
-        completed = completed_entries(index, a.retry_failures, expected)
+        allow_direct = ((lambda entry: native_media_direct_allowed(
+            entry.get("extension"), entry.get("source_bytes")))
+            if a.kind == 'media' else None)
+        completed = completed_entries(index, a.retry_failures, expected,
+                                      native_direct_allowed=allow_direct)
         if a.kind != 'image':
-            completed.update(completed_entries(combined, a.retry_failures, expected))
+            completed.update(completed_entries(combined, a.retry_failures, expected,
+                                               native_direct_allowed=allow_direct))
         pending = [x for x in candidates if completed.get(x["key"]) != x["revision"] and
                     x["key"] not in unchanged and
                     shard_for(x["key"], a.shard_count) == shard]
@@ -483,7 +493,11 @@ def _plan_unsharded(fs, a, extension, candidates, expected, token, include):
                                              retry_failures=a.retry_failures)
         pending_count = len(pending)
     else:
-        completed = completed_entries(index, a.retry_failures, expected)
+        allow_direct = ((lambda entry: native_media_direct_allowed(
+            entry.get("extension"), entry.get("source_bytes")))
+            if a.kind == 'media' else None)
+        completed = completed_entries(index, a.retry_failures, expected,
+                                      native_direct_allowed=allow_direct)
         pending_count = sum(completed.get(x['key']) != x['revision'] for x in candidates)
     if pending_count:
         include.append({"extension": extension})

@@ -67,6 +67,22 @@ class ReaderStreamMatrixIndexTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid native direct media checkpoint'):
             completed_entries({'files': [], 'failures': [], 'native_direct': [broken]})
 
+    def test_completed_entries_ignores_ineligible_large_native_direct(self):
+        key = "VoiceOfML/Test\0large.mp3"
+        proof = {"key": key, "repo": "VoiceOfML/Test", "path": "large.mp3", "extension": "mp3",
+                 "mode": "audio", "profile": "native-media-cdn-v1",
+                 "proof": "native-browser-media-codec-v1",
+                 "source_revision": "a" * 40, "source_sha256": "b" * 64,
+                 "source_bytes": 5 * 1024 * 1024}
+        index = {"files": [], "failures": [], "native_direct": [proof]}
+        allow = lambda entry: matrix.native_media_direct_allowed(
+            entry.get("extension"), entry.get("source_bytes"))
+        self.assertEqual(matrix.completed_entries(index, native_direct_allowed=allow), {})
+        small = {**proof, "source_bytes": 100}
+        self.assertEqual(matrix.completed_entries(
+            {"files": [], "failures": [], "native_direct": [small]},
+            native_direct_allowed=allow), {key: "a" * 40})
+
     def test_static_pdf_planning_matches_converter_profile_and_failure_rules(self):
         key = 'VoiceOfML/Test\0book.pptx'
         candidate = {'key': key, 'extension': 'pptx', 'revision': 'rev'}

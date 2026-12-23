@@ -223,10 +223,10 @@ def build_queue(records, revisions, manifest, *, repo="", extension="", exact_pa
     priority = {"pdf": 9, "tif": 0, "tiff": 0, "epub": 1, "mobi": 1, "azw3": 1, "fb2": 1, "odt": 1, "rtf": 1, "chm": 1,
                   "doc": 3, "docx": 3, "htm": 3, "html": 3, "txt": 3, "md": 3, "markdown": 3,
                    "jpg": 3, "jpeg": 3, "png": 3, "bmp": 3, "webp": 3,
-                   "vcf": 3, "ini": 3, "caj": 3, "kdh": 3,
+                   "vcf": 3, "ini": 3, "caj": 3, "kdh": 3, "nh": 3, "pdz": 3,
                  "ppt": 3, "pptx": 3, "pps": 3, "odp": 3, "xls": 3, "xlsx": 3, "csv": 3, "ods": 3, "wps": 3,
                  "mht": 3, "mhtml": 3, "ps": 3,
-                  "ape": 3, "wma": 3, "amr": 3, "aac": 3, "asx": 4,
+                  "ape": 3, "wma": 3, "amr": 3, "aac": 3, "asx": 4, "asf": 4,
                   "mp3": 3, "wav": 3, "m4a": 3, "flac": 3, "mpga": 3,
                   "flv": 4, "f4v": 4, "rm": 4, "rmvb": 4, "mkv": 4, "avi": 4,
                   "mpg": 4, "mpeg": 4, "mts": 4, "ts": 4, "wmv": 4, "mp4": 4, "mov": 4, "swf": 4}

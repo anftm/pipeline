@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from .convert_reader_assets import validate_pdf_content
+    from .convert_reader_assets import convert_caj_family, validate_pdf_content
     from .pilot_office_stream import converted_output, run_libreoffice
     from .reader_assets import decode_search_payload, relative_path, source_url
     from .reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -27,7 +27,7 @@ try:
     from .shared import hash_file as stream_file_hash
     from . import office_symbol_fonts
 except ImportError:
-    from convert_reader_assets import validate_pdf_content
+    from convert_reader_assets import convert_caj_family, validate_pdf_content
     from pilot_office_stream import converted_output, run_libreoffice
     from reader_assets import decode_search_payload, relative_path, source_url
     from reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -39,7 +39,7 @@ except ImportError:
 
 
 BUCKET = "vomebook/reader-assets-v2"
-EXTENSIONS = {"ppt", "pptx", "pps", "wps", "ps"}
+EXTENSIONS = {"ppt", "pptx", "pps", "wps", "ps", "caj", "kdh", "nh"}
 DOWNLOAD_INTERVAL_SECONDS = 0.35
 DOWNLOAD_ATTEMPTS = 5
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -180,6 +180,11 @@ def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[
         output = output_dir / "document.pdf"
         subprocess.run(["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite",
                         f"-sOutputFile={output}", str(source)], check=True, timeout=600)
+    elif item["extension"] in {"caj", "kdh", "nh"}:
+        output = output_dir / "document.pdf"
+        caj_work = work / "caj"
+        caj_work.mkdir()
+        convert_caj_family(source, output, caj_work)
     else:
         run_libreoffice(["libreoffice", "--headless", "--convert-to", "pdf",
                          "--outdir", str(output_dir), str(office_source)], work / "libreoffice-profile")

@@ -30,7 +30,7 @@ on:
         required: false
         default: all
         type: choice
-        options: [all, aac, amr, ape, asx, avi, f4v, flac, flv, m4a, mkv, mov, mp3, mp4, mpeg, mpg, mpga, mts, rm, rmvb, swf, ts, wav, wma, wmv]
+        options: [all, aac, amr, ape, asf, asx, avi, f4v, flac, flv, m4a, mkv, mov, mp3, mp4, mpeg, mpg, mpga, mts, rm, rmvb, swf, ts, wav, wma, wmv]
       kind:
         description: Media kind, or all
         required: true

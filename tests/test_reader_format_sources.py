@@ -188,8 +188,8 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual(daily.plan(restored)['formats']['chm']['state'], 'triggered')
         self.assertFalse(restored['publication_ready'])
 
-    def test_real_classification_to_sources_and_controller_for_all_59_formats(self):
-        self.assertEqual(len(backlog.EXTENSIONS), 59)
+    def test_real_classification_to_sources_and_controller_for_all_63_formats(self):
+        self.assertEqual(len(backlog.EXTENSIONS), 63)
         self.assertEqual(set(backlog.EXTENSIONS), set(daily.FORMATS))
         configs = {
             'image': ('pages/image/index-v2.json', 'image-stream-index', 'i', 'path'),
@@ -232,7 +232,7 @@ class SourcesTests(unittest.TestCase):
             index['files'].extend([entry(orphan), entry(mapped)])
             self.routes[mapped] = {'s': 2, 'm': mode, 'b': backlog.READER_BUCKET, 'p': 'shared/output'}
             if family == 'media' and reader_assets.is_native_browser_media_extension(ext):
-                profile, media_mode, _output = reader_assets.bucket_conversion_contract('', '', ext)
+                profile, media_mode, _output = reader_assets.bucket_conversion_contract('', '', ext, 100)
                 index.setdefault('native_direct', []).append({
                     'key': new, 'repo': OTHER, 'path': path, 'extension': ext,
                     'mode': media_mode, 'profile': profile,

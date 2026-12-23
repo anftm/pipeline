@@ -16,8 +16,9 @@ try:
     from .convert_reader_assets import convert_item
     from .reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                 bucket_conversion_contract, decode_search_payload,
-                                is_native_browser_media_extension, relative_path, source_url,
-                                valid_native_media_direct_checkpoint)
+                                eligible_native_media_direct_checkpoint,
+                                is_native_browser_media_extension, native_media_direct_allowed,
+                                relative_path, source_url, valid_native_media_direct_checkpoint)
     from .reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -27,8 +28,9 @@ except ImportError:
     from convert_reader_assets import convert_item
     from reader_assets import (AUDIO_OPUS_PROFILE, NATIVE_MEDIA_PROFILE, VIDEO_AV1_PROFILE,
                                bucket_conversion_contract, decode_search_payload,
-                               is_native_browser_media_extension, relative_path, source_url,
-                               valid_native_media_direct_checkpoint)
+                               eligible_native_media_direct_checkpoint,
+                               is_native_browser_media_extension, native_media_direct_allowed,
+                               relative_path, source_url, valid_native_media_direct_checkpoint)
     from reader_stream_index import (
         completed_revisions, matching_relocation, matching_retired_keys, merge_indexes,
         publish_checkpoint, read_index, relocated_entry, retired_index_keys, reusable_entry,
@@ -39,7 +41,7 @@ except ImportError:
 TARGET_BUCKET = "vomebook/reader-assets-v2"
 MEDIA_EXTENSIONS = {
     "mp3", "wav", "m4a", "flac", "mpga", "ape", "wma", "amr", "aac",
-    "mp4", "mov", "asx", "flv", "f4v", "rm", "rmvb", "mkv", "avi",
+    "mp4", "mov", "asx", "asf", "flv", "f4v", "rm", "rmvb", "mkv", "avi",
     "mpg", "mpeg", "mts", "ts", "wmv", "swf",
 }
 
@@ -183,6 +185,8 @@ def _native_direct_proof(item: dict, entry: dict) -> dict | None:
     contract = bucket_conversion_contract(item["repo"], item["path"], extension, item["source_bytes"])
     if contract is None or contract[0] != NATIVE_MEDIA_PROFILE:
         return None
+    if not native_media_direct_allowed(extension, item.get("source_bytes")):
+        return None
     profile, mode, output_name = contract
     if (entry.get("profile") != profile or entry.get("mode") != mode
             or entry.get("sha256") != entry.get("source_sha256")
@@ -233,7 +237,10 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
                       if valid_native_media_direct_checkpoint(entry)]
     if any(not valid_native_media_direct_checkpoint(entry) for entry in previous.get('native_direct', [])):
         raise ValueError('invalid native direct media checkpoint')
-    completed = completed_revisions(previous, args.retry_failures, include_native_direct=True)
+    eligible_direct = [entry for entry in direct_entries
+                       if eligible_native_media_direct_checkpoint(entry)]
+    completed = completed_revisions(previous, args.retry_failures, include_native_direct=False)
+    completed.update({entry['key']: entry.get('source_revision') for entry in eligible_direct})
     failed_keys = {entry['key'] for entry in previous.get('failures', [])}
     reuse_files = [entry for entry in previous.get('files', []) if entry['key'] not in failed_keys]
     if getattr(args, "upgrade_profiles", False):
@@ -251,7 +258,7 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,
                                                  getattr(args, "extension", "all"))
                   if shard_for(f"{item['repo']}\0{item['path']}", args.shard_count) == args.shard_index]
-    reuse = {**previous, 'files': reuse_files + direct_entries}
+    reuse = {**previous, 'files': reuse_files + eligible_direct}
     unchanged = unchanged_sources(candidates, reuse, token)
     selected = [item for item in candidates if f"{item['repo']}\0{item['path']}" not in unchanged
                 and completed.get(f"{item['repo']}\0{item['path']}") != item["revision"]]

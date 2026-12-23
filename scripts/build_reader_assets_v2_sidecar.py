@@ -304,7 +304,7 @@ def stream_processing_indexes(assets_bucket: str) -> list[tuple[str, str]]:
 def static_pdf_processing_indexes(assets_bucket: str) -> list[tuple[str, str]]:
     """Canonical source indexes whose conversion uploads have protected roots."""
     return [(assets_bucket, f"documents/pdf/{extension}/index.json")
-            for extension in ("ppt", "pptx", "pps", "wps", "ps")]
+            for extension in ("ppt", "pptx", "pps", "wps", "ps", "caj", "kdh", "nh", "pdz")]
 
 
 def _add_text_indexes(files, fs, assets_bucket):
@@ -406,7 +406,8 @@ def build(fs: HfFileSystem, assets_bucket: str, pdf_bucket: str, derived_path: s
     _add_format_indexes(files, fs, assets_bucket, "documents/spreadsheet",
                         dict.fromkeys(("xls", "xlsx", "csv", "ods"), "h"), optional=True)
     _add_format_indexes(files, fs, assets_bucket, "documents/pdf",
-                        dict.fromkeys(("ppt", "pptx", "pps", "wps", "ps", "tif", "tiff"), "p"), optional=True)
+                        dict.fromkeys(("ppt", "pptx", "pps", "wps", "ps", "caj", "kdh", "nh", "pdz",
+                                       "tif", "tiff"), "p"), optional=True)
     _add_format_indexes(files, fs, assets_bucket, "chapters/ebook",
                         dict.fromkeys(EBOOK_EXTENSIONS, "e"), chapters=True)
     image_payload, old_image_payload = _read_image_indexes(fs, assets_bucket)

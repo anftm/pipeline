@@ -41,7 +41,8 @@ INDEXES = tuple(dict.fromkeys([
     *((publication.ASSETS, f'documents/spreadsheet/{ext}/index.json', False)
       for ext in ('xls', 'xlsx', 'csv', 'ods')),
     *((publication.ASSETS, f'documents/pdf/{ext}/index.json', False)
-      for ext in ('ppt', 'pptx', 'pps', 'wps', 'ps', 'tif', 'tiff')),
+      for ext in ('ppt', 'pptx', 'pps', 'wps', 'ps', 'caj', 'kdh', 'nh', 'pdz',
+                        'tif', 'tiff')),
     *((publication.ASSETS, path, True) for _, path in source_indexes.ebook_chapter_indexes(publication.ASSETS)),
     (publication.ASSETS, 'pages/image/index.json', False),
     (publication.ASSETS, 'pages/image/index-v2.json', False),

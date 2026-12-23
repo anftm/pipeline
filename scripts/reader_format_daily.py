@@ -63,7 +63,7 @@ STATIC_PDF_BATCH_LIMIT = 50
 CHM_BATCH_LIMIT = 50
 TEXT_BATCH_LIMIT = 500
 AUDIO_MEDIA_EXTENSIONS = frozenset('mp3 wav m4a flac mpga ape wma amr aac'.split())
-VIDEO_MEDIA_EXTENSIONS = frozenset('mp4 mov asx flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv'.split())
+VIDEO_MEDIA_EXTENSIONS = frozenset('mp4 mov asx asf flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv'.split())
 PUBLICATION_ARTIFACT = 'v3-publication-report'
 MAX_ARCHIVE = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024 * 1024
@@ -79,8 +79,8 @@ FAMILIES = {
     'office-chapters': ('doc docx odt rtf', 'reader-office-chapters.yml', 5),
     'spreadsheet': ('xls xlsx csv ods', 'reader-spreadsheet-stream.yml', 10),
     'web': ('html htm mht mhtml', 'reader-web-stream.yml', 10),
-    'static-pdf': ('ppt pptx pps wps ps', 'reader-static-pdf-stream.yml', 10),
-    'media': ('mp3 wav m4a flac mpga ape wma amr aac mp4 mov asx flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv swf',
+    'static-pdf': ('ppt pptx pps wps ps caj kdh nh', 'reader-static-pdf-stream.yml', 10),
+    'media': ('mp3 wav m4a flac mpga ape wma amr aac mp4 mov asx asf flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv swf',
               'reader-media-stream.yml', 3),
     'text': ('txt md markdown vcf ini', 'reader-text-stream.yml', 10),
 }
@@ -142,7 +142,7 @@ def _validate_source_counts(row, ext, family):
             raise ValueError('invalid count: ' + ext + '/' + field)
     if (row['definite_backlog'] != row['not_mapped'] + row['source_content_changed'] + row['profile_outdated']
             or row['profile_outdated'] + row['profile_upgrade_deferred'] > row['source_content_unchanged']
-            or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook'})
+            or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook','media'})
             or (row['native_direct'] and family not in {'image', 'media', 'text'})
             or sum(row[k] for k in ('not_mapped', 'source_content_changed', 'source_content_unchanged',
                                     'native_direct', 'source_identity_unknown',

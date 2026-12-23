@@ -9,7 +9,7 @@ from unittest.mock import patch
 from scripts import pilot_image_page_stream as image
 from scripts import pilot_media_stream as media
 from scripts import plan_reader_stream_matrix as matrix
-from scripts import reader_assets, reader_image_avif as avif
+from scripts import convert_reader_assets, reader_assets, reader_image_avif as avif
 
 
 class ModernMediaContractTests(unittest.TestCase):
@@ -110,6 +110,57 @@ class ModernMediaContractTests(unittest.TestCase):
                         patch.object(matrix, "unchanged_sources", return_value=set()):
                     self.assertEqual(matrix.main(), 0)
                 self.assertEqual(len(json.loads(args.output.read_text())["include"]), expected)
+
+    def test_large_browser_native_media_forces_modern_transcode_without_probe(self):
+        from unittest.mock import patch
+        from pathlib import Path
+        import tempfile
+        for extension, mode, expected_profile, expected_name in (
+                ("mp3", "audio", reader_assets.AUDIO_OPUS_PROFILE, "audio.webm"),
+                ("mp4", "video", reader_assets.VIDEO_AV1_PROFILE, "video.mp4")):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / ("source." + extension)
+                source.write_bytes(b"x")
+                item = {"extension": extension, "reader_mode": mode,
+                        "profile": reader_assets.NATIVE_MEDIA_PROFILE,
+                        "output_name": "audio." + extension if mode == "audio" else "video." + extension,
+                        "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
+                with patch.object(convert_reader_assets, "browser_native_media") as probe:
+                    prepared = convert_reader_assets.prepare_native_media_item(item, source)
+                probe.assert_not_called()
+                self.assertEqual(prepared["profile"], expected_profile)
+                self.assertEqual(prepared["output_name"], expected_name)
+                self.assertTrue(prepared["transcode_media"])
+                small = {**item, "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES}
+                with patch.object(convert_reader_assets, "browser_native_media", return_value=True):
+                    self.assertEqual(convert_reader_assets.prepare_native_media_item(small, source), small)
+
+    def test_media_pending_items_ignores_large_native_direct_checkpoint(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        key = "repo\0large.mp3"
+        proof = {"key": key, "repo": "repo", "path": "large.mp3", "extension": "mp3",
+                 "mode": "audio", "profile": reader_assets.NATIVE_MEDIA_PROFILE,
+                 "proof": "native-browser-media-codec-v1",
+                 "source_revision": "a" * 40, "source_sha256": "b" * 64,
+                 "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
+        candidate = {"key": key, "repo": "repo", "path": "large.mp3", "extension": "mp3",
+                     "revision": "a" * 40, "source_bytes": proof["source_bytes"]}
+        args = SimpleNamespace(retry_failures=False, upgrade_profiles=False,
+                               kind="audio", extension="all", search_data="unused",
+                               shard_count=1, shard_index=0)
+        with patch.object(media, "select_records", return_value=[candidate]), \
+                patch.object(media, "unchanged_sources", return_value=set()):
+            selected, unchanged = media._pending_items(
+                args, {}, {"files": [], "failures": [], "native_direct": [proof]}, None)
+        self.assertEqual(selected, [candidate])
+        self.assertEqual(unchanged, set())
+        small_proof = {**proof, "source_bytes": 100}
+        with patch.object(media, "select_records", return_value=[candidate]), \
+                patch.object(media, "unchanged_sources", return_value=set()):
+            selected, _ = media._pending_items(
+                args, {}, {"files": [], "failures": [], "native_direct": [small_proof]}, None)
+        self.assertEqual(selected, [])
 
     def test_native_direct_proof_requires_exact_source_copy(self):
         item = {"repo": "repo", "path": "a.mp3", "extension": "mp3",

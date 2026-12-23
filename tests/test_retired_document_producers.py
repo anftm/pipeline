@@ -178,7 +178,7 @@ class RetiredDocumentProducerTests(unittest.TestCase):
         chm = (ROOT / 'reader-chm-repair.yml').read_text()
         static = (ROOT / 'reader-static-pdf-stream.yml').read_text()
         self.assertIn('EPUB is temporary', chm)
-        self.assertIn('options: [all, ppt, pptx, pps, wps, ps]', static)
+        self.assertIn('options: [all, ppt, pptx, pps, wps, ps, caj, kdh, nh]', static)
         image = (ROOT / 'reader-image-stream.yml').read_text()
         self.assertIn('tif, tiff', image)
 

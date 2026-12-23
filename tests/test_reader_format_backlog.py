@@ -50,6 +50,46 @@ def file(path, *, lfs=None, blob=None):
     return SimpleNamespace(path=path, lfs={'sha256': lfs} if lfs is not None else None, blob_id=blob)
 
 
+class MediaThresholdBacklogTests(unittest.TestCase):
+    def test_large_native_direct_proof_becomes_profile_outdated(self):
+        key = REPO + "\0recording.mp3"
+        media_item = {"key": key, "repo": REPO, "path": "recording.mp3",
+                      "extension": "mp3", "revision": NEW, "bytes": 5 * 1024 * 1024}
+        proof = {"key": key, "repo": REPO, "path": "recording.mp3", "extension": "mp3",
+                 "mode": "audio", "profile": reader_assets.NATIVE_MEDIA_PROFILE,
+                 "proof": "native-browser-media-codec-v1",
+                 "source_revision": NEW, "source_sha256": SHA_A,
+                 "source_bytes": media_item["bytes"]}
+        row = subject._classify_route(
+            media_item, None, None, {}, {"a"}, kind="media-stream-index",
+            include_ebook_profile_upgrades=False, native_direct_keys={key: proof})
+        self.assertEqual(row["state"], "profile_outdated")
+        self.assertEqual(row["previous_profile"], reader_assets.NATIVE_MEDIA_PROFILE)
+        self.assertEqual(row["target_profile"], reader_assets.AUDIO_OPUS_PROFILE)
+        small = {**media_item, "bytes": 100}
+        small_proof = {**proof, "source_bytes": 100}
+        row = subject._classify_route(
+            small, None, None, {}, {"a"}, kind="media-stream-index",
+            include_ebook_profile_upgrades=False, native_direct_keys={key: small_proof})
+        self.assertEqual((row["state"], row["proof"]),
+                         ("native_direct", "native-browser-media-codec-v1"))
+
+    def test_new_static_pdf_format_bootstraps_index_only_without_mapped_route(self):
+        records = {REPO + "\0a.nh": {
+            "key": REPO + "\0a.nh", "repo": REPO, "path": "a.nh",
+            "extension": "nh", "revision": NEW, "bytes": 1}}
+        checked, checked_extensions = {}, set()
+        with patch.object(subject.matrix, "read_json", return_value={}):
+            subject._inspect_documents(object(), Mock(), records, {}, checked, checked_extensions)
+        self.assertIn("nh", checked_extensions)
+        self.assertEqual(checked[REPO + "\0a.nh"]["state"], "not_mapped")
+        checked, checked_extensions = {}, set()
+        mapped = {REPO + "\0a.nh": {"s": 2, "m": "p", "b": subject.READER_BUCKET, "p": "x"}}
+        with patch.object(subject.matrix, "read_json", return_value={}):
+            subject._inspect_documents(object(), Mock(), records, mapped, checked, checked_extensions)
+        self.assertNotIn("nh", checked_extensions)
+
+
 class ReaderFormatBacklogTests(unittest.TestCase):
     def test_epub_same_revision_lfs_blob_changed_unknown_and_new(self):
         names = ('same', 'lfs-same', 'lfs-changed', 'git-same', 'git-changed', 'unknown', 'mismatch', 'new')

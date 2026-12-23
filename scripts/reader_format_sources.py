@@ -99,7 +99,9 @@ def _actionable_states(extension, web, budget, include_web_profile_upgrades, pro
     if profile_upgrade:
         return {'profile_outdated'}
     states = {'not_mapped', 'content_changed'}
-    if budget is None and (extension == 'chm' or web and include_web_profile_upgrades):
+    family = backlog.EXTENSIONS[extension][0]
+    if budget is None and (extension == 'chm' or family == 'media'
+                           or web and include_web_profile_upgrades):
         states.add('profile_outdated')
     return states
 

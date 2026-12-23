@@ -111,8 +111,8 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
 
     def test_static_pdf_conversion_indexes_are_included_in_handoff(self):
         indexes=sidecar.static_pdf_processing_indexes('vomebook/reader-assets-v2')
-        self.assertEqual(len(indexes),5)
-        for extension in ('ppt','pptx','pps','wps','ps'):
+        self.assertEqual(len(indexes),9)
+        for extension in ('ppt','pptx','pps','wps','ps','caj','kdh','nh','pdz'):
             self.assertIn(('vomebook/reader-assets-v2',f'documents/pdf/{extension}/index.json'),indexes)
 
     def test_asx_audio_uses_converter_mode_not_video_category(self):

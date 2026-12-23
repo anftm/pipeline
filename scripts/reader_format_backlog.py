@@ -69,9 +69,10 @@ FAMILIES = {
     'web': (('html', 'htm', 'mht', 'mhtml'), 'reader-web-stream.yml', 'html'),
     # Native text enters the same guarded format automation; never OCR output.
     'text': (('txt', 'md', 'markdown', 'vcf', 'ini'), 'reader-text-stream.yml', 'text'),
-    'static-pdf': (('ppt', 'pptx', 'pps', 'wps', 'ps'), 'reader-static-pdf-stream.yml', 'pdf'),
+    'static-pdf': (('ppt', 'pptx', 'pps', 'wps', 'ps', 'caj', 'kdh', 'nh'),
+                   'reader-static-pdf-stream.yml', 'pdf'),
     'media': (('mp3', 'wav', 'm4a', 'flac', 'mpga', 'ape', 'wma', 'amr', 'aac',
-               'mp4', 'mov', 'asx', 'flv', 'f4v', 'rm', 'rmvb', 'mkv', 'avi',
+               'mp4', 'mov', 'asx', 'asf', 'flv', 'f4v', 'rm', 'rmvb', 'mkv', 'avi',
                'mpg', 'mpeg', 'mts', 'ts', 'wmv', 'swf'), 'reader-media-stream.yml', 'media'),
 }
 EXTENSIONS = {extension: (family, workflow, mode)
@@ -331,11 +332,31 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
                 if not isinstance(direct_proof, str) or not direct_proof:
                     direct_proof = ('native-browser-media-codec-v1'
                                     if kind == 'media-stream-index' else 'strict-utf8-direct-v1')
+                ineligible = (kind == 'media-stream-index' and not
+                              reader_assets.native_media_direct_allowed(
+                                  item['extension'], item.get('bytes')))
+                target_profile = None
+                if ineligible:
+                    contract = reader_assets.bucket_conversion_contract(
+                        item.get('repo', ''), item.get('path', ''),
+                        item['extension'], item.get('bytes', 0))
+                    target_profile = contract[0] if contract else None
                 if proof['source_revision'] != item['revision']:
                     row['state'] = 'compare_source'
                     row['previous_revision'] = proof['source_revision']
                     row['previous_source_sha256'] = proof['source_sha256']
                     row['native_direct_proof'] = direct_proof
+                    row['native_direct_ineligible'] = ineligible
+                    row['previous_profile'] = proof.get('profile')
+                    if target_profile is not None:
+                        row['target_profile'] = target_profile
+                    return row
+                if ineligible:
+                    row['state'] = 'profile_outdated'
+                    row['previous_profile'] = proof.get('profile')
+                    row['previous_source_sha256'] = proof['source_sha256']
+                    row['target_profile'] = target_profile
+                    row['recorded_failure'] = False
                     return row
         if direct_proof is not None:
             row['state'] = 'native_direct'
@@ -389,9 +410,13 @@ def _compare_current_source(item, row, current, old_requests):
         if row['state'] == 'content_changed':
             row['current_source_sha256'] = lfs
         elif row.get('native_direct_proof'):
-            row['state'] = 'native_direct'
-            row['proof'] = row.pop('native_direct_proof')
+            proof = row.pop('native_direct_proof')
             row['recorded_failure'] = False
+            if row.pop('native_direct_ineligible', False):
+                row['state'] = 'profile_outdated'
+            else:
+                row['state'] = 'native_direct'
+                row['proof'] = proof
     elif not lfs and _blob_identity(value):
         old_requests.add((item['repo'], row['previous_revision'], item['path']))
     else:
@@ -418,9 +443,13 @@ def _compare_source_blobs(row, before, after):
             if row['state'] == 'content_changed':
                 row.update(previous_git_blob=before_blob, current_git_blob=after_blob)
             elif row.get('native_direct_proof'):
-                row['state'] = 'native_direct'
-                row['proof'] = row.pop('native_direct_proof')
+                proof = row.pop('native_direct_proof')
                 row['recorded_failure'] = False
+                if row.pop('native_direct_ineligible', False):
+                    row['state'] = 'profile_outdated'
+                else:
+                    row['state'] = 'native_direct'
+                    row['proof'] = proof
     else:
         row['state'] = 'source_identity_unknown'
 
@@ -741,11 +770,19 @@ def _inspect_documents(fs, api, records, routes, checked, checked_extensions):
         for extension in FAMILIES[family][0]:
             path = f'{prefix}/{extension}/index.json'
             index = matrix.read_json(fs, READER_BUCKET, path)
-            if index:
-                checked.update(classify_indexed(records, routes, index, [], api, extensions={extension},
-                                                kind=kind, route_modes={mode}))
+            sources = [item for item in records.values() if item['extension'] == extension]
+            # New static-PDF formats bootstrap their first index only when no
+            # mapped route exists yet; any mapped route with a missing index
+            # stays fail-closed.
+            unmapped_absent = (family == 'static-pdf' and not index and bool(sources)
+                               and not any(routes.get(item['key']) is not None for item in sources))
+            if index or unmapped_absent:
+                effective = index or {'version': 1, 'kind': kind, 'files': [], 'failures': []}
+                checked.update(classify_indexed(records, routes, effective, [], api,
+                                                extensions={extension}, kind=kind, route_modes={mode}))
                 checked_extensions.add(extension)
-                indexes[path] = index
+                if index:
+                    indexes[path] = index
     return indexes
 
 

@@ -157,7 +157,7 @@ class V2BuildContracts(unittest.TestCase):
         ['documents/text/index.json'] * 5
         + [f'{prefix}/{ext}/index.json' for prefix, extensions in (
             ('documents/web', 'html htm mht mhtml'), ('documents/office', 'doc docx odt rtf'),
-            ('documents/spreadsheet', 'xls xlsx csv ods'), ('documents/pdf', 'ppt pptx pps wps ps tif tiff'),
+            ('documents/spreadsheet', 'xls xlsx csv ods'), ('documents/pdf', 'ppt pptx pps wps ps caj kdh nh pdz tif tiff'),
             ('chapters/ebook', 'epub mobi azw3 fb2 chm')) for ext in extensions.split()]
         + ['pages/image/index.json', 'pages/image/index-v2.json', 'media/audio/index.json',
            'media/video/index.json', 'media/swf/index.json']
