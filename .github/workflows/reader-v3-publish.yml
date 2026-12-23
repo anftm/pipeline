@@ -57,9 +57,10 @@ jobs:
       (vars.READER_V3_AUTO_PAUSED != 'true' ||
        (github.event_name == 'workflow_dispatch' && inputs.operation != 'auto'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       READER_V3_WRITE_PROTOCOL: central-reader-sidecar-v3-v1
+      READER_MEDIA_COMMAND_TIMEOUT: '18000'
     steps:
       - name: Block standalone managed Web writes without authenticated Pages artifact selection
         if: inputs.operation == 'replace-managed-web'
