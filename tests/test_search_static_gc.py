@@ -52,7 +52,7 @@ class StaticGCTests(unittest.TestCase):
         recent_orphan_gz = recent_orphan + ".gz"
         boundary_orphan = "style.333333333333.css"
         boundary_orphan_gz = boundary_orphan + ".gz"
-        cutoff = END - (30 * DAY + 1)
+        cutoff = END - (1 * DAY + 1)
         for key, when in ((old_orphan, END - 40 * DAY), (old_orphan_gz, END - 40 * DAY),
                           (recent_orphan, cutoff + 1), (recent_orphan_gz, cutoff + 1),
                           (boundary_orphan, cutoff), (boundary_orphan_gz, cutoff)):
@@ -62,6 +62,7 @@ class StaticGCTests(unittest.TestCase):
         self.assertEqual(plan["kind"], "search-static-assets-gc-plan")
         self.assertEqual([item["space_revision"] for item in plan["retained_manifests"]], ["b" * 40, self.revision])
         self.assertEqual(plan["root_asset_count"], 19)
+        self.assertEqual(plan["retention_days"], 1)
         candidate_keys = {item["key"] for item in plan["candidates"]}
         self.assertEqual(candidate_keys, {
             "app.aaaaaaaaaaaa.js", "app.aaaaaaaaaaaa.js.gz",

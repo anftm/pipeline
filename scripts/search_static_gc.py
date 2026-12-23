@@ -3,7 +3,7 @@
 The bucket contains content-addressed public static shell assets and one
 manifest per Space revision. GC retains the latest manifests, the live Space
 manifest, every asset referenced by those manifests and every object inside a
-wide age grace period. Unknown or mutable keys are never deleted. Deletes are
+one-day age grace period. Unknown or mutable keys are never deleted. Deletes are
 conditional, one at a time, verified by readback and stop on any exception.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ except ImportError:
 
 
 BUCKET = assets.BUCKET
-RETENTION_DAYS = 30
+RETENTION_DAYS = 1
 KEEP_MANIFESTS = 2
 TITLE = "search-static-assets-gc"
 
