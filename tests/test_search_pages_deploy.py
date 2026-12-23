@@ -166,6 +166,43 @@ class PagesDeployTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'not reviewed'):
             pages.failed_before_deploy(session,run(),expected_sha=SHA)
 
+    def test_reviewed_data_neutral_push_and_reader_activity_do_not_block_finalize_observation(self):
+        blob = next(iter(pages.DATA_NEUTRAL_WORKFLOW_BLOBS))
+        neutral = run(event='push', display_title='Deploy static content to Pages',
+                      path='.github/workflows/static.yml')
+        metadata, idle, empty = Mock(), Mock(), Mock()
+        metadata.links = {}
+        metadata.json.return_value = {'type': 'file', 'sha': blob}
+        idle.links = {}
+        idle.json.return_value = {'total_count': 1, 'workflow_runs': [neutral]}
+        empty.links = {}
+        empty.json.return_value = {'total_count': 0, 'workflow_runs': []}
+
+        def get(url, **kwargs):
+            if '/contents/' in url:
+                return metadata
+            return idle if kwargs.get('params', {}).get('status') == 'in_progress' else empty
+
+        session = Mock(); session.get.side_effect = get
+        with patch.object(pages, 'RUN_LIST_RETRY_SECONDS', 0):
+            pages.assert_idle(session, allow_data_neutral=True)
+            with self.assertRaisesRegex(ValueError, 'active, queued'):
+                pages.assert_idle(session)
+            reader = run(event='workflow_dispatch', display_title='reader-refresh/' + 'f' * 32,
+                         path='.github/workflows/static.yml')
+            idle.json.return_value = {'total_count': 1, 'workflow_runs': [reader]}
+            pages.assert_idle(session, allow_data_neutral=True)
+            for bad in ({'event': 'workflow_dispatch', 'display_title': 'search-transition/' + OP},
+                        {'event': 'workflow_dispatch', 'display_title': 'Deploy static content to Pages'},
+                        {'event': 'push', 'head_branch': 'feature'}):
+                idle.json.return_value = {'total_count': 1, 'workflow_runs': [{**neutral, **bad}]}
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'active, queued'):
+                    pages.assert_idle(session, allow_data_neutral=True)
+            metadata.json.return_value = {'type': 'file', 'sha': 'f' * 40}
+            idle.json.return_value = {'total_count': 1, 'workflow_runs': [neutral]}
+            with self.assertRaisesRegex(ValueError, 'active, queued'):
+                pages.assert_idle(session, allow_data_neutral=True)
+
     def test_inputs_cannot_change_repo_or_inject_operation(self):
         session = Mock()
         for generation, operation in (("bad", OP), (GEN, "a" * 31), (GEN, "A" * 32)):

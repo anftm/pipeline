@@ -82,7 +82,7 @@ def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, byte
     if runtime.stage != 'RUNNING' or not isinstance(runtime.raw, dict):
         raise ValueError('Space runtime is not running')
     space.runtime(api, expected_sha=runtime.raw.get('sha', ''))
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     _phase('observe-consumers')
     with ThreadPoolExecutor(max_workers=2) as pool:
         pages_future = pool.submit(consumers.observe, 'pages', candidate, manifest, get=get)
@@ -93,7 +93,7 @@ def _actual(current: tx.Current, *, hub, api, session, get) -> tuple[bytes, byte
     _verify_pinned_revisions(api, revisions)
     if space.variable(api)[0] != candidate:
         raise ValueError('Space configuration changed during promotion')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     return first, second
 
 
@@ -149,7 +149,7 @@ def start_pages_default(store, *, session, expected_revision: str, operation: st
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != expected_revision:
         raise ValueError('Pages main changed before default intent')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
     return tx.start_default(store, current, site='pages', operation_id=operation,
                             expected_revision=expected_revision, created_at=created_at)
@@ -163,7 +163,7 @@ def set_pages_default(store, *, session, api, hub, get, operation: str) -> dict:
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != pending['expected_revision']:
         raise ValueError('Pages main changed before default update')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     _actual(current, hub=hub, api=api, session=session, get=get)
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
     url = f'{pages.BASE}/actions/variables/{VARIABLE}'
@@ -213,7 +213,7 @@ def recover_pages_default(store, *, session, api, hub, get, operation: str) -> t
         raise ValueError('Pages main revision is unavailable')
     if main == pending['expected_revision']:
         raise ValueError('Pages main has not advanced; use reconcile')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     candidate = current.record['candidate']
     before = defaults.observe_pages(candidate, session=session)
     _actual(current, hub=hub, api=api, session=session, get=get)
@@ -225,7 +225,7 @@ def recover_pages_default(store, *, session, api, hub, get, operation: str) -> t
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != main:
         raise ValueError('Pages main changed during default recovery')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     active = tx.load(store)
     if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
         raise ValueError('journal changed during default recovery')
@@ -251,7 +251,7 @@ def repin_pages_default(store, *, session, api, hub, get, operation: str, expect
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != expected_revision:
         raise ValueError('Pages main differs from repin revision')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     parent = current.record['parent_pointer']['desired']
     before = defaults.observe_pages(parent, session=session)
     _actual(current, hub=hub, api=api, session=session, get=get)
@@ -261,7 +261,7 @@ def repin_pages_default(store, *, session, api, hub, get, operation: str, expect
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != expected_revision:
         raise ValueError('Pages main changed during default repin')
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     active = tx.load(store)
     if active is None or active.head_raw != current.head_raw or active.etag != current.etag:
         raise ValueError('journal changed during default repin')
@@ -289,7 +289,7 @@ def finish_rollback(store, *, session, api, hub, get, prepared_head=None) -> tx.
     if not isinstance(main, str) or not pages.SHA.fullmatch(main):
         raise ValueError('Pages main revision is unavailable')
     manifest = adoption.validate_generation(hub, parent)
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     configured, updated = space.variable(api)
     if configured != parent:
         raise ValueError('Space configured generation is not the parent')
@@ -306,7 +306,7 @@ def finish_rollback(store, *, session, api, hub, get, prepared_head=None) -> tx.
         raise ValueError('Space configuration changed during rollback acceptance')
     space.runtime(api, expected_sha=sha)
     defaults.observe_pages(parent, session=session)
-    pages.assert_idle(session)
+    pages.assert_idle(session, allow_data_neutral=True)
     response = session.get(f'{pages.BASE}/branches/main', timeout=20); response.raise_for_status()
     if response.json().get('commit', {}).get('sha') != main:
         raise ValueError('Pages main changed during rollback acceptance')

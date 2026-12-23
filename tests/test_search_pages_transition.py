@@ -336,6 +336,29 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertEqual(subject.tx.load(self.s).record['state'], 'verified')
         self.assertEqual(subject.tx.load(self.s).record['observed']['pages']['generation'], B)
 
+    def test_reconcile_accepts_live_candidate_after_unrelated_main_advance(self):
+        current = self.prepare_pages()
+        subject.tx.claim_write(self.s, current, site='pages', operation='apply', operation_id=OP)
+
+        def advanced_get(url, *, timeout, params=None):
+            response = Mock(links={})
+            if url.endswith('/branches/main'):
+                response.json.return_value = {'commit': {'sha': 'e' * 40}}
+            elif url.endswith('/actions/workflows/' + subject.deploy.WORKFLOW + '/runs'):
+                response.json.return_value = {'total_count': 0, 'workflow_runs': []}
+            else:
+                raise AssertionError(url)
+            return response
+
+        self.session.get.side_effect = advanced_get
+        with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 7, 'status': 'completed', 'conclusion': 'success'}):
+            result = subject.reconcile(self.s, session=self.session, api=self.api, hub=self.hub,
+                                       get=lambda *_: b'', operation_id=OP)
+        self.assertEqual(result['status'], 'candidate-loaded')
+        current = subject.tx.load(self.s)
+        self.assertIsNone(current.record['pending'])
+        self.assertEqual(current.record['observed']['pages']['generation'], B)
+
     def test_failed_run_changed_main_or_unknown_space_cannot_advance(self):
         self.prepare_pages()
         with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 7, 'status': 'completed', 'conclusion': 'failure'}), \

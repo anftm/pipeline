@@ -44,7 +44,9 @@ SUPERSESSION_WORKFLOW_BLOBS = frozenset({'a62e59ff2ac2272df619f93d6be7444d4dd717
                                        # Same two-job deploy topology; preparation also runs the Reader refresh checks.
                                        '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3',
                                        # Same two-job deploy topology; only pinned Node and pypdf patch versions changed.
-                                       '7156a0cdfc7fd6267c5e260251f29edc7f4b4897'})
+                                       '7156a0cdfc7fd6267c5e260251f29edc7f4b4897',
+                                       # Same deploy topology; normal pushes and Reader refreshes resolve and preserve the live Search generation.
+                                       '59b24e2eade3e8005c4ee34543049a5c0507dfaf'})
 
 
 def _pending(store, operation: str) -> tuple[tx.Current, dict]:
@@ -172,19 +174,19 @@ def reconcile(store, *, session, api, hub, get, operation_id: str) -> dict:
                 'run_id': run['id'], 'journal_advanced': False, 'external_writers_verified': False}
     if run['conclusion'] != 'success':
         raise ValueError('Pages deployment failed; inspect before recovery')
-    if _main(session) != pending['expected_revision']:
-        raise ValueError('Pages main changed before deployment acceptance')
-    deploy.assert_idle(session)
+    # The exact operation run already succeeded. Data publication depends on
+    # the live generation below, not on unrelated later Search code commits.
+    deploy.assert_idle(session, allow_data_neutral=True)
     if pending['operation'] == 'apply':
         _space_loaded(current, api=api, hub=hub, get=get)
     target = current.record['parent_pointer']['desired'] if pending['operation'] == 'rollback' else current.record['candidate']
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
     manifest = adoption.validate_generation(hub, target)
     actual = receipts.observe('pages', target, manifest, get=get)
-    if _main(session) != pending['expected_revision'] or store.read_pointer() != search_parent_bytes(current):
+    if store.read_pointer() != search_parent_bytes(current):
         raise ValueError('Pages or desired pointer changed during acceptance')
     defaults.observe_pages(current.record['parent_pointer']['desired'], session=session)
-    deploy.assert_idle(session)
+    deploy.assert_idle(session, allow_data_neutral=True)
     if pending['operation'] == 'apply':
         _space_loaded(current, api=api, hub=hub, get=get)
     result = tx.observe_site(store, current, site='pages', generation=target, receipt=actual)

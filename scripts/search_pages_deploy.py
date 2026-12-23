@@ -28,7 +28,12 @@ PREPARE_RECOVERY_WORKFLOW_BLOBS = frozenset({'cc069b7850abae7662c166b85c2b294cc5
                                               # Same two-job topology with the reviewed Reader refresh preparation.
                                               '3c9d21d5131d9d2e695369d272c3e0bedc8e2ed3',
                                               # Same topology; only pinned Node and pypdf patch versions changed.
-                                              '7156a0cdfc7fd6267c5e260251f29edc7f4b4897'})
+                                              '7156a0cdfc7fd6267c5e260251f29edc7f4b4897',
+                                              # Same topology; normal pushes and Reader refreshes resolve and preserve the live Search generation.
+                                              '59b24e2eade3e8005c4ee34543049a5c0507dfaf'})
+# Only this reviewed workflow blob makes normal push and Reader-refresh
+# Pages deployments data-neutral against the generation already live.
+DATA_NEUTRAL_WORKFLOW_BLOBS = frozenset({'59b24e2eade3e8005c4ee34543049a5c0507dfaf'})
 
 
 def _operation(value: str) -> str:
@@ -121,10 +126,50 @@ def _complete_runs(session, **filters) -> list:
     raise ValueError("Pages run list is incomplete")
 
 
-def assert_idle(session) -> None:
-    """Never dispatch into a Pages queue whose ordering can cancel pending work."""
+def _workflow_blob(session, revision: str) -> str:
+    response = session.get(f'{BASE}/contents/.github/workflows/static.yml',
+                           params={'ref': revision}, timeout=20)
+    response.raise_for_status()
+    metadata = response.json()
+    blob = metadata.get('sha') if isinstance(metadata, dict) else None
+    if (not isinstance(metadata, dict) or metadata.get('type') != 'file'
+            or not isinstance(blob, str) or not SHA.fullmatch(blob)):
+        raise ValueError('Pages workflow topology is not available for review')
+    return blob
+
+
+def _data_neutral_activity(session, run: dict) -> bool:
+    """Recognize only reviewed push/Reader deployments that preserve live data."""
+    if not isinstance(run, dict):
+        return False
+    path = run.get('path')
+    if (run.get('head_branch') != 'main' or not isinstance(path, str)
+            or path.split('@', 1)[0] != '.github/workflows/static.yml'):
+        return False
+    event, title, revision = run.get('event'), run.get('display_title'), run.get('head_sha')
+    if event == 'push':
+        pass
+    elif event == 'workflow_dispatch' and isinstance(title, str) and title.startswith('reader-refresh/'):
+        pass
+    else:
+        return False
+    if not isinstance(revision, str) or not SHA.fullmatch(revision):
+        return False
+    return _workflow_blob(session, revision) in DATA_NEUTRAL_WORKFLOW_BLOBS
+
+
+def assert_idle(session, *, allow_data_neutral: bool = False) -> None:
+    """Never dispatch into a Pages queue whose ordering can cancel pending work.
+
+    Finalization observations may proceed while a reviewed data-neutral push
+    or Reader-refresh Pages deployment is active; any transition, override,
+    unreviewed or unknown activity remains fail-closed.
+    """
     for state in ("in_progress", "queued", "waiting", "pending", "requested"):
-        if _complete_runs(session, status=state):
+        runs = _complete_runs(session, status=state)
+        if not runs:
+            continue
+        if not allow_data_neutral or any(not _data_neutral_activity(session, run) for run in runs):
             raise ValueError("Pages deployment is active, queued or incomplete to inspect")
 
 
