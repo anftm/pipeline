@@ -347,7 +347,8 @@ def _runtime():
     session = requests.Session(); session.headers.update({'Authorization': 'Bearer ' + token,
                                                            'Accept': 'application/vnd.github+json',
                                                            'User-Agent': 'pipeline-search-finalize/1.0'})
-    api = HfApi(token=os.environ.get('HF_TOKEN')); hub = HubBucketStore(); store = tx.S3TransitionStore()
+    api = HfApi(token=os.environ.get('HF_TOKEN')); hub = HubBucketStore()
+    store = tx.CachedTransitionStore(tx.S3TransitionStore())
     common = {'hub': hub, 'api': api, 'session': session, 'get': bounded_get}
     return hub, api, session, store, common
 
