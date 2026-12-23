@@ -25,24 +25,41 @@ jobs:
           - name: CCRD
             repo: vomebook/Search
             files: >-
-              ["static/app.js","static/index.html","static/style.css","static/sw.js",
+              ["package.json","package-lock.json",
+               "pyrightconfig.json","jsconfig.service-worker.json","jsconfig.audit.json",
+               "static/app.js","static/index.html","static/style.css","static/sw.js",
                "static/tts-client.js",
                "static/icons/icon-192.png","static/icons/icon-512.png",
                ".dockerignore",
                ".gitattributes",
                "data/index-release.json","data/raw-release.json",
-               "prepare_raw_snapshot.py","corpus_archive.py",
-               "tests/__init__.py","tests/test_search.py","app.py","build_fulltext_db.py","ocr_release.py",
-               "Dockerfile","start.sh","requirements.txt","requirements-test.txt"]
-            test: python3 -B -m unittest -v tests.test_search.FrontendContractTests
+               "prepare_raw_snapshot.py","corpus_archive.py","prepare_fulltext_index.py",
+               "app.py","build_fulltext_db.py","ocr_release.py",
+               "Dockerfile","start.sh","requirements.txt","requirements-test.txt",
+               "tests/__init__.py","tests/test_static_checks.py","tests/test_service_worker.cjs"]
+            test: npm run test:static
           - name: BHA
             repo: vomebook/bha-search
             files: >-
-              ["static/app.js","static/index.html","static/style.css","static/sw.js",
-               "static/tts-client.js",
-               "tests/test_frontend.py","app/config.py","app/main.py","Dockerfile",
-               "requirements.txt","requirements-test.txt"]
-            test: APP_ROOT="$PWD" python3 -B -m unittest -v tests.test_frontend
+              ["package.json","package-lock.json",
+               "pyrightconfig.json","jsconfig.service-worker.json","jsconfig.speech.json","jsconfig.audit.json",
+               "static/app.js","static/index.html","static/style.css","static/sw.js",
+               "static/tts-client.js","static/icons/icon-192.png","static/icons/icon-512.png",
+               ".dockerignore",".gitattributes","Dockerfile",
+               "scripts/start.sh","scripts/install-elasticsearch.sh","scripts/wait-for-es.sh",
+               "requirements.txt","requirements-test.txt",
+               "typings/pdfjs-cdn.d.ts","typings/brotli.pyi","typings/jieba.pyi",
+               "app/archive_acceptance.py","app/bootstrap_api.py","app/bucket_probe.py",
+               "app/bucket_snapshot.py","app/config.py","app/data_loader.py",
+               "app/doc_store.py","app/document_identity.py","app/facet_store.py",
+               "app/indexer.py","app/main.py","app/parse_api.py","app/parse_core.py",
+               "app/pipeline_dispatch.py","app/preview_api.py","app/proofread_api.py",
+               "app/proofread_core.py","app/reindex_api.py","app/runtime.py",
+               "app/search_api.py","app/search_logic.py","app/search_store.py",
+               "app/source_files.py","app/storage_lock.py",
+               "tests/test_service_worker.cjs","tests/test_speech_plan.cjs",
+               "tests/test_speech_response.cjs","tests/test_date_terms.cjs"]
+            test: npm run test:static
     steps:
       - name: Checkout pipeline
         uses: actions/checkout@v7
@@ -97,19 +114,11 @@ jobs:
               url = f"https://huggingface.co/spaces/{repo}/resolve/{revision}/{quote(name, safe='/')}?download=true"
               target.write_bytes(fetch(url))
           PY
-      - name: Materialize raw-snapshot sidebar fixture
-        if: matrix.name == 'CCRD'
-        working-directory: space
-        run: |
-          # Space now builds sidebar payloads from the pinned raw snapshot at runtime.
-          # FrontendContractTests only checks inline embedding, so provide the
-          # minimal payload files the runtime would otherwise materialize.
-          mkdir -p data/sidebar/sources
-          printf '%s\n' '{"sources":[{"slug":"CCRD"}]}' > data/sidebar/global.json
-          printf '%s\n' '{"source":"CCRD"}' > data/sidebar/sources/CCRD.json
       - name: Install test dependencies
         working-directory: space
-        run: python3 -m pip install -r requirements-test.txt
+        run: |
+          python3 -m pip install -r requirements-test.txt
+          npm ci --no-audit --no-fund
       - name: Check JavaScript syntax
         working-directory: space
         run: node --check static/app.js

@@ -231,6 +231,14 @@ class SourcesTests(unittest.TestCase):
                         field: 'shared/output', **({'profile': chapters.CHM_PROFILE} if ext == 'chm' else {})}
             index['files'].extend([entry(orphan), entry(mapped)])
             self.routes[mapped] = {'s': 2, 'm': mode, 'b': backlog.READER_BUCKET, 'p': 'shared/output'}
+            if family == 'media' and reader_assets.is_native_browser_media_extension(ext):
+                profile, media_mode, _output = reader_assets.bucket_conversion_contract('', '', ext)
+                index.setdefault('native_direct', []).append({
+                    'key': new, 'repo': OTHER, 'path': path, 'extension': ext,
+                    'mode': media_mode, 'profile': profile,
+                    'proof': 'native-browser-media-codec-v1',
+                    'source_revision': OLD, 'source_sha256': SHA_A, 'source_bytes': 100,
+                })
         self.write_source()
         details = {}
         summary, _ = backlog.inspect(hub=self.hub, api=self.api, fs=Mock(), client=Mock(),
@@ -520,16 +528,37 @@ class SourcesTests(unittest.TestCase):
         return key
 
     def test_boosted_subset_never_selects_browser_native_jpg_or_mp3(self):
-        for extension, budget in (('jpg', 256 * 1024**2), ('mp3', 512 * 1024**2)):
-            with self.subTest(extension=extension):
-                self.boost_source('regular', 0, extension, 'new', budget // 3, 2)
-                self.boost_source('regular', 1, extension, 'changed', budget // 3, 2)
-                self.boost_source('another-shard', 0, extension, 'new', 10, 6)
-                self.write_source()
-                self.output = self.root / f'{extension}.json'
-                with self.assertRaisesRegex(ValueError, 'no actionable sources'):
-                    self.prepare(extension, boost_limit=4)
-                self.assertFalse(self.output.exists())
+        budget = 256 * 1024**2
+        self.boost_source('regular', 0, 'jpg', 'new', budget // 3, 2)
+        self.boost_source('regular', 1, 'jpg', 'changed', budget // 3, 2)
+        self.boost_source('another-shard', 0, 'jpg', 'new', 10, 6)
+        self.write_source()
+        self.output = self.root / 'jpg.json'
+        with self.assertRaisesRegex(ValueError, 'no actionable sources'):
+            self.prepare('jpg', boost_limit=4)
+        self.assertFalse(self.output.exists())
+
+        # An unverified native media extension remains actionable; a codec
+        # proof with the exact source revision makes it direct and skipped.
+        budget = 512 * 1024**2
+        proofs = []
+        for prefix, number, size, shard in (('regular', 0, budget // 3, 2),
+                                            ('regular', 1, budget // 3, 2),
+                                            ('another-shard', 0, 10, 6)):
+            key = self.boost_source(prefix, number, 'mp3', 'new', size, shard)
+            repo, path = key.split('\0', 1)
+            proofs.append({
+                'key': key, 'repo': repo, 'path': path, 'extension': 'mp3',
+                'mode': 'audio', 'profile': reader_assets.NATIVE_MEDIA_PROFILE,
+                'proof': 'native-browser-media-codec-v1',
+                'source_revision': NEW, 'source_sha256': SHA_B, 'source_bytes': 100,
+            })
+        self.indexes['media/audio/index.json']['native_direct'] = proofs
+        self.write_source()
+        self.output = self.root / 'mp3.json'
+        with self.assertRaisesRegex(ValueError, 'no actionable sources'):
+            self.prepare('mp3', boost_limit=4)
+        self.assertFalse(self.output.exists())
 
     def test_boost_fails_closed_on_missing_or_mismatched_budget_metadata_without_legacy_fallback(self):
         self.boost_source('candidate', 0, 'jpg', 'new', 2 * 1024 * 1024 + 1, 3)

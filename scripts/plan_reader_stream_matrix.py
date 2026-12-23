@@ -15,7 +15,7 @@ from huggingface_hub import HfFileSystem
 try:
     from .reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
                                 bucket_conversion_contract, decode_search_payload,
-                                is_native_browser_media_extension, relative_path)
+                                valid_native_media_direct_checkpoint, relative_path)
     from .reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from .reader_bucket_store import retry_read
     from .pilot_media_stream import MEDIA_EXTENSIONS
@@ -23,7 +23,7 @@ try:
 except ImportError:
     from reader_assets import (AUDIO_OPUS_PROFILE, VIDEO_AV1_PROFILE,
                                bucket_conversion_contract, decode_search_payload,
-                               is_native_browser_media_extension, relative_path)
+                               valid_native_media_direct_checkpoint, relative_path)
     from reader_stream_index import merge_shards, reusable_entry, shard_for, unchanged_sources, validate_index
     from reader_bucket_store import retry_read
     from pilot_media_stream import MEDIA_EXTENSIONS
@@ -97,9 +97,9 @@ def _media_selection(record, ext, repo, rel, media_extension, wanted):
         return False, None
     contract = bucket_conversion_contract(repo, rel, ext, int(record.get("Size") or 0))
     media_kind = contract[1] if contract else ("swf" if ext == "swf" else "")
-    if is_native_browser_media_extension(ext):
-        return False, media_kind
     # Media worker names are audio/video/swf, while source extensions vary.
+    # Browser-native extensions still need codec proof (or transcoding) before
+    # they can be treated as direct; only the converter can establish that.
     return media_kind in wanted, media_kind
 
 
@@ -173,6 +173,11 @@ def completed_entries(index: dict, retry_failures: bool = False,
     for field in fields:
         for entry in index.get(field, []):
             _add_completed_entry(completed, entry, field, profile)
+    for entry in index.get("native_direct", []):
+        if not valid_native_media_direct_checkpoint(entry):
+            raise ValueError("invalid native direct media checkpoint")
+        if profile is None or entry.get("profile") == profile:
+            completed[entry["key"]] = entry.get("source_revision")
     if retry_failures:
         for failure in index.get('failures', []):
             if profile is None or failure.get('profile') in (None, profile):
@@ -415,8 +420,9 @@ def _stream_indexes(fs, a, root, extension, candidates):
     source_extensions = {extension}
     if a.kind == "media":
         source_extensions = {str(x["key"].rsplit(".", 1)[-1]).lower() for x in candidates}
+    merge_kind = "media-stream-index" if a.kind == "media" else "stream-index"
     combined = merge_shards(canonical, [(number, index) for number, index in enumerate(indexes) if index],
-                            "stream-index", source_extensions, a.shard_count)
+                            merge_kind, source_extensions, a.shard_count)
     return indexes, combined
 
 

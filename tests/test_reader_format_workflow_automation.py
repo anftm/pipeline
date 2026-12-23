@@ -706,16 +706,13 @@ class MediaExtensionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source, revisions = self.fixture(Path(directory))
             revision_map = json.loads(revisions.read_text())
-            client_native = {item for item in media.MEDIA_EXTENSIONS
-                             if reader_assets.is_native_browser_media_extension(item)}
             for extension in sorted(media.MEDIA_EXTENSIONS):
                 planned = planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'}, extension)
                 selected = []
                 for kind in ('audio', 'video', 'swf'):
                     selected.extend(media.select_records(source, revision_map, kind, extension))
-                if extension in client_native:
-                    self.assertEqual((planned, selected), ([], []), extension)
-                    continue
+                # Browser-native extensions still need the converter to verify
+                # codec compatibility or transcode unsupported containers.
                 self.assertEqual(len(planned), 1, extension)
                 self.assertEqual([item['extension'] for item in selected], [extension])
                 self.assertEqual(planned[0]['key'], f"{selected[0]['repo']}\0{selected[0]['path']}")
@@ -723,7 +720,7 @@ class MediaExtensionTests(unittest.TestCase):
             self.assertEqual(planner.selected_records(source, revision_map, 'media', {'video'}, 'mp3'), [])
             self.assertGreater(len(media.select_records(source, revision_map, 'audio')), 1)
             self.assertEqual(len(planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'})),
-                             len(media.MEDIA_EXTENSIONS - client_native))
+                             len(media.MEDIA_EXTENSIONS))
 
     def test_unknown_extensions_fail_cli_and_selection_before_io(self):
         for extension in ('unknown', 'audio', 'MP3', '.mp3', 'mp3,wav'):

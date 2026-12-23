@@ -896,8 +896,8 @@ def _load_old_state(baseline):
     return old_state,0
 
 
-def _published_generation_revisions(generation):
-    """Read source revisions pinned by one immutable published Search generation."""
+def _published_generation(generation):
+    """Read the exact corpus and revisions of one immutable published generation."""
     if not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{64}', generation):
         raise ValueError('invalid published search generation')
     try:
@@ -906,13 +906,45 @@ def _published_generation_revisions(generation):
         if error.name != 'scripts':
             raise
         import reader_format_backlog as backlog
-    store = backlog.HubBucketStore()
-    manifest_raw = store.read_bytes(backlog.SEARCH_BUCKET, f'generations/{generation}/manifest.json')
-    manifest = backlog._search_manifest(manifest_raw, generation)
-    revisions = manifest.get('source_revisions')
+    _manifest_raw, corpus, revisions = backlog.capture_generation(
+        backlog.HubBucketStore(), generation)
     if not valid_revisions(revisions, REPOS):
         raise ValueError('published search generation source revisions are invalid')
-    return dict(revisions)
+    return corpus, dict(revisions)
+
+
+def _decode_generation_records(corpus):
+    if isinstance(corpus, list):
+        return corpus
+    if not isinstance(corpus, dict):
+        raise ValueError('invalid published search corpus')
+    repos, folders = corpus.get('rp', []), corpus.get('fd', [])
+    records = []
+    for item in corpus.get('rc', []):
+        if not isinstance(item, list) or len(item) < 6:
+            raise ValueError('invalid published search corpus record')
+        repo = repos[item[0]] if isinstance(item[0], int) and 0 <= item[0] < len(repos) else ''
+        folder = folders[item[3]] if isinstance(item[3], int) and 0 <= item[3] < len(folders) else []
+        record = {'Repo': repo, 'File': item[1], 'Extension': item[2],
+                  'Folder': folder, 'Size': item[4], 'HasTxt': bool(item[5])}
+        if len(item) > 6 and isinstance(item[6], str) and item[6]:
+            record['Storage'] = item[6]
+        records.append(record)
+    return records
+
+
+def _write_generation_outputs(corpus, revisions):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    json_text = json.dumps(corpus, ensure_ascii=False, separators=(',', ':'))
+    OUTPUT_FILE.write_text(json_text, encoding='utf-8')
+    OUTPUT_FILE.with_suffix('.json.gz').write_bytes(
+        gzip.compress(json_text.encode('utf-8'), compresslevel=9, mtime=0))
+    folder_meta = build_folder_tree(_decode_generation_records(corpus))
+    write_json_gz(FOLDER_TREE_FILE, encode_folder_tree(folder_meta['tree']))
+    write_json_gz(FOLDER_BROWSER_FILE, encode_folder_browser(folder_meta['browser']))
+    _write_unchanged_state(revisions)
+    print(f'💾 已写入 {OUTPUT_FILE} ({len(json_text.encode("utf-8")) / 1024 / 1024:.1f} MB)')
+    print('💾 使用已发布 Search generation 的精确语料，未重新下载来源目录')
 
 
 def _check_repository_states(old_state,token):
@@ -1054,12 +1086,15 @@ def main():
     pinned_generation=os.environ.get("SEARCH_GENERATION","").strip()
     catalogs_value=os.environ.get("SOURCE_CATALOGS_DIR","").strip()
     catalog_dir=Path(catalogs_value) if catalogs_value else None
+    generation_corpus=None
     try:
         verified_revisions=_load_verified_revisions(verified_file)
         if pinned_generation:
-            pinned_revisions=_published_generation_revisions(pinned_generation)
+            generation_corpus,pinned_revisions=_published_generation(pinned_generation)
             if verified_revisions is not None and verified_revisions != pinned_revisions:
                 raise ValueError("published generation differs from verified directory revisions")
+            if catalog_dir is not None:
+                raise ValueError("published generation cannot be combined with source catalogue snapshots")
             verified_revisions=pinned_revisions
         if catalog_dir is not None:
             if verified_revisions is None:
@@ -1074,6 +1109,12 @@ def main():
         print(f"❌ 无法读取已验证的目录版本: {error}")
         write_action_output("data_changed","false")
         return 1
+
+    if generation_corpus is not None:
+        write_action_output("data_changed","true")
+        _write_generation_outputs(generation_corpus, verified_revisions)
+        print("\n✅ fetch_and_parse 完成（已发布 generation 语料）！")
+        return 0
 
     print("=" * 60)
     print("📂 VoiceOfML Search Pipeline — fetch_and_parse")
