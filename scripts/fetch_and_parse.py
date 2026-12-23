@@ -55,16 +55,6 @@ FOLDER_BROWSER_FILE = OUTPUT_DIR / "folder_browser.json"
 API_DATASETS = "https://huggingface.co/api/datasets"
 RAW_BASE = "https://huggingface.co/datasets"
 
-RECORD_KEY_MAP = {
-    "Repo": "r",
-    "File": "f",
-    "Extension": "e",
-    "Folder": "d",
-    "Size": "s",
-    "HasTxt": "t",
-    "Storage": "p",
-}
-
 TREE_KEY_MAP = {
     "name": "n",
     "count": "c",
@@ -185,21 +175,6 @@ def build_relative_path(record: dict) -> str:
     full_name = f"{filename}.{extension}" if extension else filename
     folders = record.get("Folder", []) or []
     return posixpath.join(*folders, full_name) if folders else full_name
-
-
-def encode_record(record: dict) -> dict:
-    encoded = {
-        RECORD_KEY_MAP["Repo"]: record.get("Repo", ""),
-        RECORD_KEY_MAP["File"]: record.get("File", ""),
-        RECORD_KEY_MAP["Extension"]: record.get("Extension", ""),
-        RECORD_KEY_MAP["Folder"]: record.get("Folder", []) or [],
-        RECORD_KEY_MAP["Size"]: record.get("Size", ""),
-        RECORD_KEY_MAP["HasTxt"]: record.get("HasTxt", False),
-    }
-    storage = record.get("Storage")
-    if isinstance(storage, str) and storage:
-        encoded[RECORD_KEY_MAP["Storage"]] = storage
-    return encoded
 
 
 def encode_search_payload(records: list[dict]) -> dict:

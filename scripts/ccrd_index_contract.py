@@ -94,19 +94,3 @@ def require_legacy_space_unchanged(client, token: str, revision: str) -> None:
     """Recheck the authenticated head before emitting a legacy rebuild signal."""
     if _authenticated_space_head(client, token) != revision:
         raise RuntimeError('CCRD Space main changed during legacy check; refusing to report a result')
-
-
-def require_legacy_manifest(manifest: dict | None) -> None:
-    if manifest is None:
-        return
-    databases = manifest.get('databases')
-    if (manifest.get('format') == 2
-            or isinstance(databases, dict) and set(databases) - LEGACY_SOURCES):
-        raise ValueError('legacy CCRD publisher cannot replace a four-source/additive generation; use coordinated publication')
-
-
-def require_legacy_metadata(payload: dict) -> None:
-    record_sources = {record.get('source') for record in payload.get('records', [])}
-    public_sources = {source.get('slug') for source in payload.get('sources', [])}
-    if (record_sources | public_sources) - LEGACY_SOURCES:
-        raise ValueError('legacy CW migration cannot rewrite additive newspaper metadata; use coordinated publication')

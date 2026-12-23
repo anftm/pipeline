@@ -1,33 +1,11 @@
 #!/usr/bin/env python3
-"""
-将 output/search_data.json 推送到 HF Space VoiceOfML/Search。
+"""Shared compact search payload, index and first-screen payload adapters for Space staging."""
 
-流程:
-  1. 读取本地 output/search_data.json
-  2. git clone VoiceOfML/Search（使用 HF_TOKEN 认证）
-  3. 清除已退役的旧 OCR 文本标记，保留紧凑索引字段兼容
-  4. 将 search_data.json 复制到 data/ 目录
-  5. git commit & push（仅当有变化时）
-  6. 清理临时目录
-
-用法:
-  python scripts/sync_to_space.py
-  需要环境变量: HF_TOKEN
-"""
-
-import base64
 import json
 import hashlib
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import re
+import shutil
+import urllib.parse
 from pathlib import Path
 from collections import defaultdict
 import jieba
@@ -36,58 +14,46 @@ import jieba
 # 配置
 # ═══════════════════════════════════════════════════════════
 
-SOURCE_JSON = Path("output/search_data.json")
-FOLDER_TREE_JSON = Path("output/folder_tree.json")
-FOLDER_BROWSER_JSON = Path("output/folder_browser.json")
-SPACE_REPO = "VoiceOfML/Search"
 SEARCH_DATA_VERSION = 2
-SEARCH_OUTPUT_PATHS = ("data/search_data.json.gz", "data/folder_tree.json.gz",
-                       "data/folder_browser.json.gz", "data/search_words.bin.gz",
-                       "data/search_ngrams_2.bin.gz", "data/search_ngrams_3.bin.gz",
-                       "data/initial", "data/sidebar")
 INITIAL_PAGE_SIZE = 100
 NGRAM_MAGIC = b"VNG3"
 WORD_INDEX_MAGIC = b"VWI2"
 WORD_INDEX_TOKENIZER = "jieba-0.42.1-cjk-char-v1"
 
 
-def _indexed_value(values, index, default):
-    if isinstance(index, int) and 0 <= index < len(values):
-        return values[index]
-    return default
-
-
 def _decode_search_record(item, repos, folders):
-    if not isinstance(item, list) or len(item) < 6:
-        return None
-    repo = _indexed_value(repos, item[0], "")
-    folder = _indexed_value(folders, item[3], [])
+    if not isinstance(item, list) or len(item) not in (6, 7):
+        raise ValueError("invalid compact search record")
+    if (type(item[0]) is not int or not 0 <= item[0] < len(repos)
+            or not isinstance(item[1], str) or not isinstance(item[2], str)
+            or type(item[3]) is not int or not 0 <= item[3] < len(folders)
+            or type(item[5]) is not int or item[5] not in (0, 1)):
+        raise ValueError("invalid compact search record")
+    if len(item) == 7 and (not isinstance(item[6], str) or not item[6]):
+        raise ValueError("invalid compact search record storage path")
     record = {
-        "Repo": repo,
+        "Repo": repos[item[0]],
         "File": item[1],
         "Extension": item[2],
-        "Folder": folder,
+        "Folder": folders[item[3]],
         "Size": item[4],
         "HasTxt": bool(item[5]),
     }
-    if len(item) > 6 and isinstance(item[6], str) and item[6]:
+    if len(item) == 7:
         record["Storage"] = item[6]
     return record
 
 
 def decode_search_payload(data):
-    if isinstance(data, list):
-        return data
-    if not isinstance(data, dict):
-        return []
-    repos = data.get("rp", []) or []
-    folders = data.get("fd", []) or []
-    records = []
-    for item in data.get("rc", []) or []:
-        record = _decode_search_record(item, repos, folders)
-        if record is not None:
-            records.append(record)
-    return records
+    if (not isinstance(data, dict) or data.get("v") != SEARCH_DATA_VERSION
+            or not isinstance(data.get("rp"), list) or not isinstance(data.get("fd"), list)
+            or not isinstance(data.get("rc"), list)
+            or not all(isinstance(repo, str) for repo in data["rp"])
+            or not all(isinstance(folder, list) and all(isinstance(part, str) for part in folder)
+                       for folder in data["fd"])):
+        raise ValueError("expected a v2 compact search corpus")
+    repos, folders = data["rp"], data["fd"]
+    return [_decode_search_record(item, repos, folders) for item in data["rc"]]
 
 
 def encode_search_payload(records: list[dict]) -> dict:
@@ -294,13 +260,11 @@ def write_initial_payloads(data_dir: Path, records: list[dict]) -> list[str]:
 
 def normalize_browser_entry(entry: dict | None, repo: str, path: str = "") -> dict:
     entry = entry or {}
-    folders = entry.get("folders") or entry.get("d") or []
-    files = entry.get("files") or entry.get("f") or []
     return {
         "repo": repo,
         "path": path,
-        "folders": folders,
-        "files": files,
+        "folders": entry.get("d") or [],
+        "files": entry.get("f") or [],
     }
 
 
@@ -337,63 +301,6 @@ def write_sidebar_payloads(data_dir: Path, records: list[dict], browser_data: di
     return urls
 
 
-# ═══════════════════════════════════════════════════════════
-# 工具函数
-# ═══════════════════════════════════════════════════════════
-
-def run(cmd: list[str], cwd: str = None, env: dict = None) -> tuple[int, str, str]:
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
-    proc = subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, env=merged_env,
-    )
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-
-
-def git_auth_env(host: str, username: str, token: str) -> dict[str, str]:
-    credentials = base64.b64encode(f"{username}:{token}".encode()).decode()
-    return {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credentials}",
-    }
-
-
-def push_with_retry(cwd: str, auth_env: dict[str, str]) -> bool:
-    for attempt in range(2):
-        ret, _out, err = run(["git", "push"], cwd=cwd, env=auth_env)
-        if ret == 0:
-            print("   ✅ 推送成功")
-            return True
-        print(f"   ⚠ 推送失败 (第{attempt + 1}次): {err[:200]}")
-        if attempt == 0:
-            ret, _out, err = run(["git", "pull", "--rebase"], cwd=cwd, env=auth_env)
-            if ret != 0:
-                print(f"   ❌ 远端更新无法安全合并，停止推送: {err[:200]}")
-                return False
-            time.sleep(2)
-    return False
-
-
-def clone_space_repo(clone_url: str, target_dir: str, auth_env: dict) -> tuple[int, str, str]:
-    env = {"GIT_LFS_SKIP_SMUDGE": "1", **auth_env}
-    last = (1, "", "")
-    for attempt in range(4):
-        ret, out, err = run(["git", "clone", "--depth", "1", clone_url, target_dir], env=env)
-        if ret == 0:
-            return ret, out, err
-        last = (ret, out, err)
-        text = (out + "\n" + err).lower()
-        if "429" in text or "rate limit" in text or "too many requests" in text:
-            wait = 2 ** attempt
-            print(f"   ⚠ HF 限流，等待 {wait}s 后重试克隆...")
-            shutil.rmtree(target_dir, ignore_errors=True)
-            time.sleep(wait)
-            continue
-        return ret, out, err
-    return last
-
 
 def clear_legacy_ocr_flags(records: list[dict], browser_data: dict) -> None:
     """Keep the v2 schema but never republish retired Space-txt OCR links."""
@@ -403,207 +310,3 @@ def clear_legacy_ocr_flags(records: list[dict], browser_data: dict) -> None:
         for entry in repo.values():
             for item in entry.get("f", []) or []:
                 item["t"] = False
-
-
-def create_space_if_missing(token: str, username: str) -> bool:
-    create_url = "https://huggingface.co/api/repos/create"
-    payload = json.dumps({
-        "name": "Search",
-        "type": "space",
-        "sdk": "docker",
-        "private": False,
-        "namespace": username,
-    }).encode("utf-8")
-    req = urllib.request.Request(create_url, data=payload, method="POST")
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "VoiceOfML-Search-Pipeline/1.0")
-    for attempt in range(4):
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                print(f"   ✅ Space 创建成功 (HTTP {resp.status})")
-                return True
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8")
-            except Exception:
-                pass
-            if "already exists" in body.lower() or e.code == 409:
-                print("   ⚠ Space 已存在，继续...")
-                return True
-            if e.code == 429:
-                wait = 2 ** attempt
-                print(f"   ⚠ 创建 Space 被限流，等待 {wait}s 后重试...")
-                time.sleep(wait)
-                continue
-            print(f"   ❌ 创建 Space 失败: HTTP {e.code} {body}")
-            return False
-        except Exception as e:
-            print(f"   ❌ 创建 Space 异常: {e}")
-            return False
-    return False
-
-
-# ═══════════════════════════════════════════════════════════
-# 主流程
-# ═══════════════════════════════════════════════════════════
-
-def _require_inputs() -> tuple[str, str]:
-    token = os.environ.get("HF_TOKEN", "")
-    username = os.environ.get("HF_USERNAME", "VoiceOfML")
-
-    if not token:
-        print("❌ 缺少 HF_TOKEN 环境变量")
-        sys.exit(1)
-
-    if not SOURCE_JSON.exists():
-        print(f"❌ 源文件不存在: {SOURCE_JSON}")
-        sys.exit(1)
-    if not FOLDER_TREE_JSON.exists() or not FOLDER_BROWSER_JSON.exists():
-        print("❌ 目录元数据不存在，请先运行 fetch_and_parse.py")
-        sys.exit(1)
-    return token, username
-
-
-def _clone_space_repository(clone_url: str, tmpdir: str, auth_env: dict, token: str, username: str) -> None:
-    ret, out, err = clone_space_repo(clone_url, tmpdir, auth_env)
-
-    if ret != 0:
-        print(f"   ⚠ 克隆失败: {err[:200]}")
-        combined = (out + "\n" + err).lower()
-        if "429" in combined or "rate limit" in combined or "too many requests" in combined:
-            print("   ❌ Hugging Face 当前限流，稍后重试同步")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-        if "404" not in combined and "not found" not in combined and "repository not found" not in combined:
-            print("   ❌ 克隆失败且不像仓库不存在，停止自动创建")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-
-        print("   尝试创建 Space（仓库不存在）...")
-        ok = create_space_if_missing(token, username)
-        if not ok:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-
-        time.sleep(2)
-        ret, out, err = clone_space_repo(clone_url, tmpdir, auth_env)
-        if ret != 0:
-            print(f"   ❌ 重试克隆仍然失败: {err[:200]}")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-
-
-def _write_space_outputs(tmpdir: str, records: list[dict]) -> bool:
-    browser_data = json.loads(FOLDER_BROWSER_JSON.read_text(encoding="utf-8"))
-    clear_legacy_ocr_flags(records, browser_data)
-
-    data_dir = Path(tmpdir) / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    json_text = json.dumps(encode_search_payload(records), ensure_ascii=False, separators=(",", ":"))
-
-    # 生成压缩版（推送到 Space）
-    import gzip
-    dest_gz = data_dir / "search_data.json.gz"
-    dest_gz.write_bytes(gzip.compress(json_text.encode("utf-8"), compresslevel=9, mtime=0))
-    (data_dir / "folder_tree.json.gz").write_bytes(FOLDER_TREE_JSON.with_suffix(".json.gz").read_bytes())
-    browser_text = json.dumps(browser_data, ensure_ascii=False, separators=(",", ":"))
-    (data_dir / "folder_browser.json.gz").write_bytes(gzip.compress(browser_text.encode("utf-8"), compresslevel=9, mtime=0))
-    fields = search_fields(records)
-    digest = search_fields_digest(fields)
-    write_word_index(data_dir / "search_words.bin.gz", records, digest)
-    write_ngram_index(data_dir / "search_ngrams_2.bin.gz", fields, digest, 2)
-    write_ngram_index(data_dir / "search_ngrams_3.bin.gz", fields, digest, 3)
-    initial_urls = write_initial_payloads(data_dir, records)
-    sidebar_urls = write_sidebar_payloads(data_dir, records, browser_data)
-
-    file_size_mb = len(json_text.encode("utf-8")) / 1024 / 1024
-    gz_size_mb = dest_gz.stat().st_size / 1024 / 1024
-    print(f"\n💾 已写入:")
-    print(f"   {dest_gz} ({gz_size_mb:.1f} MB)")
-    print(f"   words: {((data_dir / 'search_words.bin.gz').stat().st_size / 1024 / 1024):.1f} MB")
-    print(f"   ngrams: 2={((data_dir / 'search_ngrams_2.bin.gz').stat().st_size / 1024 / 1024):.1f} MB, 3={((data_dir / 'search_ngrams_3.bin.gz').stat().st_size / 1024 / 1024):.1f} MB")
-    print(f"   initial: {len(initial_urls)} 个首屏文件")
-    print(f"   sidebar: {len(sidebar_urls)} 个侧栏首屏文件")
-    missing = [path for path in SEARCH_OUTPUT_PATHS if not (Path(tmpdir) / path).exists()]
-    if missing:
-        print("   ❌ 搜索输出不完整，停止发布: " + ", ".join(missing))
-        return False
-    return True
-
-
-def _commit_and_push(tmpdir: str, auth_env: dict) -> bool:
-    run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], cwd=tmpdir)
-    run(["git", "config", "user.name", "github-actions[bot]"], cwd=tmpdir)
-    ret, out, err = run(["git", "add", "-A", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
-    if ret != 0:
-        print(f"   ❌ git add 失败: {err}")
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return False
-
-    ret, out, err = run(["git", "status", "--porcelain", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
-    if ret != 0:
-        print(f"   ❌ git status 失败: {err}")
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return False
-    if not out:
-        print("   ⚠ 文件无变化，跳过提交")
-    else:
-        ret, out, err = run(
-            ["git", "commit", "--only", "-m", "chore: update search data [skip ci]",
-             "--", *SEARCH_OUTPUT_PATHS],
-            cwd=tmpdir,
-        )
-        if ret != 0:
-            print(f"   ❌ git commit 失败: {err}")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            return False
-
-        if not push_with_retry(tmpdir, auth_env):
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            print("   ❌ 推送失败，未发布生成数据")
-            return False
-    return True
-
-
-def main():
-    token, username = _require_inputs()
-
-    print("=" * 60)
-    print("📤 VoiceOfML Search Pipeline — sync_to_space")
-    print("=" * 60)
-
-    # ── 1. 读取本地 search_data.json ───────────────────
-    print(f"\n📖 读取 {SOURCE_JSON} ...")
-    records = decode_search_payload(json.loads(SOURCE_JSON.read_text(encoding="utf-8")))
-    print(f"   共 {len(records)} 条记录")
-
-    # ── 2. 克隆 Space 仓库 ─────────────────────────────
-    print(f"\n📥 克隆 Space 仓库: {SPACE_REPO} ...")
-    tmpdir = tempfile.mkdtemp(prefix="hf_space_sync_")
-    clone_url = f"https://huggingface.co/spaces/{SPACE_REPO}"
-    auth_env = git_auth_env("huggingface.co", username, token)
-    _clone_space_repository(clone_url, tmpdir, auth_env, token, username)
-    print("   ✅ 克隆成功")
-
-    # ── 3. 退役旧 Space-txt OCR 标记，保留 v2 字段布局 ──
-    # ── 4. 写入并压缩 data/search_data.json ────────────
-    if not _write_space_outputs(tmpdir, records):
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
-    # ── 5. Git commit & push ───────────────────────────
-    print(f"\n📤 提交并推送...")
-    if not _commit_and_push(tmpdir, auth_env):
-        return 1
-
-    # ── 6. 清理临时目录 ────────────────────────────────
-    shutil.rmtree(tmpdir, ignore_errors=True)
-    print(f"\n🧹 已清理临时目录")
-    print("\n✅ sync_to_space 完成！")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -67,7 +67,7 @@ MAX_INDEX_MEMBER = 4 * 1024**3
 MAX_NEWSPAPER_DATABASE = 12 * 1024**3
 
 # Four-source producer fields, including legacy provenance copied by
-# prepare_ccrd_newspaper_generation.prepare. No unknown field is assumed inert.
+# historical newspaper generation planner. No unknown field is assumed inert.
 INDEX_REQUIRED = {'format', 'kind', 'generation', 'tokenizer_version', 'base_metadata_sha256',
                   'databases', 'metadata', 'archives', 'source_overrides'}
 INDEX_OPTIONAL = {'previous_base_metadata_sha256', 'previous_index_manifest_sha256',

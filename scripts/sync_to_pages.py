@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
-"""
-将 search_data.json.gz 推送到 GitHub Pages 仓库（仅数据文件，不含前端代码）。
+"""Shared compact search payload and first-screen payload adapters for Pages staging."""
 
-用法:
-  python scripts/sync_to_pages.py
-  需要环境变量: PAGES_TOKEN, PAGES_REPO (如 anftm/search)
-"""
-
-import base64
 import json
-import os
 import shutil
-import subprocess
-import sys
-import tempfile
-import time
-import re
 import urllib.parse
 from pathlib import Path
 
@@ -23,52 +10,44 @@ from pathlib import Path
 # 配置
 # ═══════════════════════════════════════════════════════════
 
-SOURCE_JSON = Path("output/search_data.json")
-FOLDER_TREE_JSON = Path("output/folder_tree.json")
-FOLDER_BROWSER_JSON = Path("output/folder_browser.json")
 SEARCH_DATA_VERSION = 2
-SEARCH_OUTPUT_PATHS = ("data/search_data.json.gz", "data/folder_tree.json.gz",
-                       "data/folder_browser.json.gz", "data/initial", "data/sidebar")
 INITIAL_PAGE_SIZE = 100
 
 
-def _pick_indexed(items, index, default):
-    if isinstance(index, int) and 0 <= index < len(items):
-        return items[index]
-    return default
-
 
 def _decode_search_record(item, repos, folders):
-    if not isinstance(item, list) or len(item) < 6:
-        return None
-    repo = _pick_indexed(repos, item[0], "")
-    folder = _pick_indexed(folders, item[3], [])
+    if not isinstance(item, list) or len(item) not in (6, 7):
+        raise ValueError("invalid compact search record")
+    if (type(item[0]) is not int or not 0 <= item[0] < len(repos)
+            or not isinstance(item[1], str) or not isinstance(item[2], str)
+            or type(item[3]) is not int or not 0 <= item[3] < len(folders)
+            or type(item[5]) is not int or item[5] not in (0, 1)):
+        raise ValueError("invalid compact search record")
+    if len(item) == 7 and (not isinstance(item[6], str) or not item[6]):
+        raise ValueError("invalid compact search record storage path")
     record = {
-        "Repo": repo,
+        "Repo": repos[item[0]],
         "File": item[1],
         "Extension": item[2],
-        "Folder": folder,
+        "Folder": folders[item[3]],
         "Size": item[4],
         "HasTxt": bool(item[5]),
     }
-    if len(item) > 6 and isinstance(item[6], str) and item[6]:
+    if len(item) == 7:
         record["Storage"] = item[6]
     return record
 
 
 def decode_search_payload(data):
-    if isinstance(data, list):
-        return data
-    if not isinstance(data, dict):
-        return []
-    repos = data.get("rp", []) or []
-    folders = data.get("fd", []) or []
-    records = []
-    for item in data.get("rc", []) or []:
-        record = _decode_search_record(item, repos, folders)
-        if record is not None:
-            records.append(record)
-    return records
+    if (not isinstance(data, dict) or data.get("v") != SEARCH_DATA_VERSION
+            or not isinstance(data.get("rp"), list) or not isinstance(data.get("fd"), list)
+            or not isinstance(data.get("rc"), list)
+            or not all(isinstance(repo, str) for repo in data["rp"])
+            or not all(isinstance(folder, list) and all(isinstance(part, str) for part in folder)
+                       for folder in data["fd"])):
+        raise ValueError("expected a v2 compact search corpus")
+    repos, folders = data["rp"], data["fd"]
+    return [_decode_search_record(item, repos, folders) for item in data["rc"]]
 
 
 def encode_search_payload(records: list[dict]) -> dict:
@@ -173,13 +152,11 @@ def write_initial_payloads(data_dir: Path, records: list[dict]) -> list[str]:
 
 def normalize_browser_entry(entry: dict | None, repo: str, path: str = "") -> dict:
     entry = entry or {}
-    folders = entry.get("folders") or entry.get("d") or []
-    files = entry.get("files") or entry.get("f") or []
     return {
         "repo": repo,
         "path": path,
-        "folders": folders,
-        "files": files,
+        "folders": entry.get("d") or [],
+        "files": entry.get("f") or [],
     }
 
 
@@ -225,191 +202,3 @@ def clear_legacy_ocr_flags(records: list[dict], browser_data: dict) -> None:
         for entry in repo.values():
             for item in entry.get("f", []) or []:
                 item["t"] = False
-
-
-def run(cmd: list[str], cwd: str = None, env: dict = None) -> tuple[int, str, str]:
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=merged_env)
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-
-
-def git_auth_env(host: str, username: str, token: str) -> dict[str, str]:
-    credentials = base64.b64encode(f"{username}:{token}".encode()).decode()
-    return {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credentials}",
-    }
-
-
-def push_with_retry(cwd: str, auth_env: dict[str, str]) -> bool:
-    for attempt in range(2):
-        ret, _out, err = run(["git", "push"], cwd=cwd, env=auth_env)
-        if ret == 0:
-            print("   ✅ 推送成功")
-            return True
-        print(f"   ⚠ 推送失败 (第{attempt + 1}次): {err[:200]}")
-        if attempt == 0:
-            ret, _out, err = run(["git", "pull", "--rebase"], cwd=cwd, env=auth_env)
-            if ret != 0:
-                print(f"   ❌ 远端更新无法安全合并，停止推送: {err[:200]}")
-                return False
-            time.sleep(2)
-    return False
-
-
-def _validate_inputs(token, pages_repo):
-    if not token:
-        print("❌ 缺少 GITHUB_TOKEN")
-        sys.exit(1)
-    if not pages_repo:
-        print("❌ 缺少 PAGES_REPO（如 anftm/search）")
-        sys.exit(1)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", pages_repo):
-        print("❌ PAGES_REPO 必须使用 owner/name 格式")
-        sys.exit(1)
-
-    if not SOURCE_JSON.exists():
-        print(f"❌ 源文件不存在: {SOURCE_JSON}")
-        sys.exit(1)
-    if not FOLDER_TREE_JSON.exists() or not FOLDER_BROWSER_JSON.exists():
-        print("❌ 目录元数据不存在，请先运行 fetch_and_parse.py")
-        sys.exit(1)
-
-
-def _ensure_repository_exists(pages_repo, token, tmpdir):
-    import urllib.request
-    import urllib.error
-    create_url = f"https://api.github.com/repos/{pages_repo}"
-    req = urllib.request.Request(create_url)
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("User-Agent", "VoiceOfML-Pipeline/1.0")
-    req.add_header("Accept", "application/vnd.github+json")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"   仓库已存在，重试克隆...")
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            print(f"   仓库不存在，请先在 GitHub 创建 {pages_repo}")
-            print(f"   并启用 GitHub Pages（Settings → Pages → Source: Deploy from a branch）")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-
-
-def _clone_pages_repo(pages_repo, token, auth_env, tmpdir):
-    clone_url = f"https://github.com/{pages_repo}.git"
-    ret, out, err = run(["git", "clone", "--depth", "1", clone_url, tmpdir], env=auth_env)
-    if ret != 0:
-        print(f"   ⚠ 克隆失败: {err[:200]}")
-        _ensure_repository_exists(pages_repo, token, tmpdir)
-        time.sleep(2)
-        ret, out, err = run(["git", "clone", clone_url, tmpdir], env=auth_env)
-        if ret != 0:
-            print(f"   ❌ 重试克隆失败: {err[:200]}")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            sys.exit(1)
-    print("   ✅ 克隆成功")
-
-
-def _publish_pages_data(tmpdir, auth_env):
-    print(f"\n📤 提交并推送...")
-
-    run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], cwd=tmpdir)
-    run(["git", "config", "user.name", "github-actions[bot]"], cwd=tmpdir)
-
-    ret, out, err = run(["git", "add", "-A", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
-    if ret != 0:
-        print(f"   ❌ git add 失败: {err}")
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
-    ret, out, err = run(["git", "status", "--porcelain", "--", *SEARCH_OUTPUT_PATHS], cwd=tmpdir)
-    if ret != 0:
-        print(f"   ❌ git status 失败: {err}")
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
-
-    if not out:
-        print("   ⚠ 无变化，跳过提交")
-    else:
-        ret, out, err = run(
-            ["git", "commit", "--only", "-m", "chore: update search data [skip ci]",
-             "--", *SEARCH_OUTPUT_PATHS],
-            cwd=tmpdir,
-        )
-        if ret != 0:
-            print(f"   ❌ git commit 失败: {err}")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            return 1
-
-        if not push_with_retry(tmpdir, auth_env):
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            print("   ❌ 推送失败，未发布生成数据")
-            return 1
-
-    shutil.rmtree(tmpdir, ignore_errors=True)
-    print(f"\n🧹 已清理临时目录")
-    print("\n✅ sync_to_pages 完成！")
-    return 0
-
-
-def main():
-    token = os.environ.get("PAGES_TOKEN", "")
-    pages_repo = os.environ.get("PAGES_REPO", "")
-    username = "x-access-token"
-
-    _validate_inputs(token, pages_repo)
-
-    print("=" * 60)
-    print("📤 VoiceOfML Search Pipeline — sync_to_pages")
-    print("=" * 60)
-
-    # ── 1. 读取本地 JSON ──────────────────────────────
-    print(f"\n📖 读取 {SOURCE_JSON} ...")
-    records = decode_search_payload(json.loads(SOURCE_JSON.read_text(encoding="utf-8")))
-    print(f"   共 {len(records)} 条记录")
-
-    # ── 2. 退役旧 Space-txt OCR 标记，保留 v2 字段布局 ──
-    browser_data = json.loads(FOLDER_BROWSER_JSON.read_text(encoding="utf-8"))
-    clear_legacy_ocr_flags(records, browser_data)
-
-    # ── 4. 克隆 Pages 仓库 ────────────────────────────
-    print(f"\n📥 克隆 GitHub Pages 仓库: {pages_repo} ...")
-    tmpdir = tempfile.mkdtemp(prefix="pages_sync_")
-    auth_env = git_auth_env("github.com", username, token)
-    _clone_pages_repo(pages_repo, token, auth_env, tmpdir)
-
-    # ── 5. 生成数据文件 ────────────────────────────────
-    import gzip
-    data_dir = Path(tmpdir) / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    json_text = json.dumps(encode_search_payload(records), ensure_ascii=False, separators=(",", ":"))
-    gz_path = data_dir / "search_data.json.gz"
-    gz_path.write_bytes(gzip.compress(json_text.encode("utf-8"), compresslevel=9, mtime=0))
-    (data_dir / "folder_tree.json.gz").write_bytes(FOLDER_TREE_JSON.with_suffix(".json.gz").read_bytes())
-    browser_text = json.dumps(browser_data, ensure_ascii=False, separators=(",", ":"))
-    (data_dir / "folder_browser.json.gz").write_bytes(gzip.compress(browser_text.encode("utf-8"), compresslevel=9, mtime=0))
-    initial_urls = write_initial_payloads(data_dir, records)
-    sidebar_urls = write_sidebar_payloads(data_dir, records, browser_data)
-
-    file_size_mb = len(json_text.encode("utf-8")) / 1024 / 1024
-    gz_size_mb = gz_path.stat().st_size / 1024 / 1024
-    print(f"\n💾 已写入:")
-    print(f"   原始: {file_size_mb:.1f} MB")
-    print(f"   gzip: {gz_size_mb:.1f} MB")
-    print(f"   initial: {len(initial_urls)} 个首屏文件")
-    print(f"   sidebar: {len(sidebar_urls)} 个侧栏首屏文件")
-    missing = [path for path in SEARCH_OUTPUT_PATHS if not (Path(tmpdir) / path).exists()]
-    if missing:
-        print("   ❌ 搜索输出不完整，停止发布: " + ", ".join(missing))
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        return 1
-
-    # ── 6. Git commit & push ───────────────────────────
-    return _publish_pages_data(tmpdir, auth_env)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
