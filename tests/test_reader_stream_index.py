@@ -23,6 +23,26 @@ BUCKET = "vomebook/reader-assets-v2"
 
 
 class ReaderStreamCheckpointTests(unittest.TestCase):
+    def test_validate_index_accepts_text_and_media_native_direct_proofs(self):
+        media_entry = {
+            "key": "repo\0song.mp3", "repo": "repo", "path": "song.mp3",
+            "extension": "mp3", "mode": "audio",
+            "profile": "native-media-cdn-v1",
+            "proof": "native-browser-media-codec-v1",
+            "source_revision": "a" * 40, "source_sha256": "b" * 64,
+            "source_bytes": 12,
+        }
+        text_entry = {
+            "key": "repo\0book.txt", "extension": "txt",
+            "profile": "strict-utf8-bom-v1", "proof": "strict-utf8-profile-v1",
+            "source_revision": "a" * 40, "source_sha256": "b" * 64,
+            "source_encoding": "utf-8", "source_bytes": 12,
+        }
+        self.assertEqual(index.validate_index({"files": [], "native_direct": [media_entry]}, "media")["native_direct"], [media_entry])
+        self.assertEqual(index.validate_index({"files": [], "native_direct": [text_entry]}, "text")["native_direct"], [text_entry])
+        with self.assertRaisesRegex(ValueError, "invalid native direct media checkpoint"):
+            index.validate_index({"files": [], "native_direct": [{**media_entry, "proof": "bad"}]}, "media")
+
     def test_index_reads_fail_closed_except_confirmed_missing(self):
         fs = Mock()
         with patch.object(index, "HfFileSystem", return_value=fs):

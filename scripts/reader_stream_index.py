@@ -65,7 +65,9 @@ def validate_index(value: dict, path: str) -> dict:
     if "native_direct" in value:
         direct = value["native_direct"]
         if (not isinstance(direct, list)
-                or any(not reader_assets.valid_native_media_direct_checkpoint(entry) for entry in direct)
+                or any(not (reader_assets.valid_native_media_direct_checkpoint(entry)
+                            or reader_assets.valid_native_direct_checkpoint(entry))
+                       for entry in direct)
                 or len({entry["key"] for entry in direct}) != len(direct)):
             raise ValueError(f"invalid native direct media checkpoint: {path}")
     return value
