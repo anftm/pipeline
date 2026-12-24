@@ -306,7 +306,9 @@ class StaticPdfCheckpointTests(unittest.TestCase):
                      'error': 'ReaderConversionCommandError: conversion command failed: python3: timeout'}
         index = {'files': [], 'failures': [unsupported, transient]}
         self.assertTrue(stream.handled(index, unsupported['key'], 'r', 'caj', retry_failures=True))
+        self.assertTrue(stream.handled(index, unsupported['key'], 'new-revision', 'caj', retry_failures=False))
         self.assertFalse(stream.handled(index, transient['key'], 'r', 'caj', retry_failures=True))
+        self.assertFalse(stream.handled(index, transient['key'], 'new-revision', 'caj', retry_failures=False))
         failures = {}
         stream.record_failure(failures, {'repo': 'repo', 'path': 'pure.caj', 'extension': 'caj',
                                          'revision': 'r'}, 'repo\0pure.caj', 'now',

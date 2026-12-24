@@ -105,17 +105,23 @@ def existing_index(bucket: str, token: str | None, root: str) -> dict:
 
 def handled(index: dict, key: str, revision: str, extension: str, *, retry_failures: bool) -> bool:
     """Keep scheduling and conversion aligned, including PPTX profile upgrades."""
-    entries = list(index.get('files', []))
-    failures = list(index.get('failures', []))
-    if not retry_failures:
-        entries += failures
-    else:
+    for entry in index.get('files', []):
+        if (isinstance(entry, dict) and entry.get('key') == key
+                and entry.get('source_revision') == revision
+                and (extension != 'pptx' or entry.get('conversion_profile') == office_symbol_fonts.PROFILE)):
+            return True
+    for entry in index.get('failures', []):
+        if not isinstance(entry, dict) or entry.get('key') != key:
+            continue
         # Terminal container-format failures remain visible in the index but
-        # cannot be repaired by retrying the same pinned converter.
-        entries += [entry for entry in failures if unsupported_caj_failure(entry)]
-    return any(entry.get('key') == key and entry.get('source_revision') == revision
-               and (extension != 'pptx' or entry.get('conversion_profile') == office_symbol_fonts.PROFILE)
-               for entry in entries if isinstance(entry, dict))
+        # cannot be repaired by retrying the same pinned converter, even when a
+        # repository revision changed without changing the source bytes.
+        if extension in {'caj', 'kdh', 'nh'} and unsupported_caj_failure(entry):
+            return True
+        if (not retry_failures and entry.get('source_revision') == revision
+                and (extension != 'pptx' or entry.get('conversion_profile') == office_symbol_fonts.PROFILE)):
+            return True
+    return False
 
 
 def reusable_entry(item, failure_keys, extension):
