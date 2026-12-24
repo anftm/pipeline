@@ -166,6 +166,37 @@ class PagesDeployTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'not reviewed'):
             pages.failed_before_deploy(session,run(),expected_sha=SHA)
 
+    def test_failed_without_deployment_accepts_only_skipped_deploy_action(self):
+        source = {'name': 'prepare', 'status': 'completed', 'conclusion': 'success'}
+        steps = [
+            {'name': 'Set up job', 'status': 'completed', 'conclusion': 'success'},
+            {'name': 'Check final promotion', 'status': 'completed', 'conclusion': 'failure'},
+            {'name': 'Deploy to GitHub Pages', 'status': 'completed', 'conclusion': 'skipped'},
+            {'name': 'Read back the public Pages release', 'status': 'completed', 'conclusion': 'skipped'},
+            {'name': 'Complete job', 'status': 'completed', 'conclusion': 'success'}]
+        deploy = {'name': 'deploy', 'status': 'completed', 'conclusion': 'failure', 'steps': steps}
+        response, metadata, session = Mock(), Mock(), Mock()
+        response.links = {}
+        response.json.return_value = {'total_count': 2, 'jobs': [source, deploy]}
+        metadata.json.return_value = {'type': 'file', 'sha': next(iter(pages.PREPARE_RECOVERY_WORKFLOW_BLOBS))}
+        session.get.side_effect = lambda url, **_kw: metadata if '/contents/' in url else response
+        pages.failed_without_deployment(session, run(status='completed', conclusion='failure'), expected_sha=SHA)
+        variants = [
+            [*steps[:2], {**steps[2], 'conclusion': 'success'}, *steps[3:]],
+            [*steps[:2], {**steps[2], 'conclusion': 'failure'}, *steps[3:]],
+            [*steps[:2], {**steps[3], 'conclusion': 'success'}, steps[2], steps[4]],
+            [*steps[:1], {'name': 'Check final promotion', 'status': 'completed', 'conclusion': 'success'},
+             steps[2], steps[3], steps[4]],
+            [steps[0], steps[2], steps[3], steps[4]],
+            [{**steps[0], 'status': 'in_progress'}, steps[1], steps[2], steps[3], steps[4]]]
+        for variant in variants:
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                response.json.return_value = {'total_count': 2, 'jobs': [source, {**deploy, 'steps': variant}]}
+                pages.failed_without_deployment(session, run(), expected_sha=SHA)
+        response.json.return_value = {'total_count': 2, 'jobs': [{**source, 'conclusion': 'failure'}, deploy]}
+        with self.assertRaisesRegex(ValueError, 'did not fail before deployment'):
+            pages.failed_without_deployment(session, run(), expected_sha=SHA)
+
     def test_reviewed_data_neutral_push_and_reader_activity_do_not_block_finalize_observation(self):
         blob = next(iter(pages.DATA_NEUTRAL_WORKFLOW_BLOBS))
         neutral = run(event='push', display_title='Deploy static content to Pages',

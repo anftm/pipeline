@@ -651,6 +651,35 @@ class SearchTransitionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid site write claim'):
             tx.validate_advance(claimed.record, forged, prior_digest=claimed.head['record'])
 
+    def test_failed_pages_apply_claim_retarget_requires_new_revision_and_parent(self):
+        c = self.begin()
+        c = self.start_site(c, site='pages', operation_id='3' * 32)
+        claimed = tx.claim_write(self.s, c, site='pages', operation='apply', operation_id='3' * 32)
+        with self.assertRaisesRegex(ValueError, 'no claimed Pages apply'):
+            tx.retarget_failed_apply(self.s, c, expected_revision='e' * 40)
+        with self.assertRaisesRegex(ValueError, 'no claimed Pages apply'):
+            tx.retarget_failed_apply(self.s, claimed, expected_revision=REV)
+        self.s.pointer = make_pointer(C, A, T2)
+        with self.assertRaisesRegex(ValueError, 'pointer changed'):
+            tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40)
+        self.s.pointer = make_pointer(A, None, '0' * 32)
+        retargeted = tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40)
+        self.assertEqual(retargeted.record['state'], 'applying')
+        self.assertEqual(retargeted.record['pending']['expected_revision'], 'e' * 40)
+        self.assertIsNone(retargeted.record['pending']['write_claim'])
+        self.assertEqual(retargeted.record['observed'], claimed.record['observed'])
+        self.assertEqual(tx.audit_history(self.s, retargeted), 4)
+        reclaimed = tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id='3' * 32)
+        self.assertRegex(reclaimed.record['pending']['write_claim'], r'^[0-9a-f]{32}$')
+        with self.assertRaisesRegex(ValueError, 'already claimed'):
+            tx.claim_write(self.s, reclaimed, site='pages', operation='apply', operation_id='3' * 32)
+        forged = tx._next(claimed, pending={**claimed.record['pending'], 'expected_revision': 'e' * 40})
+        with self.assertRaisesRegex(ValueError, 'invalid site write claim'):
+            tx.validate_advance(claimed.record, forged, prior_digest=claimed.head['record'])
+        forged = tx._next(retargeted, pending={**retargeted.record['pending'], 'operation_id': 'f' * 32})
+        with self.assertRaisesRegex(ValueError, 'write claim'):
+            tx.validate_advance(retargeted.record, forged, prior_digest=retargeted.head['record'])
+
     def test_s3_adapter_confines_keys_and_conditions(self):
         backing = Mock()
         backing._location.return_value = ("vomebook", "search-data-v1")

@@ -243,6 +243,46 @@ def failed_before_deploy(session, run: dict, *, expected_sha: str) -> None:
     _validate_skipped_deployment(source, deployment)
 
 
+def _validate_predeploy_action_failure(source: dict, deployment: dict) -> None:
+    if (source.get("status") != "completed" or source.get("conclusion") != "success"
+            or deployment.get("status") != "completed"
+            or deployment.get("conclusion") not in {"failure", "cancelled", "timed_out"}):
+        raise ValueError("Pages deployment job did not fail before deployment")
+    steps = deployment.get("steps")
+    if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
+        raise ValueError("Pages deployment steps are unknown; keep intent pending")
+    actions = [step for step in steps if step.get("name") == "Deploy to GitHub Pages"]
+    readbacks = [step for step in steps if step.get("name") == "Read back the public Pages release"]
+    if len(actions) != 1 or len(readbacks) != 1:
+        raise ValueError("Pages deployment steps differ from the pinned workflow")
+    if (actions[0].get("conclusion") != "skipped" or readbacks[0].get("conclusion") != "skipped"):
+        raise ValueError("Pages deployment may have started; keep intent pending")
+    action_index, readback_index = steps.index(actions[0]), steps.index(readbacks[0])
+    if readback_index != action_index + 1:
+        raise ValueError("Pages deployment steps differ from the pinned workflow")
+    before = steps[:action_index]
+    failures = [step for step in before if step.get("conclusion") in {"failure", "cancelled", "timed_out"}]
+    if (not before or any(step.get("status") != "completed" for step in before)
+            or any(step.get("conclusion") not in {"success", "failure", "cancelled", "timed_out", "skipped"}
+                   for step in before)
+            or len(failures) != 1 or before[-1] is not failures[0]):
+        raise ValueError("Pages deployment pre-action failure is not exact")
+
+
+def failed_without_deployment(session, run: dict, *, expected_sha: str) -> None:
+    """Accept reviewed failures that terminated before the deploy action ran."""
+    run_id = _validate_failed_run_identity(run, expected_sha)
+    preparation = _reviewed_workflow_preparation(session, expected_sha)
+    jobs = _failed_run_jobs(session, run_id)
+    source, deployment = _failed_run_deployment_jobs(jobs, preparation)
+    if deployment.get("status") != "completed":
+        raise ValueError("Pages deployment may have started; keep intent pending")
+    if deployment.get("conclusion") == "skipped":
+        _validate_skipped_deployment(source, deployment)
+    else:
+        _validate_predeploy_action_failure(source, deployment)
+
+
 def inspect_runs(session, *, operation: str, not_before: str, expected_sha: str) -> dict | None:
     """Read a bounded run set; pagination or errors are unknown, never absent."""
     _timestamp(not_before)

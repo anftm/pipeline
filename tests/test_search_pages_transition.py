@@ -401,6 +401,46 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertGreater(subject.tx.audit_history(self.s, current), 1)
         self.session.post.assert_not_called()
 
+    def test_retarget_failed_apply_requires_predeploy_failure_and_advances_main(self):
+        current = self.prepare_pages()
+        claimed = subject.tx.claim_write(self.s, current, site='pages', operation='apply', operation_id=OP)
+        failed = {'id': 7, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure'}
+        new_main = 'e' * 40
+        def inspect(session, *, operation, not_before, expected_sha):
+            self.assertEqual(operation, OP)
+            if expected_sha == REV:
+                return failed
+            if expected_sha == new_main:
+                return None
+            raise AssertionError(expected_sha)
+        with patch.object(subject.deploy, 'inspect_runs', side_effect=inspect), \
+                patch.object(subject.deploy, 'failed_without_deployment') as proof, \
+                patch.object(subject, '_main', return_value=new_main):
+            result = subject.retarget_failed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
+                                                    get=lambda *_: b'', operation_id=OP)
+        self.assertEqual(result['previous_revision'], REV)
+        self.assertEqual(result['expected_revision'], new_main)
+        self.assertEqual(result['run_id'], 7)
+        self.assertEqual(proof.call_count, 2)
+        retargeted = subject.tx.load(self.s)
+        self.assertIsNone(retargeted.record['pending']['write_claim'])
+        self.assertEqual(retargeted.record['pending']['expected_revision'], new_main)
+        self.assertEqual(retargeted.record['state'], 'applying')
+        self.assertGreater(retargeted.record['sequence'], claimed.record['sequence'])
+        subject.tx.audit_history(self.s, retargeted)
+        self.session.post.assert_not_called()
+        re_claimed = subject.tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id=OP)
+        with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 8, 'status': 'in_progress', 'conclusion': None}):
+            with self.assertRaisesRegex(ValueError, 'terminal failed'):
+                subject.retarget_failed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
+                                              get=lambda *_: b'', operation_id=OP)
+        with patch.object(subject.deploy, 'inspect_runs', return_value=failed), \
+                patch.object(subject.deploy, 'failed_without_deployment'), \
+                patch.object(subject, '_main', return_value=new_main):
+            with self.assertRaisesRegex(ValueError, 'not advanced'):
+                subject.retarget_failed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
+                                              get=lambda *_: b'', operation_id=OP)
+
     def test_failed_apply_changed_run_or_pointer_never_clears_pending(self):
         self.prepare_pages()
         run = {'id': 7, 'status': 'completed', 'conclusion': 'failure', 'run_attempt': 1}
@@ -461,7 +501,7 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertEqual(flow['permissions'], {'contents': 'read'})
         self.assertEqual(flow['concurrency']['group'], 'daily-sync')
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['mode']['options'],
-                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'recover-unchanged-apply', 'abandon-unclaimed', 'recover-unclaimed-rollback', 'recover-superseded', 'inspect-superseded'])
+                         ['prepare', 'rollback-prepare', 'apply', 'reconcile', 'recover-failed-apply', 'retarget-failed-apply', 'recover-unchanged-apply', 'abandon-unclaimed', 'recover-unclaimed-rollback', 'recover-superseded', 'inspect-superseded'])
         self.assertEqual(flow['on']['workflow_dispatch']['inputs']['known_writers_coordinated']['default'], 'false')
 
 

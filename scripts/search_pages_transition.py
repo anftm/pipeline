@@ -567,10 +567,56 @@ def recover_failed_apply(store, *, session, hub, get, operation_id: str) -> dict
             'sequence': result.record['sequence'], 'journal_advanced': True, 'external_writers_verified': False}
 
 
+def retarget_failed_apply(store, *, session, api, hub, get, operation_id: str) -> dict:
+    """Retarget one claimed Pages apply after a verified pre-deployment failure.
+
+    The original exact run must be a reviewed terminal failure whose deploy
+    action was skipped; live Pages must still serve the parent and Space the
+    candidate. Only then is the consumed claim cleared and bound to current main.
+    """
+    current, pending = _pending(store, operation_id)
+    if pending['operation'] != 'apply' or not pending.get('write_claim'):
+        raise ValueError('only a claimed failed Pages apply can be retargeted')
+    original = deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                                   expected_sha=pending['expected_revision'])
+    if (original is None or original.get('status') != 'completed'
+            or original.get('conclusion') not in {'failure', 'cancelled', 'timed_out'}):
+        raise ValueError('no exact terminal failed Pages run; keep intent pending')
+    deploy.failed_without_deployment(session, original, expected_sha=pending['expected_revision'])
+    new_main = _main(session)
+    if not REV.fullmatch(new_main) or new_main == pending['expected_revision']:
+        raise ValueError('Pages main has not advanced to a valid retarget revision')
+    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                           expected_sha=new_main) is not None:
+        raise ValueError('Pages run already exists for the retarget revision')
+    deploy.assert_idle(session)
+    parent = current.record['parent_pointer']['desired']
+    defaults.observe_pages(parent, session=session)
+    manifest = adoption.validate_generation(hub, parent)
+    parent_receipt = receipts.observe('pages', parent, manifest, get=get)
+    _space_loaded(current, api=api, hub=hub, get=get)
+    if (_main(session) != new_main or store.read_pointer() != search_parent_bytes(current)
+            or deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                                   expected_sha=pending['expected_revision']) != original):
+        raise ValueError('Pages or run changed during failed-apply retarget')
+    defaults.observe_pages(parent, session=session)
+    deploy.assert_idle(session)
+    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+                           expected_sha=new_main) is not None:
+        raise ValueError('Pages run appeared for the retarget revision')
+    deploy.failed_without_deployment(session, original, expected_sha=pending['expected_revision'])
+    result = tx.retarget_failed_apply(store, current, expected_revision=new_main)
+    return {'kind': 'search-pages-retargeted-failed-apply', 'operation': operation_id,
+            'run_id': original['id'], 'previous_revision': pending['expected_revision'],
+            'expected_revision': new_main, 'sequence': result.record['sequence'],
+            'external_writers_verified': False}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=('prepare', 'rollback-prepare', 'apply', 'reconcile',
-                                                          'recover-failed-apply', 'recover-unchanged-apply',
+                                                          'recover-failed-apply', 'retarget-failed-apply',
+                                                          'recover-unchanged-apply',
                                                           'abandon-unclaimed', 'recover-unclaimed-rollback',
                                                           'recover-superseded', 'inspect-superseded'))
     parser.add_argument('--successor-revision', default='')
@@ -610,6 +656,9 @@ def main(argv=None) -> int:
                                           successor_run_id=args.successor_run, inspect_only=args.mode == 'inspect-superseded')
     elif args.mode == 'recover-failed-apply':
         result = recover_failed_apply(store, session=session, hub=hub, get=bounded_get, operation_id=args.operation)
+    elif args.mode == 'retarget-failed-apply':
+        result = retarget_failed_apply(store, session=session, api=api, hub=hub, get=bounded_get,
+                                       operation_id=args.operation)
     elif args.mode == 'recover-unchanged-apply':
         result = recover_unchanged_apply(store, session=session, api=api, hub=hub, get=bounded_get,
                                          operation_id=args.operation)
