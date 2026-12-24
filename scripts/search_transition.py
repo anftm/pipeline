@@ -377,12 +377,15 @@ def validate_advance(previous: dict, value: dict, *, prior_digest: str) -> None:
         if (old_pending.get("site") == "pages" and old_pending.get("operation") == "apply"
                 and isinstance(old_pending.get("write_claim"), str)
                 and "write_claim" in new_pending and new_pending["write_claim"] is None):
+            changed = {"expected_revision", "write_claim", "operation_id", "created_at"}
             if (old_pending["expected_revision"] == new_pending["expected_revision"]
+                    or old_pending["operation_id"] == new_pending["operation_id"]
+                    or old_pending["created_at"] == new_pending["created_at"]
                     or value["state"] != previous["state"]
                     or value["observed"] != previous["observed"]
                     or value["defaults"] != previous["defaults"]
-                    or {k: v for k, v in old_pending.items() if k not in {"expected_revision", "write_claim"}}
-                       != {k: v for k, v in new_pending.items() if k not in {"expected_revision", "write_claim"}}):
+                    or {k: v for k, v in old_pending.items() if k not in changed}
+                       != {k: v for k, v in new_pending.items() if k not in changed}):
                 raise ValueError("invalid failed Pages apply retarget")
             return
         _validate_write_claim(previous, value, old_pending, new_pending)
@@ -676,8 +679,9 @@ def _write_pointer(current: Current, pending: dict) -> bytes:
     return search_snapshot.canonical(current.record["parent_pointer"])
 
 
-def retarget_failed_apply(store: TransitionStore, current: Current, *, expected_revision: str) -> Current:
-    """Clear a consumed Pages apply claim and bind the next attempt to a new revision.
+def retarget_failed_apply(store: TransitionStore, current: Current, *, expected_revision: str,
+                          operation_id: str, created_at: str) -> Current:
+    """Clear a consumed Pages apply claim and bind a fresh intent to a new revision.
 
     The caller must first establish an exact terminal failed run that never
     started its deploy action and freshly observe the parent on Pages and the
@@ -692,11 +696,16 @@ def retarget_failed_apply(store: TransitionStore, current: Current, *, expected_
             or not re.fullmatch(r"[0-9a-f]{40}", expected_revision)
             or expected_revision == pending["expected_revision"]):
         raise ValueError("no claimed Pages apply to retarget")
+    _id(operation_id)
+    _intent_timestamp(created_at)
+    if operation_id == pending["operation_id"] or created_at == pending["created_at"]:
+        raise ValueError("failed Pages apply retarget requires a fresh intent identity")
     if store.read_pointer() != search_snapshot.canonical(current.record["parent_pointer"]):
         raise ValueError("actual pointer changed before failed apply retarget")
     if current.record["observed"]["pages"]["generation"] != current.record["parent_pointer"]["desired"]:
         raise ValueError("last observed Pages site is not the parent")
-    repinned = {**pending, "expected_revision": expected_revision, "write_claim": None}
+    repinned = {**pending, "expected_revision": expected_revision, "operation_id": operation_id,
+                "created_at": created_at, "write_claim": None}
     return _commit(store, _next(current, pending=repinned), current)
 
 

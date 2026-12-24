@@ -586,9 +586,11 @@ def retarget_failed_apply(store, *, session, api, hub, get, operation_id: str) -
     new_main = _main(session)
     if not REV.fullmatch(new_main) or new_main == pending['expected_revision']:
         raise ValueError('Pages main has not advanced to a valid retarget revision')
-    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+    new_operation = secrets.token_hex(16)
+    created_at = datetime.now(UTC).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    if deploy.inspect_runs(session, operation=new_operation, not_before=created_at,
                            expected_sha=new_main) is not None:
-        raise ValueError('Pages run already exists for the retarget revision')
+        raise ValueError('Pages run already exists for the retarget intent')
     deploy.assert_idle(session)
     parent = current.record['parent_pointer']['desired']
     defaults.observe_pages(parent, session=session)
@@ -601,13 +603,15 @@ def retarget_failed_apply(store, *, session, api, hub, get, operation_id: str) -
         raise ValueError('Pages or run changed during failed-apply retarget')
     defaults.observe_pages(parent, session=session)
     deploy.assert_idle(session)
-    if deploy.inspect_runs(session, operation=operation_id, not_before=pending['created_at'],
+    if deploy.inspect_runs(session, operation=new_operation, not_before=created_at,
                            expected_sha=new_main) is not None:
-        raise ValueError('Pages run appeared for the retarget revision')
+        raise ValueError('Pages run appeared for the retarget intent')
     deploy.failed_without_deployment(session, original, expected_sha=pending['expected_revision'])
-    result = tx.retarget_failed_apply(store, current, expected_revision=new_main)
-    return {'kind': 'search-pages-retargeted-failed-apply', 'operation': operation_id,
-            'run_id': original['id'], 'previous_revision': pending['expected_revision'],
+    result = tx.retarget_failed_apply(store, current, expected_revision=new_main,
+                                      operation_id=new_operation, created_at=created_at)
+    return {'kind': 'search-pages-retargeted-failed-apply', 'operation': new_operation,
+            'previous_operation': operation_id, 'run_id': original['id'],
+            'previous_revision': pending['expected_revision'],
             'expected_revision': new_main, 'sequence': result.record['sequence'],
             'external_writers_verified': False}
 

@@ -656,23 +656,32 @@ class SearchTransitionTests(unittest.TestCase):
         c = self.start_site(c, site='pages', operation_id='3' * 32)
         claimed = tx.claim_write(self.s, c, site='pages', operation='apply', operation_id='3' * 32)
         with self.assertRaisesRegex(ValueError, 'no claimed Pages apply'):
-            tx.retarget_failed_apply(self.s, c, expected_revision='e' * 40)
-        with self.assertRaisesRegex(ValueError, 'no claimed Pages apply'):
-            tx.retarget_failed_apply(self.s, claimed, expected_revision=REV)
+            tx.retarget_failed_apply(self.s, c, expected_revision='e' * 40,
+                                     operation_id='5' * 32, created_at='2026-11-08T01:00:00Z')
+        with self.assertRaisesRegex(ValueError, 'fresh intent identity'):
+            tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40,
+                                     operation_id='3' * 32, created_at='2026-11-08T01:00:00Z')
+        with self.assertRaisesRegex(ValueError, 'fresh intent identity'):
+            tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40,
+                                     operation_id='5' * 32, created_at=WHEN)
         self.s.pointer = make_pointer(C, A, T2)
         with self.assertRaisesRegex(ValueError, 'pointer changed'):
-            tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40)
+            tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40,
+                                     operation_id='5' * 32, created_at='2026-11-08T01:00:00Z')
         self.s.pointer = make_pointer(A, None, '0' * 32)
-        retargeted = tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40)
+        retargeted = tx.retarget_failed_apply(self.s, claimed, expected_revision='e' * 40,
+                                              operation_id='5' * 32, created_at='2026-11-08T01:00:00Z')
         self.assertEqual(retargeted.record['state'], 'applying')
         self.assertEqual(retargeted.record['pending']['expected_revision'], 'e' * 40)
+        self.assertEqual(retargeted.record['pending']['operation_id'], '5' * 32)
+        self.assertEqual(retargeted.record['pending']['created_at'], '2026-11-08T01:00:00Z')
         self.assertIsNone(retargeted.record['pending']['write_claim'])
         self.assertEqual(retargeted.record['observed'], claimed.record['observed'])
         self.assertEqual(tx.audit_history(self.s, retargeted), 4)
-        reclaimed = tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id='3' * 32)
+        reclaimed = tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id='5' * 32)
         self.assertRegex(reclaimed.record['pending']['write_claim'], r'^[0-9a-f]{32}$')
         with self.assertRaisesRegex(ValueError, 'already claimed'):
-            tx.claim_write(self.s, reclaimed, site='pages', operation='apply', operation_id='3' * 32)
+            tx.claim_write(self.s, reclaimed, site='pages', operation='apply', operation_id='5' * 32)
         forged = tx._next(claimed, pending={**claimed.record['pending'], 'expected_revision': 'e' * 40})
         with self.assertRaisesRegex(ValueError, 'invalid site write claim'):
             tx.validate_advance(claimed.record, forged, prior_digest=claimed.head['record'])

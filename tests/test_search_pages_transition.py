@@ -407,12 +407,11 @@ class PagesTransitionTests(unittest.TestCase):
         failed = {'id': 7, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure'}
         new_main = 'e' * 40
         def inspect(session, *, operation, not_before, expected_sha):
-            self.assertEqual(operation, OP)
-            if expected_sha == REV:
+            if operation == OP and expected_sha == REV:
                 return failed
-            if expected_sha == new_main:
+            if expected_sha == new_main and operation != OP:
                 return None
-            raise AssertionError(expected_sha)
+            raise AssertionError((operation, expected_sha))
         with patch.object(subject.deploy, 'inspect_runs', side_effect=inspect), \
                 patch.object(subject.deploy, 'failed_without_deployment') as proof, \
                 patch.object(subject, '_main', return_value=new_main):
@@ -421,25 +420,30 @@ class PagesTransitionTests(unittest.TestCase):
         self.assertEqual(result['previous_revision'], REV)
         self.assertEqual(result['expected_revision'], new_main)
         self.assertEqual(result['run_id'], 7)
+        self.assertEqual(result['previous_operation'], OP)
+        self.assertRegex(result['operation'], r'^[0-9a-f]{32}$')
+        self.assertNotEqual(result['operation'], OP)
         self.assertEqual(proof.call_count, 2)
         retargeted = subject.tx.load(self.s)
         self.assertIsNone(retargeted.record['pending']['write_claim'])
         self.assertEqual(retargeted.record['pending']['expected_revision'], new_main)
+        self.assertEqual(retargeted.record['pending']['operation_id'], result['operation'])
         self.assertEqual(retargeted.record['state'], 'applying')
         self.assertGreater(retargeted.record['sequence'], claimed.record['sequence'])
         subject.tx.audit_history(self.s, retargeted)
         self.session.post.assert_not_called()
-        re_claimed = subject.tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id=OP)
+        new_op = result['operation']
+        re_claimed = subject.tx.claim_write(self.s, retargeted, site='pages', operation='apply', operation_id=new_op)
         with patch.object(subject.deploy, 'inspect_runs', return_value={'id': 8, 'status': 'in_progress', 'conclusion': None}):
             with self.assertRaisesRegex(ValueError, 'terminal failed'):
                 subject.retarget_failed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
-                                              get=lambda *_: b'', operation_id=OP)
+                                              get=lambda *_: b'', operation_id=new_op)
         with patch.object(subject.deploy, 'inspect_runs', return_value=failed), \
                 patch.object(subject.deploy, 'failed_without_deployment'), \
                 patch.object(subject, '_main', return_value=new_main):
             with self.assertRaisesRegex(ValueError, 'not advanced'):
                 subject.retarget_failed_apply(self.s, session=self.session, api=self.api, hub=self.hub,
-                                              get=lambda *_: b'', operation_id=OP)
+                                              get=lambda *_: b'', operation_id=new_op)
 
     def test_failed_apply_changed_run_or_pointer_never_clears_pending(self):
         self.prepare_pages()
