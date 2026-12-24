@@ -130,7 +130,10 @@ gh() {
             schema = triggers['workflow_dispatch']['inputs']
             if name == 'ebook-stream':
                 stage_inputs = {'preview_stage_repo', 'preview_stage_extension', 'preview_stage_shard'}
-                self.assertLessEqual(len(schema.keys() - stage_inputs), 13)
+                self.assertEqual(schema['failed_only']['type'], 'boolean')
+                self.assertFalse(schema['failed_only'].get('required', False))
+                self.assertIs(schema['failed_only'].get('default'), False)
+                self.assertLessEqual(len(schema.keys() - stage_inputs), 14)
                 self.assertLessEqual(len(schema), 27)
                 for key in stage_inputs:
                     self.assertEqual(schema[key]['type'], 'string')
