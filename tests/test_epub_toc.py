@@ -547,6 +547,11 @@ class EbookChapterRepairTests(unittest.TestCase):
         repaired = epub_chapters._parse_package_xml(b'<html xml:lang="zh"><svg:svg/></html>')
         self.assertEqual(repaired.tag, 'html')
 
+    def test_package_xml_ignores_double_hyphen_inside_comments(self):
+        root = epub_chapters._parse_package_xml(
+            b'<package><metadata><!-- title -- series --><title>ok</title></metadata></package>')
+        self.assertEqual(root.find('metadata/title').text, 'ok')
+
     def test_chapter_bundle_keeps_first_occurrence_of_duplicate_anchor(self):
         ncx = ('<ncx><navMap><navPoint><navLabel><text>Chapter</text></navLabel>'
                '<content src="book.xhtml#H"/></navPoint></navMap></ncx>')

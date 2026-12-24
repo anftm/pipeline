@@ -86,6 +86,16 @@ def _parse_package_xml(raw: bytes):
         if "invalid token" in message and re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", raw):
             # Broken converters leak C0 control bytes that XML 1.0 forbids.
             return _parse_package_xml(re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", raw))
+        if "invalid token" in message and b"<!--" in raw:
+            # Some converters generate comments containing the `--` sequence
+            # (for example a title with "--"), which XML 1.0 rejects even
+            # though ET would otherwise drop comment nodes from the tree.
+            cleaned = re.sub(rb"<!--.*?-->", b"", raw, flags=re.S)
+            if cleaned != raw:
+                try:
+                    return ET.fromstring(cleaned)
+                except ET.ParseError:
+                    pass
         if "unbound prefix" not in message:
             raise
         text = raw.decode("utf-8", "replace")
