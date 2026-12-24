@@ -1374,6 +1374,21 @@ aW1hZ2U=
             self.assertEqual((work / "libjbigdec.so").read_bytes(), b"libjbigdec.so")
             self.assertEqual((work / "libjbig2codec.so").read_bytes(), b"libjbig2codec.so")
 
+    def test_caj_family_marks_known_unsupported_container_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, target = work / "source.caj", work / "document.pdf"
+            source.write_bytes(b"CAJ\0data")
+            converter = work / "caj2pdf" / "caj2pdf"
+            converter.parent.mkdir()
+            converter.write_text("converter", encoding="utf-8")
+            with patch.object(convert_reader_assets, "CAJ2PDF_DIR", converter.parent), \
+                    patch.object(convert_reader_assets, "run_checked",
+                                 side_effect=convert_reader_assets.ReaderConversionCommandError(
+                                     "conversion command failed: python3: File is pure-text HN; cannot convert to pdf")):
+                with self.assertRaises(convert_reader_assets.UnsupportedCajSource):
+                    convert_reader_assets.convert_caj_family(source, target, work)
+
     def test_nh_dispatches_to_caj_family_converter(self):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root)

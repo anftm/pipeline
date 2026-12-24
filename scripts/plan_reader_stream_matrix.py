@@ -65,6 +65,8 @@ def args() -> argparse.Namespace:
     p.add_argument("--shard-index", type=int, help="plan a single shard only")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--retry-failures", action="store_true")
+    p.add_argument("--failed-only", action="store_true",
+                   help="static-pdf only: retry previously failed sources (requires --retry-failures)")
     p.add_argument("--profile-upgrade", action="store_true")
     p.add_argument("--verify-source-sha", action="store_true")
     p.add_argument("--report", type=Path)
@@ -490,7 +492,8 @@ def _plan_unsharded(fs, a, extension, candidates, expected, token, include):
         except ImportError:
             from pilot_static_pdf_stream import pending_sources as static_pending
         pending, unchanged = static_pending(candidates, index, extension, token,
-                                             retry_failures=a.retry_failures)
+                                             retry_failures=a.retry_failures,
+                                             failed_only=getattr(a, 'failed_only', False))
         pending_count = len(pending)
     else:
         allow_direct = ((lambda entry: native_media_direct_allowed(
@@ -520,6 +523,8 @@ def _write_matrix(a, include, summaries):
 
 def main() -> int:
     a = args()
+    if getattr(a, 'failed_only', False) and (a.kind != 'static-pdf' or not a.retry_failures):
+        raise ValueError('--failed-only requires --kind static-pdf and --retry-failures')
     if any(getattr(a, field, None) is not None for field in
            ("scope", "rebuild_plan", "search_generation", "source_revision", "reader_generation", "expected_sha")):
         return rebuild_preview(a)

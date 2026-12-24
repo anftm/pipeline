@@ -299,6 +299,39 @@ class StaticPdfCheckpointTests(unittest.TestCase):
             self.assertEqual((pending, same), ([row], set()))
         self.assertEqual([len(x) for x in seen], [1, 0, 0])
 
+    def test_unsupported_caj_failure_is_terminal_but_other_failures_retry(self):
+        unsupported = {'key': 'repo\0pure.caj', 'source_revision': 'r', 'extension': 'caj',
+                       'error': 'ReaderConversionCommandError: conversion command failed: python3: File is pure-text HN; cannot convert to pdf'}
+        transient = {'key': 'repo\0other.caj', 'source_revision': 'r', 'extension': 'caj',
+                     'error': 'ReaderConversionCommandError: conversion command failed: python3: timeout'}
+        index = {'files': [], 'failures': [unsupported, transient]}
+        self.assertTrue(stream.handled(index, unsupported['key'], 'r', 'caj', retry_failures=True))
+        self.assertFalse(stream.handled(index, transient['key'], 'r', 'caj', retry_failures=True))
+        failures = {}
+        stream.record_failure(failures, {'repo': 'repo', 'path': 'pure.caj', 'extension': 'caj',
+                                         'revision': 'r'}, 'repo\0pure.caj', 'now',
+                              stream.UnsupportedCajSource('File is pure-text HN; cannot convert to pdf'))
+        self.assertEqual(failures['repo\0pure.caj']['failure_kind'], 'unsupported-source')
+
+    def test_failed_only_selects_retryable_failures_and_skips_unsupported_containers(self):
+        rows = [
+            {'key': 'repo\0new.caj', 'revision': 'r', 'extension': 'caj'},
+            {'key': 'repo\0retry.caj', 'revision': 'r', 'extension': 'caj'},
+            {'key': 'repo\0pure.caj', 'revision': 'r', 'extension': 'caj'},
+        ]
+        index = {'files': [], 'failures': [
+            {'key': 'repo\0retry.caj', 'source_revision': 'old', 'extension': 'caj',
+             'error': 'ReaderConversionCommandError: timeout'},
+            {'key': 'repo\0pure.caj', 'source_revision': 'old', 'extension': 'caj',
+             'error': 'ReaderConversionCommandError: conversion command failed: python3: File is pure-text HN; cannot convert to pdf'},
+        ]}
+        with patch.object(stream, 'unchanged_sources', return_value=set()):
+            pending, _ = stream.pending_sources(rows, index, 'caj', None,
+                                                retry_failures=True, failed_only=True)
+        self.assertEqual([item['key'] for item in pending], ['repo\0retry.caj'])
+        with self.assertRaisesRegex(ValueError, 'failed_only requires retry_failures'):
+            stream.pending_sources(rows, index, 'caj', None, failed_only=True)
+
     def test_worker_does_not_convert_or_checkpoint_verified_unchanged_source(self):
         source = {'repo': 'VoiceOfML/Test', 'path': 'book.pps', 'extension': 'pps', 'revision': 'new'}
         previous = {'files': [{'key': 'VoiceOfML/Test\0book.pps', 'source_revision': 'old',

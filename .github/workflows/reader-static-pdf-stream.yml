@@ -42,6 +42,11 @@ on:
         required: true
         default: false
         type: boolean
+      failed_only:
+        description: Retry only previously recorded failures (requires retry_failures)
+        required: false
+        default: false
+        type: boolean
       apply:
         description: Convert and publish static PDFs
         required: true
@@ -133,10 +138,14 @@ jobs:
           LIMIT: ${{ inputs.limit || '1' }}
           APPLY: ${{ inputs.apply }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          FAILED_ONLY: ${{ inputs.failed_only }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
         run: |
           [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo 'limit must be non-negative' >&2; exit 1; }
+          if [[ "${FAILED_ONLY:-false}" == 'true' && "${RETRY_FAILURES:-false}" != 'true' ]]; then
+            echo 'failed_only requires retry_failures=true' >&2; exit 1
+          fi
           bulk_ok=false
           if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
           if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
@@ -145,6 +154,7 @@ jobs:
           args=(--kind static-pdf --extension "$EXTENSION" --output output/static-pdf-matrix.json
                 --report output/static-pdf-report.json)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
+          if [[ "${FAILED_ONLY:-false}" == "true" ]]; then args+=(--failed-only); fi
           python scripts/plan_reader_stream_matrix.py "${args[@]}"
           echo "matrix=$(cat output/static-pdf-matrix.json)" >> "$GITHUB_OUTPUT"
       - run: tar -czf output/static-pdf-plan.tgz output/search_data.json state/commits.json output/static-pdf-matrix.json output/static-pdf-report.json
@@ -205,10 +215,14 @@ jobs:
           EXTENSION: ${{ matrix.extension }}
           LIMIT: ${{ inputs.limit || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          FAILED_ONLY: ${{ inputs.failed_only }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
           READER_MERGE_SOURCE_GUARD: 'true'
         run: |
+          if [[ "${FAILED_ONLY:-false}" == 'true' && "${RETRY_FAILURES:-false}" != 'true' ]]; then
+            echo 'failed_only requires retry_failures=true' >&2; exit 1
+          fi
           bulk_ok=false
           if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
           if [[ ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
@@ -216,6 +230,7 @@ jobs:
           fi
           args=(--extension "$EXTENSION" --limit "$LIMIT" --apply --strict)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
+          if [[ "${FAILED_ONLY:-false}" == "true" ]]; then args+=(--failed-only); fi
           python scripts/pilot_static_pdf_stream.py "${args[@]}"
 
   finalize:

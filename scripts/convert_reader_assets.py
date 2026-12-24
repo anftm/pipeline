@@ -672,6 +672,21 @@ class ReaderConversionCommandError(RuntimeError):
     pass
 
 
+class UnsupportedCajSource(RuntimeError):
+    """The pinned open-source CAJ converter cannot render this container."""
+
+
+UNSUPPORTED_CAJ_MARKERS = (
+    'File is pure-text HN; cannot convert to pdf',
+    'Unknown file type.',
+    'struct.error: unpack requires a buffer of 12 bytes',
+)
+
+
+def unsupported_caj_error(error: str) -> bool:
+    return any(marker in error for marker in UNSUPPORTED_CAJ_MARKERS)
+
+
 def conversion_error_class(exc: Exception) -> str:
     if isinstance(exc, ReaderConversionTimeout):
         return "conversion-timeout"
@@ -1901,7 +1916,12 @@ def convert_caj_family(source: Path, target: Path, work: Path) -> None:
         source_library = CAJ2PDF_DIR / library
         if source_library.is_file():
             shutil.copyfile(source_library, work / library)
-    run_checked(["python3", str(converter), "convert", str(source), "--output", str(target)], cwd=work)
+    try:
+        run_checked(["python3", str(converter), "convert", str(source), "--output", str(target)], cwd=work)
+    except ReaderConversionCommandError as error:
+        if unsupported_caj_error(str(error)):
+            raise UnsupportedCajSource(str(error)) from error
+        raise
     optimize_caj_pdf(target, work)
 
 

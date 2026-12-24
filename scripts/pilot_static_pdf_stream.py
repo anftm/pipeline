@@ -17,7 +17,8 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from .convert_reader_assets import convert_caj_family, validate_pdf_content
+    from .convert_reader_assets import (UnsupportedCajSource, convert_caj_family,
+                                        unsupported_caj_error, validate_pdf_content)
     from .pilot_office_stream import converted_output, run_libreoffice
     from .reader_assets import decode_search_payload, relative_path, source_url
     from .reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -27,7 +28,8 @@ try:
     from .shared import hash_file as stream_file_hash
     from . import office_symbol_fonts
 except ImportError:
-    from convert_reader_assets import convert_caj_family, validate_pdf_content
+    from convert_reader_assets import (UnsupportedCajSource, convert_caj_family,
+                                       unsupported_caj_error, validate_pdf_content)
     from pilot_office_stream import converted_output, run_libreoffice
     from reader_assets import decode_search_payload, relative_path, source_url
     from reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -54,6 +56,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bucket", default=BUCKET)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--retry-failures", action="store_true")
+    parser.add_argument("--failed-only", action="store_true",
+                        help="retry only sources with a previously recorded failure (requires --retry-failures)")
     parser.add_argument("--strict", action="store_true",
                         help="return a failure after checkpointing any source errors")
     return parser.parse_args()
@@ -99,11 +103,25 @@ def existing_index(bucket: str, token: str | None, root: str) -> dict:
     return read_index(bucket, f"{root}/index.json", token, "static-pdf-stream-index")
 
 
+def unsupported_caj_failure(entry: dict) -> bool:
+    if not isinstance(entry, dict) or entry.get('extension') not in {'caj', 'kdh', 'nh'}:
+        return False
+    if entry.get('failure_kind') == 'unsupported-source':
+        return True
+    error = entry.get('error')
+    return isinstance(error, str) and unsupported_caj_error(error)
+
+
 def handled(index: dict, key: str, revision: str, extension: str, *, retry_failures: bool) -> bool:
     """Keep scheduling and conversion aligned, including PPTX profile upgrades."""
     entries = list(index.get('files', []))
+    failures = list(index.get('failures', []))
     if not retry_failures:
-        entries += list(index.get('failures', []))
+        entries += failures
+    else:
+        # Terminal container-format failures remain visible in the index but
+        # cannot be repaired by retrying the same pinned converter.
+        entries += [entry for entry in failures if unsupported_caj_failure(entry)]
     return any(entry.get('key') == key and entry.get('source_revision') == revision
                and (extension != 'pptx' or entry.get('conversion_profile') == office_symbol_fonts.PROFILE)
                for entry in entries if isinstance(entry, dict))
@@ -124,8 +142,14 @@ def reusable_index(index: dict, extension: str) -> dict:
 
 
 def pending_sources(records: list[dict], index: dict, extension: str, token: str | None,
-                    *, retry_failures: bool = False) -> tuple[list[dict], set[str]]:
+                    *, retry_failures: bool = False, failed_only: bool = False) -> tuple[list[dict], set[str]]:
     """Reuse only matching-profile successful conversions with identical pinned LFS bytes."""
+    if failed_only:
+        if not retry_failures:
+            raise ValueError('failed_only requires retry_failures')
+        failure_keys = {entry.get('key') for entry in index.get('failures', [])
+                        if isinstance(entry, dict) and not unsupported_caj_failure(entry)}
+        records = [item for item in records if item['key'] in failure_keys]
     pending = [item for item in records if not handled(
         index, item['key'], item['revision'], extension, retry_failures=retry_failures)]
     unchanged = unchanged_sources(pending, reusable_index(index, extension), token)
@@ -238,23 +262,27 @@ def candidates_for_extension(selected, extension):
             for item in selected if item['extension'] == extension]
 
 
-def pending_categories(selected, planned, bucket, token, retry_failures):
+def pending_categories(selected, planned, bucket, token, retry_failures, failed_only=False):
     pending_keys, reused = set(), set()
     for extension in sorted({item['extension'] for item in selected}):
         candidates = candidates_for_extension(selected, extension)
         pending, unchanged = pending_sources(candidates, planned[f'documents/pdf/{extension}'], extension, token,
-                                             retry_failures=retry_failures)
+                                             retry_failures=retry_failures, failed_only=failed_only)
         pending_keys.update(item['key'] for item in pending)
         reused.update(unchanged)
     return pending_keys, reused
 
 
 def record_failure(failures, item, key, attempted_at, error):
+    message = f"{type(error).__name__}: {error}"
+    unsupported = isinstance(error, UnsupportedCajSource) or (
+        item['extension'] in {'caj', 'kdh', 'nh'} and unsupported_caj_error(str(error)))
     failures[key] = {"key": key, "repo": item["repo"], "path": item["path"],
                      "extension": item["extension"], "source_revision": item["revision"],
                      **({'conversion_profile': office_symbol_fonts.PROFILE} if item['extension'] == 'pptx' else {}),
+                     **({'failure_kind': 'unsupported-source'} if unsupported else {}),
                      "checkpointed_at": attempted_at,
-                     "error": f"{type(error).__name__}: {error}"[:1000]}
+                     "error": message[:1000]}
     print(f"failed: {item['repo']}/{item['path']}: {type(error).__name__}: {error}")
 
 
@@ -373,6 +401,8 @@ def main() -> int:
     args = parse_args()
     if args.limit < 0:
         raise ValueError("limit must be non-negative")
+    if getattr(args, 'failed_only', False) and not args.retry_failures:
+        raise ValueError("--failed-only requires --retry-failures")
     extension = args.extension.lower().lstrip(".")
     if extension != "all" and extension not in EXTENSIONS:
         raise ValueError(f"unsupported static PDF extension: {extension}")
@@ -385,7 +415,8 @@ def main() -> int:
         root = Path(directory)
         by_category, category_uploads = {}, {}
         planned = planned_indexes(selected, args.bucket, token)
-        pending_keys, reused = pending_categories(selected, planned, args.bucket, token, args.retry_failures)
+        pending_keys, reused = pending_categories(selected, planned, args.bucket, token, args.retry_failures,
+                                                  failed_only=getattr(args, 'failed_only', False))
         print(f"unchanged_by_source_sha={len(reused)} pending={len(pending_keys)}", flush=True)
         attempted, category_tombstones = build_pending(
             selected, pending_keys, args, root, token, entries, failures,
