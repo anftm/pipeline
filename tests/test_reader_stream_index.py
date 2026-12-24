@@ -616,6 +616,7 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertEqual(set(inputs['extension']['options']), {'all', 'epub', 'mobi', 'azw3', 'fb2'})
         self.assertEqual(inputs['limit']['default'], '1')
         self.assertFalse(inputs['apply']['default'])
+        self.assertFalse(inputs['failed_only']['default'])
         self.assertEqual(workflow['jobs']['ebook-stream']['concurrency']['group'],
                          'reader-sidecar-shard-${{ matrix.shard }}')
         self.assertEqual(workflow['jobs']['finalize']['concurrency']['group'], 'reader-sidecar')
@@ -633,6 +634,7 @@ class FormatProducerRegressionTests(unittest.TestCase):
         self.assertIn('^[1-3]$', commands)
         self.assertNotIn('${{ inputs.limit', commands)
         self.assertIn('--apply --strict', commands)
+        self.assertIn('--failed-only', commands)
 
     def test_media_retry_does_not_reuse_an_older_same_sha_success(self):
         key = 'VoiceOfML/Test\0bad.wma'

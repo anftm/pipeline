@@ -51,6 +51,11 @@ on:
         required: true
         default: false
         type: boolean
+      failed_only:
+        description: Retry only previously recorded failures (requires retry_failures)
+        required: false
+        default: false
+        type: boolean
       profile_upgrade:
         description: Rebuild reviewed ebook v10 navigation profiles (guarded automation only)
         required: false
@@ -119,6 +124,8 @@ jobs:
           APPLY: ${{ inputs.apply }}
           EXTENSION: ${{ inputs.extension }}
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
+          RETRY_FAILURES: ${{ inputs.retry_failures }}
+          FAILED_ONLY: ${{ inputs.failed_only }}
           READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
@@ -157,6 +164,10 @@ jobs:
             if [[ "${PROFILE_UPGRADE:-}" == 'true' ]]; then
               [[ "${READER_EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' && "$EXTENSION" =~ ^(epub|mobi|azw3|fb2)$ ]]
             fi
+          fi
+          if [[ "${FAILED_ONLY:-false}" == 'true' && "${RETRY_FAILURES:-false}" != 'true' ]]; then
+            echo 'failed_only requires retry_failures=true' >&2
+            exit 1
           fi
           [[ "$GITHUB_REF" == 'refs/heads/main' ]]
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/reader-ebook-stream.yml@refs/heads/main" ]]
@@ -484,6 +495,7 @@ jobs:
           MAX_SOURCE_BYTES: ${{ inputs.max_source_bytes || '0' }}
           WORKERS: ${{ inputs.workers || '1' }}
           RETRY_FAILURES: ${{ inputs.retry_failures }}
+          FAILED_ONLY: ${{ inputs.failed_only }}
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
           AUTOMATION_ID: ${{ inputs.automation_id }}
           DEFER_UNIFY: ${{ inputs.defer_unify }}
@@ -507,6 +519,7 @@ jobs:
             fi
           fi
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi
+          if [[ "$FAILED_ONLY" == "true" ]]; then args+=(--failed-only); fi
           python scripts/pilot_epub_chapters.py "${args[@]}"
 
   finalize:
