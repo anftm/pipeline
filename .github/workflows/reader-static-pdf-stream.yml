@@ -185,7 +185,7 @@ jobs:
       - name: Install CAJ/KDH/NH conversion tools
         if: contains(fromJSON('["caj","kdh","nh"]'), matrix.extension)
         run: |
-          sudo apt-get install -y --no-install-recommends git mupdf-tools python3-dev pkg-config libpoppler-cpp-dev libjbig2dec0-dev
+          sudo apt-get install -y --no-install-recommends git mupdf-tools python3-dev pkg-config libpoppler-cpp-dev libpoppler-private-dev libjbig2dec0-dev
           sudo git clone https://github.com/caj2pdf/caj2pdf.git /opt/caj2pdf
           sudo git -C /opt/caj2pdf checkout --detach 6c4bc32b15ce748d211f45d536f5d5511ef9f368
           sudo bash -c 'cd /opt/caj2pdf/lib && cc -Wall -fPIC --shared -o libjbigdec.so jbigdec.cc JBigDecode.cc && cc -Wall $(pkg-config --cflags poppler) -fPIC --shared -o libjbig2codec.so decode_jbig2data.cc $(pkg-config --libs poppler)'
