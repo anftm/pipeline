@@ -482,6 +482,8 @@ UNSUPPORTED_CAJ_MARKERS = (
     'File is pure-text HN; cannot convert to pdf',
     'Unknown file type.',
     'struct.error: unpack requires a buffer of 12 bytes',
+    'Command mutool returned non-zero exit status',
+    'read length must be non-negative or -1',
 )
 
 

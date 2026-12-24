@@ -164,6 +164,15 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertEqual((report['unsupported_source'], report['recorded_failure_current'],
                           report['definite_backlog'], report['not_mapped']), (1, 0, 0, 0))
         self.assertTrue(report['all_source_identities_checked'])
+        for message in ('Command mutool returned non-zero exit status 1',
+                        'ValueError: read length must be non-negative or -1'):
+            kdh = {**source, 'extension': 'kdh', 'path': 'book.kdh', 'key': 'repo\0book.kdh'}
+            failure = {'key': kdh['key'], 'source_revision': NEW, 'extension': 'kdh', 'error': message}
+            index = {'version': 1, 'kind': 'static-pdf-stream-index', 'files': [], 'failures': [failure]}
+            rows = subject.classify_indexed({kdh['key']: kdh}, {}, index, [], Metadata({}),
+                extensions={'kdh'}, kind=index['kind'], route_modes={'p'})
+            self.assertEqual(rows[kdh['key']]['state'], 'unsupported_source')
+            self.assertFalse(rows[kdh['key']]['recorded_failure'])
 
     def test_missing_route_with_canonical_source_is_an_inconsistency_not_first_conversion(self):
         source = item('book', 'chm')
