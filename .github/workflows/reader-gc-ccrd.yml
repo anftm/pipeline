@@ -81,6 +81,7 @@ jobs:
                 --output output/gc/ccrd-ocr-gc.json)
           if [[ "$APPLY" == true ]]; then args+=(--apply); fi
           if [[ "$INCLUDE_STAGING" == true ]]; then args+=(--include-staging); fi
+          if [[ "$SCOPE" == legacy-generations ]]; then args+=(--verify-collection-pins); fi
           python -u scripts/reader_gc_ccrd.py "${args[@]}"
       - uses: actions/cache/save@v4
         if: always()

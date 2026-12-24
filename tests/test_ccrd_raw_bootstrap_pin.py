@@ -403,6 +403,56 @@ class BootstrapPinTests(unittest.TestCase):
             store.delete.assert_not_called()
             store.put_json.assert_not_called()
 
+    def test_collection_pin_verification_enables_legacy_collection_after_member_proof(self):
+        path, manifest, objects, _ = self.complete_pin()
+        legacy, _ = self.fixture_stores(objects)
+        legacy.delete = Store.delete.__get__(legacy)
+        legacy.put_json = Store.put_json.__get__(legacy)
+        with patch.object(gc.reader_gc_chm_window, 'require_clear'):
+            plan = gc.legacy_plan(legacy, keep_generations=1, verify_live=False,
+                                  verify_collection_pins=True)
+            self.assertEqual(plan['verified_collection_pins'], [path])
+            self.assertNotIn('verified_bootstrap_pins', plan)
+            self.assertFalse(plan['deletion_enabled'])
+            pinned_index_paths = {p for p in objects if p.startswith(gc.INDEX_PREFIXES)}
+            self.assertLessEqual(pinned_index_paths, plan['protected_sizes'].keys())
+            self.assertIn('generations/gen-orphan/CCRD.sqlite3', plan['candidates'])
+            gc.legacy_apply(legacy, plan)
+        self.assertTrue(plan['complete'])
+        self.assertNotIn('generations/gen-orphan/CCRD.sqlite3', legacy.objects)
+        self.assertTrue(pinned_index_paths <= legacy.objects.keys())
+        self.assertIn(path, legacy.objects)
+
+    def test_collection_pin_verification_fails_closed_on_member_drift(self):
+        path, manifest, objects, activation = self.complete_pin()
+        changed = activation['base_metadata']['path']
+        objects[changed] = b'x' * len(objects[changed])
+        legacy, _ = self.fixture_stores(objects)
+        with self.assertRaisesRegex(gc.Blocker, 'bootstrap pin verification SHA-256 mismatch'):
+            gc.legacy_plan(legacy, keep_generations=1, verify_live=False,
+                           verify_collection_pins=True)
+        legacy.delete.assert_not_called()
+        legacy.put_json.assert_not_called()
+
+    def test_collection_pin_verification_without_pins_allows_normal_collection(self):
+        legacy, _, _ = build_legacy(orphan=True)
+        with patch.object(gc.reader_gc_chm_window, 'require_clear'):
+            plan = gc.legacy_plan(legacy, keep_generations=1, verify_live=False,
+                                  verify_collection_pins=True)
+        self.assertEqual(plan['verified_collection_pins'], [])
+        self.assertIn('generations/gen-orphan/CCRD.sqlite3', plan['candidates'])
+
+    def test_cli_collection_pin_mode_requires_legacy_scope_and_is_exclusive(self):
+        with patch.object(gc, 'HubBucketStore') as legacy_store:
+            for argv in (
+                    ['--scope', 'ocr', '--verify-collection-pins'],
+                    ['--scope', 'legacy-generations', '--verify-bootstrap-pins',
+                     '--verify-collection-pins']):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as err:
+                    gc.main(argv)
+                self.assertEqual(err.exception.code, 2)
+        legacy_store.assert_not_called()
+
     def test_incomplete_drifted_and_unknown_bytes_fail_closed(self):
         path, manifest, good, activation = self.complete_pin()
         db = next(p for p in good if p.startswith('indexes/newspapers/'))

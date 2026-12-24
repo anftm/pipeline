@@ -1184,8 +1184,11 @@ def legacy_live(client, pointer):
     return {"bucket": bucket, "counts": counts, "checked_at": now()}
 
 
-def index_control_pins(store, *, bootstrap_pins=None):
-    """Collect declared index refs; only a verification report may inspect v2 members."""
+def index_control_pins(store, *, bootstrap_pins=None, collection_pins=None):
+    """Collect declared index refs; verification modes may inspect v2 pin members."""
+    if bootstrap_pins is not None and collection_pins is not None:
+        raise ValueError('bootstrap report and collection pin verification are mutually exclusive')
+    pin_records = bootstrap_pins if bootstrap_pins is not None else collection_pins
     paths = store.list_files(BUCKET, ('control/',))
     hashes, refs = {}, {}
     for path in sorted(paths):
@@ -1193,14 +1196,14 @@ def index_control_pins(store, *, bootstrap_pins=None):
         payload, raw = read_json(store, path, cached=not is_pin)
         hashes[path] = digest(raw)
         declared = schema(payload, path)
-        if bootstrap_pins is not None and is_pin:
+        if pin_records is not None and is_pin:
             if payload['kind'] != raw_pin.BOOTSTRAP_KIND:
                 raise Blocker('raw staging pin member verification only supports v2 bootstrap pins')
-            bootstrap_pins[path] = len(raw), declared
+            pin_records[path] = len(raw), declared
         for ref in declared:
             key = ref['path']
             if ref['bucket'] == BUCKET and key.startswith(INDEX_PREFIXES):
-                if (bootstrap_pins is not None and key in refs
+                if (pin_records is not None and key in refs
                         and _index_identity(refs[key]) != _index_identity(ref)):
                     raise Blocker('conflicting index control pin member identity: ' + key)
                 refs[key] = ref
@@ -1220,6 +1223,19 @@ def _bootstrap_verification(store, bootstrap_pins):
             verification['consistency'] = 'separate object observations, not an atomic snapshot'
         except bootstrap_retention.VerificationError as error:
             raise Blocker(str(error)) from None
+    return verification
+
+
+def _collection_verification(store, collection_pins):
+    verification = {}
+    if collection_pins is not None:
+        verification['verified_collection_pins'] = []
+        if collection_pins:
+            try:
+                verification['verified_collection_pins'] = bootstrap_retention.verify_closure(
+                    store, collection_pins)
+            except bootstrap_retention.VerificationError as error:
+                raise Blocker(str(error)) from None
     return verification
 
 
@@ -1339,28 +1355,33 @@ def _validate_legacy_retention(keep_generations, limit):
         raise ValueError("limit must not be negative")
 
 
-def _legacy_control_pins(store, sizes, active_refs, bootstrap_pins):
-    control_hashes, control_refs = index_control_pins(store, bootstrap_pins=bootstrap_pins)
-    if bootstrap_pins is None and any(path.startswith(raw_pin.PIN_PREFIX) for path in control_hashes):
+def _legacy_control_pins(store, sizes, active_refs, bootstrap_pins, *, collection_pins=None):
+    control_hashes, control_refs = index_control_pins(
+        store, bootstrap_pins=bootstrap_pins, collection_pins=collection_pins)
+    pin_records = bootstrap_pins if bootstrap_pins is not None else collection_pins
+    if pin_records is None and any(path.startswith(raw_pin.PIN_PREFIX) for path in control_hashes):
         raise Blocker('raw staging pin member verification is report-only; collection remains blocked')
     for ref in control_refs.values():
         require_member(sizes, ref, 'index control pin')
     pinned_identities = {ref['path']: _index_identity(ref)
-                         for _, refs in (bootstrap_pins or {}).values() for ref in refs}
+                         for _, refs in (pin_records or {}).values() for ref in refs}
     for path in pinned_identities.keys() & active_refs.keys():
         _check_pin_identity(pinned_identities, path, _index_identity(active_refs[path]))
     return control_hashes, control_refs, pinned_identities
 
 
 def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=True,
-                verify_bootstrap_pins=False):
+                verify_bootstrap_pins=False, verify_collection_pins=False):
+    if verify_bootstrap_pins and verify_collection_pins:
+        raise ValueError('bootstrap report and collection pin verification are mutually exclusive')
     _validate_legacy_retention(keep_generations, limit)
     pointer, pointer_raw, active_refs, active_dirs = legacy_pointer(store)
     sizes, dirs = legacy_tree(store)
     manifests = _legacy_plan_manifests(store, sizes, dirs, active_refs, active_dirs)
     bootstrap_pins = {} if verify_bootstrap_pins else None
+    collection_pins = {} if verify_collection_pins else None
     control_hashes, control_refs, pinned_identities = _legacy_control_pins(
-        store, sizes, active_refs, bootstrap_pins)
+        store, sizes, active_refs, bootstrap_pins, collection_pins=collection_pins)
     protected = set(active_refs)
     protected.update(control_refs)
     _protect_active_index(pointer, pointer_raw, active_dirs, manifests, dirs, protected)
@@ -1372,6 +1393,7 @@ def legacy_plan(store, *, keep_generations=2, limit=0, client=None, verify_live=
                                                verify_bootstrap_pins=verify_bootstrap_pins)
     live = legacy_live(client, pointer) if verify_live else None
     verification = _bootstrap_verification(store, bootstrap_pins)
+    verification.update(_collection_verification(store, collection_pins))
     if store.read_bytes(BUCKET, LEGACY_CURRENT) != pointer_raw:
         raise Blocker("legacy CCRD pointer changed during planning")
 
@@ -1432,9 +1454,19 @@ def _deny_bootstrap_report(report, message='bootstrap pin verification reports c
 
 
 def _verify_legacy_control_pins(store, report):
-    observed_control = index_control_pins(store)[0]
-    if any(path.startswith(raw_pin.PIN_PREFIX) for path in observed_control):
+    collection_pins = {} if 'verified_collection_pins' in report else None
+    observed_control, _ = index_control_pins(store, collection_pins=collection_pins)
+    if collection_pins is None and any(path.startswith(raw_pin.PIN_PREFIX) for path in observed_control):
         raise Blocker('raw staging pin member verification is report-only; collection remains blocked')
+    if collection_pins is not None:
+        verified = report.get('verified_collection_pins')
+        if not isinstance(verified, list) or sorted(collection_pins) != sorted(verified):
+            raise Blocker('raw staging pin verification did not cover every observed pin')
+        if collection_pins:
+            try:
+                bootstrap_retention.verify_closure(store, collection_pins)
+            except bootstrap_retention.VerificationError as error:
+                raise Blocker(str(error)) from None
     if observed_control != report['control_hashes']:
         raise Blocker('index control references changed during deletion')
 
@@ -1521,8 +1553,12 @@ def write_output(path, report):
 
 
 def _check_bootstrap_flag(parser, args):
+    if args.verify_bootstrap_pins and args.verify_collection_pins:
+        parser.error('--verify-bootstrap-pins and --verify-collection-pins are mutually exclusive')
     if args.verify_bootstrap_pins and (args.apply or args.scope != 'legacy-generations'):
         parser.error('--verify-bootstrap-pins requires a read-only legacy-generations plan')
+    if args.verify_collection_pins and args.scope != 'legacy-generations':
+        parser.error('--verify-collection-pins requires legacy-generations scope')
 
 
 def _parse_args(argv):
@@ -1533,6 +1569,8 @@ def _parse_args(argv):
                         help="delete after planning; default is plan only")
     parser.add_argument("--verify-bootstrap-pins", action="store_true",
                         help="legacy plan only: stream and verify v2 pin members without authorizing collection")
+    parser.add_argument("--verify-collection-pins", action="store_true",
+                        help="legacy scope: verify v2 pin members before authorizing collection")
     parser.add_argument("--keep-generations", type=int, default=2,
                         help="total retained generations including current; OCR minimum 2, legacy minimum 1")
     parser.add_argument("--limit", type=int, default=0,
@@ -1574,7 +1612,8 @@ def _cli_plan(args, store, client):
     if args.scope == "legacy-generations":
         return legacy_plan(store, keep_generations=args.keep_generations, limit=args.limit,
                            client=client, verify_live=not args.skip_live,
-                           verify_bootstrap_pins=args.verify_bootstrap_pins)
+                           verify_bootstrap_pins=args.verify_bootstrap_pins,
+                           verify_collection_pins=args.verify_collection_pins)
     return plan(store, keep_generations=args.keep_generations, limit=args.limit,
                 include_staging=args.include_staging, client=client,
                 verify_live=not args.skip_live, verify_contents=args.verify_contents)
@@ -1637,6 +1676,8 @@ def _blocked_plan_report(args, plan_kind, reason):
               "deletion_enabled": False, "applied": False}
     if args.verify_bootstrap_pins:
         report['verified_bootstrap_pins'] = []
+    if args.verify_collection_pins:
+        report['verified_collection_pins'] = []
     return report
 
 
@@ -1664,7 +1705,7 @@ def main(argv=None):
             write_output(args.output, report)
             print(json.dumps({"scope": args.scope, "blockers": report["blockers"]},
                              ensure_ascii=False, indent=2))
-            return 2 if args.apply or args.verify_bootstrap_pins else 0
+            return 2 if args.apply or args.verify_bootstrap_pins or args.verify_collection_pins else 0
         write_output(args.output, report)
         if args.apply:
             _journaled_apply(args, store, report, client)
