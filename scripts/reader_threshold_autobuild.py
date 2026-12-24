@@ -143,7 +143,8 @@ def production_formats(summary):
     return {ext: {'workflow': _production_workflow(row, rows[ext], daily),
                   'completion_scope': row['completion_scope'], 'warnings': row['warnings']}
             for ext, row in plan['formats'].items()
-            if ext not in SUPPORTED and row['state'] == 'triggered' and rows[ext]['threshold_exceeded']}
+            if (ext not in SUPPORTED or rows[ext]['profile_outdated'] > 0)
+            and row['state'] == 'triggered' and rows[ext]['threshold_exceeded']}
 
 
 def _eligible_formats(summary):

@@ -252,7 +252,7 @@ def _pending_items(args: argparse.Namespace, revisions: dict, previous: dict,
             if not args.retry_failures:
                 completed.update({entry['key']: entry.get('source_revision')
                                   for entry in previous.get('failures', [])})
-            completed.update({entry['key']: entry.get('source_revision') for entry in direct_entries})
+            completed.update({entry['key']: entry.get('source_revision') for entry in eligible_direct})
             reuse_files = [entry for entry in previous.get('files', [])
                            if entry['key'] not in failed_keys and entry.get('profile') == profile]
     candidates = [item for item in select_records(args.search_data, revisions, args.kind,

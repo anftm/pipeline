@@ -65,6 +65,17 @@ class ModernMediaContractTests(unittest.TestCase):
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, proven, None)
         self.assertEqual([item["path"] for item in selected], ["c.wma"])
+        large_proof = {**proof, "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
+        proven_large = {**previous, "native_direct": [large_proof]}
+        with patch.object(media, "select_records", return_value=items), \
+                patch.object(media, "unchanged_sources", return_value=set()):
+            selected, _ = media._pending_items(args, {}, proven_large, None)
+        self.assertEqual([item["path"] for item in selected], ["c.wma", "d.mp3"])
+        args.upgrade_profiles = True
+        with patch.object(media, "select_records", return_value=items), \
+                patch.object(media, "unchanged_sources", return_value=set()):
+            selected, _ = media._pending_items(args, {}, proven_large, None)
+        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma", "d.mp3"])
 
     def test_forced_modern_contract_transcodes_non_native_source(self):
         def fake_convert(queue_item, bundle, **kwargs):

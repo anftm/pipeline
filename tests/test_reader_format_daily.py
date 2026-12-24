@@ -1388,6 +1388,25 @@ class EbookProfileLaneTests(unittest.TestCase):
         self.assertEqual(result['formats']['epub']['state'], 'complete')
         self.assertEqual(result['formats']['chm']['state'], 'complete')
 
+    def test_media_profile_backlog_uses_upgrade_profiles_worker(self):
+        before = summary(0, 'mp3', sources=30, source_content_unchanged=30,
+                         profile_outdated=2, definite_backlog=2)
+        after = summary(0, 'mp3')
+        self.refresh.side_effect = [before, after]
+        result = self.controller(parent_run_id=123).run(before)
+        self.assertEqual(result['status'], 'complete')
+        producers = [post for post in self.api.posts if post[0] != subject.PUBLISH]
+        self.assertEqual([post[0] for post in producers], ['reader-media-stream.yml'])
+        inputs = producers[0][1]
+        self.assertEqual(inputs['upgrade_profiles'], 'true')
+        self.assertEqual(inputs['extension'], 'mp3')
+        self.assertEqual(inputs['kind'], 'audio')
+        self.assertEqual(inputs['limit'], '200')
+        self.assertNotIn('profile_upgrade', inputs)
+        self.assertEqual(subject.producer_inputs(
+            'mp4', 'b' * 32, expected_sha=HEAD, search_generation=SEARCH,
+            profile_upgrade=True)['upgrade_profiles'], 'true')
+
     def test_ebook_profile_plan_requires_explicit_lane_for_predecessor_profiles(self):
         report = summary(0, 'mobi', profile_outdated=1, definite_backlog=1)
         self.assertEqual(subject.plan(report)['formats']['mobi']['state'], 'blocked')

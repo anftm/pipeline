@@ -287,10 +287,17 @@ def producer_inputs(extension, automation_id, *, expected_sha, search_generation
     if (not _workflow or not OPERATION_ID.fullmatch(automation_id)
             or not SHA.fullmatch(expected_sha) or not GENERATION.fullmatch(search_generation)):
         raise ValueError('invalid producer operation')
+    media_profile = profile_upgrade and family == 'media'
     if profile_upgrade:
-        if family not in {'ebook', 'chm'} or boost_limit is not None:
-            raise ValueError('ebook profile producer requires an ebook or CHM extension without boost')
-        limit = EBOOK_PROFILE_BATCH_LIMIT
+        if family in {'ebook', 'chm'}:
+            if boost_limit is not None:
+                raise ValueError('ebook profile producer requires an ebook or CHM extension without boost')
+            limit = EBOOK_PROFILE_BATCH_LIMIT
+        elif media_profile:
+            if boost_limit is not None:
+                raise ValueError('media profile producer requires a media extension without boost')
+        else:
+            raise ValueError('profile upgrade producer requires a supported format without boost')
     elif boost_limit is not None:
         boost.byte_budget(extension, boost_limit)
         limit = boost_limit
@@ -301,9 +308,12 @@ def producer_inputs(extension, automation_id, *, expected_sha, search_generation
     else:
         inputs.update(extension=extension, retry_failures='false')
     if profile_upgrade:
-        inputs['workers'] = str(EBOOK_PROFILE_WORKERS)
-        if family == 'ebook':
-            inputs['profile_upgrade'] = 'true'
+        if media_profile:
+            inputs['upgrade_profiles'] = 'true'
+        else:
+            inputs['workers'] = str(EBOOK_PROFILE_WORKERS)
+            if family == 'ebook':
+                inputs['profile_upgrade'] = 'true'
     if boost_limit is not None:
         inputs['boost_canary'] = 'true'
     if family == 'image':
@@ -1120,11 +1130,14 @@ class Controller:
                                         'parent_run_id': int(self.parent_run_id)}, separators=(',', ':'))},
                           ext, 'web-profile')
             return
+        media_profile = FORMATS[ext][0] == 'media' and row['profile_outdated'] > 0
+        if media_profile and self.boost_canary is not None:
+            raise RuntimeError('ordinary canary cannot publish profile work')
         producer_id = self.new_id()
         self.dispatch(FORMATS[ext][1], producer_inputs(
             ext, producer_id, expected_sha=self.expected_sha,
             search_generation=baseline['search_generation'], boost_limit=boost_limit,
-            profile_upgrade=self.ebook_profile_only), ext, 'producer')
+            profile_upgrade=self.ebook_profile_only or media_profile), ext, 'producer')
         self.dispatch(PUBLISH, {'operation': 'unify', 'apply': 'true',
                                 'automation_id': self.new_id()}, ext, 'unify')
 

@@ -185,6 +185,18 @@ class ThresholdBuildTests(unittest.TestCase):
                 self.assertEqual(subject.decision(value), [])
                 self.assertEqual(subject.blocked(value), [extension])
 
+    def test_media_profile_upgrade_routes_to_production_media_worker(self):
+        from tests.test_reader_format_daily import summary as full_summary
+        value = summary({'epub': 0, 'jpg': 0, 'mp3': 0})
+        value['formats'] = full_summary(0, 'mp3', profile_outdated=10,
+                                        definite_backlog=10)['formats']
+        for row in value['formats']:
+            row['threshold_exceeded'] = row['definite_backlog'] >= 10
+        self.assertEqual(subject.decision(value), [])
+        self.assertEqual(subject.production_formats(value)['mp3']['workflow'],
+                         'reader-media-stream.yml')
+        self.assertEqual(subject.blocked(value), [])
+
     def test_profile_counts_are_required_and_deferred_profiles_remain_distinct(self):
         value=summary({'epub':10})
         row=value['formats'][0]
