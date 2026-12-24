@@ -189,8 +189,6 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "FOLDER_BROWSER_FILE", root / "browser.json"), \
                     patch.object(self.module, "get_repo_sha", return_value="b" * 40), \
                     patch.object(self.module, "http_get_text", return_value="Book.docx\n"), \
-                    patch.object(self.module, "mzdbl_records", return_value=[
-                        self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                     patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
                         {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
                          "Size": 1, "HasTxt": False}]), \
@@ -238,8 +236,6 @@ class FetchAndParseTests(unittest.TestCase):
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
-                 patch.object(self.module, "mzdbl_records", return_value=[
-                     self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                  patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
                      {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
                       "Size": 1, "HasTxt": False}]), \
@@ -269,8 +265,6 @@ class FetchAndParseTests(unittest.TestCase):
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
                  patch.object(self.module, "http_get_text", side_effect=get_text), \
-                 patch.object(self.module, "mzdbl_records", return_value=[
-                     self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                  patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
                      {"Repo": repo, "File": "TreeItem", "Extension": "pdf", "Folder": [],
                       "Size": 1, "HasTxt": False}]), \
@@ -342,8 +336,6 @@ class FetchAndParseTests(unittest.TestCase):
                     patch.object(self.module, "FOLDER_BROWSER_FILE", temporary_path / "folder_browser.json"), \
                     patch.object(self.module, "get_repo_sha", return_value="captured-sha"), \
                     patch.object(self.module, "http_get_text", side_effect=get_text), \
-                    patch.object(self.module, "mzdbl_records", return_value=[
-                        self.module.parse_one_line('Article.md', self.module.MZDBL, {})]), \
                     patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
                         {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
                          "Size": 1, "HasTxt": False}]) as tree_records, \

@@ -9,11 +9,11 @@ PREVIOUS_SOURCES = (
 )
 MZDBL = 'VoiceOfML/MZDBL-Library'
 ADDED_SOURCES = ('VoiceOfML/Scan-m', MZDBL)
-# Tree-backed sources read pinned Hub listings rather than committed catalogues.
-CATALOG_TREE_SOURCES = ('VoiceOfML/VOMEDIA', 'VoiceOfML/VOMPAPER', 'VoiceOfML/CCRD')
-NEW_SOURCES = CATALOG_TREE_SOURCES
-TREE_SOURCES = (MZDBL, *CATALOG_TREE_SOURCES)
-SOURCES = PREVIOUS_SOURCES + ('VoiceOfML/Scan-m',) + CATALOG_TREE_SOURCES + (MZDBL,)
+# Only CCRD uses pinned Hub listings/names.txt instead of committed catalogues.
+CATALOG_TREE_SOURCES = ('VoiceOfML/CCRD',)
+NEW_SOURCES = ('VoiceOfML/VOMEDIA', 'VoiceOfML/VOMPAPER', 'VoiceOfML/CCRD')
+TREE_SOURCES = CATALOG_TREE_SOURCES
+SOURCES = PREVIOUS_SOURCES + ('VoiceOfML/Scan-m',) + NEW_SOURCES + (MZDBL,)
 PUBLISHED_BASELINES = (
     PREVIOUS_SOURCES,
     PREVIOUS_SOURCES + ADDED_SOURCES,

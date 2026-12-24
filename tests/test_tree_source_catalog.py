@@ -13,7 +13,7 @@ from scripts import (
     search_generation, search_snapshot, sync_to_pages, sync_to_space,
 )
 
-REPO = 'VoiceOfML/VOMEDIA'
+REPO = 'VoiceOfML/CCRD'
 REVISION = 'a' * 40
 BASE = f'{fetch.API_DATASETS}/{REPO}/tree/{REVISION}'
 FIRST = f'{BASE}?recursive=true&limit=1000'
@@ -187,16 +187,16 @@ class TreeSourceCatalogTests(unittest.TestCase):
         self.assertEqual(len(payload['rc'][0]), 7)
         mapped_index = next(i for i, row in enumerate(payload['rc']) if row[1] == '第一篇文章')
         browser = fetch.build_folder_tree(records)['browser']
-        self.assertEqual(browser['VoiceOfML/VOMEDIA']['根／目录/甲类目录']['files'][0]['storage'],
+        self.assertEqual(browser[REPO]['根／目录/甲类目录']['files'][0]['storage'],
                          '0/0/000000.txt')
-        encoded_browser = fetch.encode_folder_browser({'VoiceOfML/VOMEDIA': browser['VoiceOfML/VOMEDIA']})
-        self.assertEqual(encoded_browser['VoiceOfML/VOMEDIA']['根／目录/甲类目录']['f'][0]['p'],
+        encoded_browser = fetch.encode_folder_browser({REPO: browser[REPO]})
+        self.assertEqual(encoded_browser[REPO]['根／目录/甲类目录']['f'][0]['p'],
                          '0/0/000000.txt')
         plain = [{'Repo': REPO, 'File': 'plain', 'Extension': 'jpg', 'Folder': ['x'],
                   'Size': 1, 'HasTxt': False}]
         self.assertNotIn('p', fetch.encode_folder_browser(
-            {'VoiceOfML/VOMEDIA': fetch.build_folder_tree(plain)['browser']['VoiceOfML/VOMEDIA']}
-        )['VoiceOfML/VOMEDIA']['x']['f'][0])
+            {REPO: fetch.build_folder_tree(plain)['browser'][REPO]}
+        )[REPO]['x']['f'][0])
 
         for adapter in (sync_to_pages, sync_to_space):
             decoded = adapter.decode_search_payload(payload)
@@ -255,7 +255,7 @@ class TreeSourceCatalogTests(unittest.TestCase):
                 initial = json.loads((root / 'stage' / surface / 'initial/global.json').read_bytes())
                 self.assertEqual(sorted(item['Storage'] for item in initial['results']),
                                  ['0/0/000000.txt', '0/0/000001.txt', '0/1/000000.JPG', '0/1/raw.jpg'])
-                sidebar = json.loads((root / 'stage' / surface / 'sidebar/repos/VOMEDIA.json').read_bytes())
+                sidebar = json.loads((root / 'stage' / surface / 'sidebar/repos/CCRD.json').read_bytes())
                 self.assertEqual(sidebar['files'], [])
                 self.assertEqual([folder['n'] for folder in sidebar['folders']], ['根／目录'])
 
