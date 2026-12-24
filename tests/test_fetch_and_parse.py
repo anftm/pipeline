@@ -119,7 +119,7 @@ class FetchAndParseTests(unittest.TestCase):
 
         with patch.object(self.module, "http_get_json", return_value={}), \
              patch.object(urllib.request, "urlopen", return_value=response):
-            result = self.module.get_repo_sha("VoiceOfML/VOMEBOOK", "token")
+            result = self.module.get_repo_sha("VoiceOfML/External", "token")
 
         self.assertEqual(result, "fallback-sha")
 
@@ -222,52 +222,48 @@ class FetchAndParseTests(unittest.TestCase):
             self.assertEqual(action_output.read_text(encoding="utf-8"), "data_changed=false\n")
             self.assertEqual(json.loads(state_file.read_text(encoding="utf-8")), original_state)
 
-    def test_main_stops_when_a_source_catalog_is_unavailable(self):
+    def test_main_stops_when_a_source_tree_is_unavailable(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary_path = Path(temporary)
             state_file = temporary_path / "commits.json"
             output_file = temporary_path / "search.json"
             state_file.write_text(json.dumps({repo: "old-sha" for repo in self.module.REPOS}), encoding="utf-8")
 
-            def get_text(url, _token):
-                return "" if self.module.REPOS[0] in url else "A docx\n"
+            def get_records(repo, _revision, _token):
+                if repo == self.module.REPOS[0]:
+                    return None
+                return [{"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
+                         "Size": 1, "HasTxt": False}]
 
             with patch.object(self.module, "STATE_FILE", state_file), \
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
-                 patch.object(self.module, "http_get_text", side_effect=get_text), \
-                 patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
-                     {"Repo": repo, "File": "Item", "Extension": "pdf", "Folder": [],
-                      "Size": 1, "HasTxt": False}]), \
-                 patch.object(self.module, "tree_records", return_value=[]), \
-                 patch.object(self.module, "batch_get_sizes", return_value={}), \
+                 patch.object(self.module, "http_get_text", side_effect=AssertionError("must use trees")), \
+                 patch.object(self.module, "tree_source_records", side_effect=get_records), \
                  patch.dict(os.environ, {"FORCE_SYNC": "true"}, clear=True):
                 result = self.module.main()
 
             self.assertEqual(result, 1)
             self.assertFalse(output_file.exists())
 
-    def test_missing_catalog_falls_back_to_the_repository_tree(self):
+    def test_missing_catalog_for_a_legacy_source_falls_back_to_the_repository_tree(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary_path = Path(temporary)
             state_file = temporary_path / "commits.json"
             output_file = temporary_path / "search.json"
-            state_file.write_text(json.dumps({repo: "old-sha" for repo in self.module.REPOS}), encoding="utf-8")
+            repo = "VoiceOfML/Legacy"
+            state_file.write_text(json.dumps({repo: "old-sha"}), encoding="utf-8")
             tree = [{"type": "file", "path": "丛书/第一卷.pdf", "size": 10},
                     {"type": "file", "path": "README.md", "size": 1},
                     {"type": "directory", "path": "丛书", "size": 0}]
 
-            def get_text(url, _token):
-                # Only the broken catalogue repo 404s; others still use text.
-                return "" if self.module.REPOS[0] in url else "A docx\n"
-
-            with patch.object(self.module, "STATE_FILE", state_file), \
+            with patch.object(self.module, "REPOS", [repo]), \
+                 patch.object(self.module, "CATALOG_TREE_SOURCES", ()), \
+                 patch.object(self.module, "TREE_SOURCES", ()), \
+                 patch.object(self.module, "STATE_FILE", state_file), \
                  patch.object(self.module, "OUTPUT_FILE", output_file), \
                  patch.object(self.module, "get_repo_sha", return_value="new-sha"), \
-                 patch.object(self.module, "http_get_text", side_effect=get_text), \
-                 patch.object(self.module, "tree_source_records", side_effect=lambda repo, revision, token: [
-                     {"Repo": repo, "File": "TreeItem", "Extension": "pdf", "Folder": [],
-                      "Size": 1, "HasTxt": False}]), \
+                 patch.object(self.module, "http_get_text", return_value=""), \
                  patch.object(self.module, "http_get_json_page", return_value=(tree, "")), \
                  patch.object(self.module.time, "sleep"), \
                  patch.object(self.module, "batch_get_sizes", return_value={}), \
@@ -312,7 +308,7 @@ class FetchAndParseTests(unittest.TestCase):
             self.assertTrue((root / 'browser.json').exists())
             self.assertEqual(output.read_text(), 'data_changed=true\n')
 
-    def test_catalog_and_sizes_are_fetched_from_the_captured_revision(self):
+    def test_tree_records_are_fetched_from_the_captured_revision(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary_path = Path(temporary)
             state_file = temporary_path / "commits.json"
@@ -350,6 +346,8 @@ class FetchAndParseTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in tree_records.call_args_list],
                              list(self.module.CATALOG_TREE_SOURCES))
             self.assertTrue(all(call.args[1] == "captured-sha" for call in tree_records.call_args_list))
+            self.assertEqual(catalog_urls, [])
+            self.assertEqual(size_calls, [])
 
 
 if __name__ == "__main__":

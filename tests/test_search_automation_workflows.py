@@ -251,7 +251,7 @@ class AutomationWorkflowTests(unittest.TestCase):
     def test_automation_tests_are_in_ci_paths_and_command(self):
         ci = workflow('search-directory-tests.yml')
         paths = ci['on']['push']['paths']
-        for path in ('.github/workflows/search-daily-sync.yml', '.github/workflows/search-update-directories.yml',
+        for path in ('.github/workflows/search-daily-sync.yml',
                      '.github/workflows/search-bucket-gc.yml',
                      '.github/workflows/search-bucket-probe.yml', 'scripts/search_daily_publish.py',
                      'scripts/search_source_snapshot.py',

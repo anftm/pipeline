@@ -1,4 +1,4 @@
-"""Exercise published source migrations and the CCRD-only read-only tree source."""
+"""Exercise published source migrations and the all-tree read-only Search sources."""
 import json
 import os
 from pathlib import Path
@@ -15,14 +15,15 @@ OLD = dict.fromkeys(sources.PREVIOUS_SOURCES, 'a' * 40)
 PUBLISHED = {**OLD, **dict.fromkeys(sources.ADDED_SOURCES, 'b' * 40)}
 NEW = {**PUBLISHED, **dict.fromkeys(sources.NEW_SOURCES, 'c' * 40)}
 PREVIOUS_TREE = {repo: sha for repo, sha in NEW.items()
-                 if repo != sources.CATALOG_TREE_SOURCES[-1]}
+                 if repo != 'VoiceOfML/CCRD'}
 REVISION = NEW[MZDBL]
 
 
 class SourceAdditionsTests(unittest.TestCase):
-    def test_only_ccrd_is_a_tree_backed_source(self):
-        self.assertEqual(sources.CATALOG_TREE_SOURCES, ('VoiceOfML/CCRD',))
-        self.assertEqual(sources.TREE_SOURCES, ('VoiceOfML/CCRD',))
+    def test_all_sources_are_read_only_tree_sources(self):
+        self.assertEqual(len(sources.SOURCES), 15)
+        self.assertEqual(sources.CATALOG_TREE_SOURCES, sources.SOURCES)
+        self.assertEqual(sources.TREE_SOURCES, sources.SOURCES)
         self.assertEqual(sources.NEW_SOURCES,
                          ('VoiceOfML/VOMEDIA', 'VoiceOfML/VOMPAPER', 'VoiceOfML/CCRD'))
         self.assertEqual(sources.SOURCES,
@@ -30,6 +31,7 @@ class SourceAdditionsTests(unittest.TestCase):
                                                      'VoiceOfML/VOMEDIA',
                                                      'VoiceOfML/VOMPAPER',
                                                      'VoiceOfML/CCRD', MZDBL))
+        self.assertEqual(len([repo for repo in sources.SOURCES if repo != 'VoiceOfML/CCRD']), 14)
 
     def test_watch_accepts_only_exact_legacy_or_complete_published_heads(self):
         for baseline in (OLD, PUBLISHED, PREVIOUS_TREE, NEW):
@@ -55,7 +57,7 @@ class SourceAdditionsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'head identity'):
             watch.inspect(observe=lambda: {'source_revisions': OLD}, revision=lambda repo, _: OLD.get(repo, ''), token='')
 
-    def test_directory_snapshot_reads_only_read_only_tree_sources(self):
+    def test_directory_snapshot_is_read_only_for_every_source(self):
         process_repo = update_dirs.process_repo
         tree_paths = {f'datasets/{repo}': repo for repo in sources.TREE_SOURCES}
         by_short = {repo.split('/')[-1]: repo for repo in sources.SOURCES}
@@ -89,21 +91,15 @@ class SourceAdditionsTests(unittest.TestCase):
                 self.assertEqual(update_dirs.main(), 1)
                 self.assertFalse(path.exists())
 
-    def test_mzdbl_head_lookup_uses_catalogue_fallback_like_regular_sources(self):
-        response = Mock()
-        response.__enter__ = lambda value: value
-        response.__exit__ = lambda *args: None
-        response.headers = {'X-Repo-Commit': 'fallback-sha'}
-        with patch.object(fetch, 'http_get_json', side_effect=[{'sha': REVISION}, {}]) as get, \
-                patch.object(fetch, '_open_with_retries', return_value=response) as fallback, \
-                patch.object(fetch, '_make_request', return_value=Mock()) as request:
+    def test_every_source_head_uses_pinned_expand_query(self):
+        with patch.object(fetch, 'http_get_json', side_effect=[{'sha': REVISION}, {'sha': 'bad'}]) as get, \
+                patch.object(fetch, '_open_with_retries') as fallback:
             self.assertEqual(fetch.get_repo_sha(MZDBL, ''), REVISION)
-            self.assertEqual(fetch.get_repo_sha(MZDBL, ''), 'fallback-sha')
-        self.assertEqual(get.call_args_list, [call(f'{fetch.API_DATASETS}/{MZDBL}', '')] * 2)
-        self.assertEqual(fallback.call_count, 1)
-        self.assertIn(f'/{MZDBL}/resolve/main/', request.call_args.args[0])
+            self.assertEqual(fetch.get_repo_sha(MZDBL, ''), '')
+        self.assertEqual(get.call_args_list, [call(f'{fetch.API_DATASETS}/{MZDBL}?expand=sha', '')] * 2)
+        fallback.assert_not_called()
 
-    def test_old_parent_builds_all_sources_from_pinned_catalogues(self):
+    def test_old_parent_builds_all_sources_from_pinned_trees(self):
         with TemporaryDirectory() as d:
             out = Path(d)
             baseline, revisions, state, actions = (out / name for name in ('baseline', 'revisions', 'state', 'actions'))
@@ -112,11 +108,11 @@ class SourceAdditionsTests(unittest.TestCase):
             previous = baseline.read_bytes()
             state.write_bytes(previous)
             tree_records = {
-                'VoiceOfML/CCRD': [{'Repo': 'VoiceOfML/CCRD', 'File': 'TreeItem', 'Extension': 'pdf',
-                                    'Folder': [], 'Size': 7, 'HasTxt': False}]
+                repo: [{'Repo': repo, 'File': 'TreeItem', 'Extension': 'pdf',
+                        'Folder': [], 'Size': 7, 'HasTxt': False}]
+                for repo in sources.SOURCES
             }
-            catalogue_repos = [repo for repo in sources.SOURCES if repo not in fetch.TREE_SOURCES]
-            partial = {repo: NEW[repo] for repo in catalogue_repos}
+            partial = {repo: NEW[repo] for repo in sources.SOURCES[:-1]}
 
             with patch.dict(os.environ, {'SEARCH_BASELINE_FILE': str(baseline),
                                          'DIRECTORY_REVISIONS_FILE': str(revisions),
@@ -127,10 +123,10 @@ class SourceAdditionsTests(unittest.TestCase):
                     patch.object(fetch, 'FOLDER_BROWSER_FILE', out / 'browser.json'), \
                     patch.object(fetch.time, 'sleep'), \
                     patch.object(fetch, 'get_repo_sha', side_effect=AssertionError('pinned revisions must be used')) as head, \
-                    patch.object(fetch, 'http_get_json_page', side_effect=AssertionError('catalogued sources must use catalogues')) as tree, \
+                    patch.object(fetch, 'http_get_json_page', side_effect=AssertionError('tree listings must be mocked')) as tree, \
                     patch.object(fetch, 'tree_source_records', side_effect=lambda repo, revision, token: tree_records[repo]) as tree_source, \
-                    patch.object(fetch, 'http_get_text', return_value='./Docs/Book.PDF\n') as text, \
-                    patch.object(fetch, 'batch_get_sizes', return_value={'Docs/Book.PDF': 456}) as sizes:
+                    patch.object(fetch, 'http_get_text', side_effect=AssertionError('catalogue files must not be downloaded')) as text, \
+                    patch.object(fetch, 'batch_get_sizes', side_effect=AssertionError('tree records carry sizes')) as sizes:
                 revisions.write_text(json.dumps(partial))
                 self.assertEqual(fetch.main(), 1)
                 head.assert_not_called()
@@ -145,30 +141,18 @@ class SourceAdditionsTests(unittest.TestCase):
             self.assertEqual(baseline.read_bytes(), previous)
             self.assertEqual(json.loads(state.read_bytes()), NEW)
             self.assertEqual(actions.read_text(), 'data_changed=false\ndata_changed=true\n')
-            self.assertEqual(sorted(call.args[0].split('/datasets/', 1)[1].split('/resolve/', 1)[0]
-                                    for call in text.call_args_list),
-                             sorted(catalogue_repos))
-            self.assertTrue(all(f'/{NEW[repo]}/' in call.args[0] for call in text.call_args_list
-                                for repo in [call.args[0].split('/datasets/', 1)[1].split('/resolve/', 1)[0]]))
             self.assertEqual(tree_source.call_args_list,
-                             [call('VoiceOfML/CCRD', NEW['VoiceOfML/CCRD'], '')])
-            self.assertEqual(sizes.call_args_list,
-                             [call(repo, NEW[repo], ['Docs/Book.PDF'], '') for repo in catalogue_repos])
+                             [call(repo, NEW[repo], '') for repo in sources.SOURCES])
             compact = json.loads((out / 'search.json').read_text())
             self.assertEqual(compact['rp'], list(sources.SOURCES))
-            self.assertEqual(len(compact['rc']), len(catalogue_repos) + 1)
-            self.assertEqual(compact['fd'], [['Docs'], []])
-            mzdbl = compact['rp'].index(MZDBL)
-            self.assertIn([mzdbl, 'Book', 'PDF', 0, 456, 0],
-                          compact['rc'])
+            self.assertEqual(compact['rc'],
+                             [[index, 'TreeItem', 'pdf', 0, 7, 0]
+                              for index in range(len(sources.SOURCES))])
             reader_records = reader_format_backlog.source_records(compact, NEW)
-            for repo in catalogue_repos:
-                record = reader_records[repo + '\0Docs/Book.PDF']
+            for repo in sources.SOURCES:
+                record = reader_records[repo + '\0TreeItem.pdf']
                 self.assertEqual((record['extension'], record['bytes'], record['revision']),
-                                 ('pdf', 456, NEW[repo]))
-            self.assertEqual(reader_records['VoiceOfML/CCRD\0TreeItem.pdf']['revision'],
-                             NEW['VoiceOfML/CCRD'])
-            self.assertEqual(reader_records[MZDBL + '\0Docs/Book.PDF']['bytes'], 456)
+                                 ('pdf', 7, NEW[repo]))
             inputs = (out / 'search.json', out / 'tree.json', out / 'browser.json', revisions, out / 'stage')
             revisions.write_text(json.dumps(partial))
             with self.assertRaisesRegex(ValueError, 'source revisions'):
@@ -176,8 +160,8 @@ class SourceAdditionsTests(unittest.TestCase):
             revisions.write_text(json.dumps(NEW))
             stage = search_generation.build_generation(*inputs)
             self.assertEqual(stage['source_revisions'], NEW)
-            self.assertEqual(stage['record_count'], len(catalogue_repos) + 1)
+            self.assertEqual(stage['record_count'], len(sources.SOURCES))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

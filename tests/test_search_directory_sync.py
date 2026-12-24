@@ -418,37 +418,15 @@ class DirectorySnapshotTests(unittest.TestCase):
         self.assertIn('jieba==0.42.1', runs)
         self.assertIn('PyYAML==6.0.3', runs)
         paths = ci['on']['push']['paths']
-        self.assertIn('.github/workflows/search-update-directories.yml', paths)
+        self.assertNotIn('.github/workflows/search-update-directories.yml', paths)
         self.assertIn('scripts/search_source_snapshot.py', paths)
 
-    def test_directory_updates_are_a_separate_workflow_from_daily_sync(self):
-        """Daily sync never writes source directories; the updater stands alone."""
+    def test_no_source_directory_update_workflow_or_daily_write(self):
+        """Sources never generate or commit directory catalogue files."""
         import yaml
+        self.assertFalse((ROOT / '.github/workflows/search-update-directories.yml').exists())
         workflow = yaml.load((ROOT / '.github/workflows/search-daily-sync.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        directories_path = ROOT / '.github/workflows/search-update-directories.yml'
-        self.assertTrue(directories_path.exists())
-        directories = yaml.load(directories_path.read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(directories['concurrency'],
-                         {'group': 'search-source-directories', 'cancel-in-progress': 'false', 'queue': 'max'})
-        self.assertEqual(directories['on']['schedule'], [{'cron': '30 0 * * *'}])
-        self.assertEqual(directories['permissions'], {'contents': 'read'})
-        self.assertEqual(set(directories['jobs']), {'update'})
-        update_job = directories['jobs']['update']
-        self.assertEqual(update_job['if'], "github.repository == 'anftm/pipeline'")
-        self.assertEqual(update_job['timeout-minutes'], '60')
-        update_steps = update_job['steps']
-        self.assertEqual([step.get('uses') for step in update_steps[:2]],
-                         ['actions/checkout@v7', 'actions/setup-python@v7'])
-        self.assertEqual(update_steps[1]['with']['python-version'], '3.11')
-        self.assertEqual(update_steps[2]['name'], 'Require current main workflow and checkout')
-        self.assertIn('GITHUB_WORKFLOW_SHA', update_steps[2]['run'])
-        self.assertIn('git/ref/heads/main', update_steps[2]['run'])
-        self.assertEqual(update_steps[3]['run'], 'python -u scripts/update_dirs.py')
-        self.assertEqual(update_steps[3]['env'], {'HF_TOKEN': '${{ secrets.HF_TOKEN }}'})
-        self.assertEqual(len(update_steps), 4)
-        self.assertFalse(any('if' in step or 'continue-on-error' in step for step in update_steps))
-
         inputs = workflow['on']['workflow_dispatch']['inputs']
         self.assertEqual(inputs['target']['default'], 'all')
         self.assertEqual(inputs['target']['options'], ['all', 'hf-space'])

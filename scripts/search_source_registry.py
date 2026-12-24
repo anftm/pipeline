@@ -9,11 +9,12 @@ PREVIOUS_SOURCES = (
 )
 MZDBL = 'VoiceOfML/MZDBL-Library'
 ADDED_SOURCES = ('VoiceOfML/Scan-m', MZDBL)
-# Only CCRD uses pinned Hub listings/names.txt instead of committed catalogues.
-CATALOG_TREE_SOURCES = ('VoiceOfML/CCRD',)
 NEW_SOURCES = ('VoiceOfML/VOMEDIA', 'VoiceOfML/VOMPAPER', 'VoiceOfML/CCRD')
-TREE_SOURCES = CATALOG_TREE_SOURCES
 SOURCES = PREVIOUS_SOURCES + ('VoiceOfML/Scan-m',) + NEW_SOURCES + (MZDBL,)
+# No source repository generates or stores catalogue files; the Search builder
+# reads every pinned repository tree directly (names.txt is applied when present).
+CATALOG_TREE_SOURCES = SOURCES
+TREE_SOURCES = SOURCES
 PUBLISHED_BASELINES = (
     PREVIOUS_SOURCES,
     PREVIOUS_SOURCES + ADDED_SOURCES,
