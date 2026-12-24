@@ -85,8 +85,10 @@ def _validate_format_row(row, extension):
     if (row.get('extension') != extension
             or row.get('family') != {'epub': 'ebook', 'jpg': 'image', 'mp3': 'media'}[extension]):
         raise ValueError('Reader format classification differs')
-    if extension != 'epub' and values[2]:
-        raise ValueError('profile upgrades are not supported for this format')
+    # Media profile backlog is native-extension output that needs a forced
+    # browser-friendly transcode (for example, large native MP3). Keep it as a
+    # valid production backlog signal; local shadow selection skips any row
+    # with profile_outdated because it cannot publish profile upgrades.
 
 
 def decision(summary):

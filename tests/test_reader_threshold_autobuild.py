@@ -175,6 +175,16 @@ class ThresholdBuildTests(unittest.TestCase):
         self.assertEqual(subject.production_formats(value)['html']['workflow'],'reader-v3-publish.yml')
         self.assertEqual(subject.production_formats(value)['html']['completion_scope'],'source_or_web_profile_upgrade')
 
+    def test_media_profile_outdated_is_valid_but_not_local_shadow(self):
+        for extension in ('jpg', 'mp3'):
+            with self.subTest(extension=extension):
+                value = summary({extension: 10})
+                row = next(row for row in value['formats'] if row['extension'] == extension)
+                row.update(profile_outdated=10, not_mapped=0, definite_backlog=10,
+                           threshold_exceeded=True)
+                self.assertEqual(subject.decision(value), [])
+                self.assertEqual(subject.blocked(value), [extension])
+
     def test_profile_counts_are_required_and_deferred_profiles_remain_distinct(self):
         value=summary({'epub':10})
         row=value['formats'][0]
