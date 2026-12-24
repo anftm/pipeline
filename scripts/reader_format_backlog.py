@@ -339,31 +339,12 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
                 if not isinstance(direct_proof, str) or not direct_proof:
                     direct_proof = ('native-browser-media-codec-v1'
                                     if kind == 'media-stream-index' else 'strict-utf8-direct-v1')
-                ineligible = (kind == 'media-stream-index' and not
-                              reader_assets.native_media_direct_allowed(
-                                  item['extension'], item.get('bytes')))
-                target_profile = None
-                if ineligible:
-                    contract = reader_assets.bucket_conversion_contract(
-                        item.get('repo', ''), item.get('path', ''),
-                        item['extension'], item.get('bytes', 0))
-                    target_profile = contract[0] if contract else None
                 if proof['source_revision'] != item['revision']:
                     row['state'] = 'compare_source'
                     row['previous_revision'] = proof['source_revision']
                     row['previous_source_sha256'] = proof['source_sha256']
                     row['native_direct_proof'] = direct_proof
-                    row['native_direct_ineligible'] = ineligible
                     row['previous_profile'] = proof.get('profile')
-                    if target_profile is not None:
-                        row['target_profile'] = target_profile
-                    return row
-                if ineligible:
-                    row['state'] = 'profile_outdated'
-                    row['previous_profile'] = proof.get('profile')
-                    row['previous_source_sha256'] = proof['source_sha256']
-                    row['target_profile'] = target_profile
-                    row['recorded_failure'] = False
                     return row
         if direct_proof is not None:
             row['state'] = 'native_direct'
@@ -417,13 +398,9 @@ def _compare_current_source(item, row, current, old_requests):
         if row['state'] == 'content_changed':
             row['current_source_sha256'] = lfs
         elif row.get('native_direct_proof'):
-            proof = row.pop('native_direct_proof')
+            row['state'] = 'native_direct'
+            row['proof'] = row.pop('native_direct_proof')
             row['recorded_failure'] = False
-            if row.pop('native_direct_ineligible', False):
-                row['state'] = 'profile_outdated'
-            else:
-                row['state'] = 'native_direct'
-                row['proof'] = proof
     elif not lfs and _blob_identity(value):
         old_requests.add((item['repo'], row['previous_revision'], item['path']))
     else:
@@ -450,13 +427,9 @@ def _compare_source_blobs(row, before, after):
             if row['state'] == 'content_changed':
                 row.update(previous_git_blob=before_blob, current_git_blob=after_blob)
             elif row.get('native_direct_proof'):
-                proof = row.pop('native_direct_proof')
+                row['state'] = 'native_direct'
+                row['proof'] = row.pop('native_direct_proof')
                 row['recorded_failure'] = False
-                if row.pop('native_direct_ineligible', False):
-                    row['state'] = 'profile_outdated'
-                else:
-                    row['state'] = 'native_direct'
-                    row['proof'] = proof
     else:
         row['state'] = 'source_identity_unknown'
 

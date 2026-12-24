@@ -67,7 +67,7 @@ class ReaderStreamMatrixIndexTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid native direct media checkpoint'):
             completed_entries({'files': [], 'failures': [], 'native_direct': [broken]})
 
-    def test_completed_entries_ignores_ineligible_large_native_direct(self):
+    def test_completed_entries_accepts_large_native_direct_proofs(self):
         key = "VoiceOfML/Test\0large.mp3"
         proof = {"key": key, "repo": "VoiceOfML/Test", "path": "large.mp3", "extension": "mp3",
                  "mode": "audio", "profile": "native-media-cdn-v1",
@@ -77,7 +77,7 @@ class ReaderStreamMatrixIndexTests(unittest.TestCase):
         index = {"files": [], "failures": [], "native_direct": [proof]}
         allow = lambda entry: matrix.native_media_direct_allowed(
             entry.get("extension"), entry.get("source_bytes"))
-        self.assertEqual(matrix.completed_entries(index, native_direct_allowed=allow), {})
+        self.assertEqual(matrix.completed_entries(index, native_direct_allowed=allow), {key: "a" * 40})
         small = {**proof, "source_bytes": 100}
         self.assertEqual(matrix.completed_entries(
             {"files": [], "failures": [], "native_direct": [small]},

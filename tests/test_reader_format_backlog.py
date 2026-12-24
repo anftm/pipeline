@@ -51,7 +51,7 @@ def file(path, *, lfs=None, blob=None):
 
 
 class MediaThresholdBacklogTests(unittest.TestCase):
-    def test_large_native_direct_proof_becomes_profile_outdated(self):
+    def test_large_native_direct_proof_stays_native_direct(self):
         key = REPO + "\0recording.mp3"
         media_item = {"key": key, "repo": REPO, "path": "recording.mp3",
                       "extension": "mp3", "revision": NEW, "bytes": 5 * 1024 * 1024}
@@ -60,19 +60,14 @@ class MediaThresholdBacklogTests(unittest.TestCase):
                  "proof": "native-browser-media-codec-v1",
                  "source_revision": NEW, "source_sha256": SHA_A,
                  "source_bytes": media_item["bytes"]}
-        row = subject._classify_route(
-            media_item, None, None, {}, {"a"}, kind="media-stream-index",
-            include_ebook_profile_upgrades=False, native_direct_keys={key: proof})
-        self.assertEqual(row["state"], "profile_outdated")
-        self.assertEqual(row["previous_profile"], reader_assets.NATIVE_MEDIA_PROFILE)
-        self.assertEqual(row["target_profile"], reader_assets.AUDIO_OPUS_PROFILE)
-        small = {**media_item, "bytes": 100}
-        small_proof = {**proof, "source_bytes": 100}
-        row = subject._classify_route(
-            small, None, None, {}, {"a"}, kind="media-stream-index",
-            include_ebook_profile_upgrades=False, native_direct_keys={key: small_proof})
-        self.assertEqual((row["state"], row["proof"]),
-                         ("native_direct", "native-browser-media-codec-v1"))
+        for size in (media_item["bytes"], 100):
+            item = {**media_item, "bytes": size}
+            row = subject._classify_route(
+                item, None, None, {}, {"a"}, kind="media-stream-index",
+                include_ebook_profile_upgrades=False,
+                native_direct_keys={key: {**proof, "source_bytes": size}})
+            self.assertEqual((row["state"], row["proof"]),
+                             ("native_direct", "native-browser-media-codec-v1"))
 
     def test_new_static_pdf_format_bootstraps_index_only_without_mapped_route(self):
         records = {REPO + "\0a.nh": {

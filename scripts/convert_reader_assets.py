@@ -816,16 +816,7 @@ def browser_native_media(path: Path, extension: str, reader_mode: str) -> bool:
 def prepare_native_media_item(item: dict, source: Path) -> dict:
     if item.get("profile") != NATIVE_MEDIA_PROFILE:
         return item
-    source_bytes = item.get("source_bytes")
-    if type(source_bytes) is not int or source_bytes <= 0:
-        try:
-            source_bytes = source.stat().st_size
-        except OSError:
-            source_bytes = 0
-    # Large browser-native media is deliberately converted to Opus/WebM or
-    # AV1/MP4; skip the codec probe when the policy already forces transcoding.
-    if (native_media_direct_allowed(item["extension"], source_bytes)
-            and browser_native_media(source, item["extension"], item["reader_mode"])):
+    if browser_native_media(source, item["extension"], item["reader_mode"]):
         return item
     prepared = dict(item)
     if item["reader_mode"] == "audio":

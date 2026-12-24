@@ -65,17 +65,17 @@ class ModernMediaContractTests(unittest.TestCase):
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, proven, None)
         self.assertEqual([item["path"] for item in selected], ["c.wma"])
-        large_proof = {**proof, "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
+        large_proof = {**proof, "source_bytes": 5 * 1024 * 1024}
         proven_large = {**previous, "native_direct": [large_proof]}
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, proven_large, None)
-        self.assertEqual([item["path"] for item in selected], ["c.wma", "d.mp3"])
+        self.assertEqual([item["path"] for item in selected], ["c.wma"])
         args.upgrade_profiles = True
         with patch.object(media, "select_records", return_value=items), \
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, _ = media._pending_items(args, {}, proven_large, None)
-        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma", "d.mp3"])
+        self.assertEqual([item["path"] for item in selected], ["a.wma", "c.wma"])
 
     def test_forced_modern_contract_transcodes_non_native_source(self):
         def fake_convert(queue_item, bundle, **kwargs):
@@ -122,7 +122,7 @@ class ModernMediaContractTests(unittest.TestCase):
                     self.assertEqual(matrix.main(), 0)
                 self.assertEqual(len(json.loads(args.output.read_text())["include"]), expected)
 
-    def test_large_browser_native_media_forces_modern_transcode_without_probe(self):
+    def test_large_browser_native_media_probes_and_keeps_supported_sources(self):
         from unittest.mock import patch
         from pathlib import Path
         import tempfile
@@ -135,18 +135,20 @@ class ModernMediaContractTests(unittest.TestCase):
                 item = {"extension": extension, "reader_mode": mode,
                         "profile": reader_assets.NATIVE_MEDIA_PROFILE,
                         "output_name": "audio." + extension if mode == "audio" else "video." + extension,
-                        "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
-                with patch.object(convert_reader_assets, "browser_native_media") as probe:
+                        "source_bytes": 5 * 1024 * 1024}
+                with patch.object(convert_reader_assets, "browser_native_media",
+                                  return_value=True) as probe:
+                    self.assertEqual(convert_reader_assets.prepare_native_media_item(item, source), item)
+                probe.assert_called_once_with(source, extension, mode)
+                with patch.object(convert_reader_assets, "browser_native_media",
+                                  return_value=False) as probe:
                     prepared = convert_reader_assets.prepare_native_media_item(item, source)
-                probe.assert_not_called()
+                probe.assert_called_once_with(source, extension, mode)
                 self.assertEqual(prepared["profile"], expected_profile)
                 self.assertEqual(prepared["output_name"], expected_name)
                 self.assertTrue(prepared["transcode_media"])
-                small = {**item, "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES}
-                with patch.object(convert_reader_assets, "browser_native_media", return_value=True):
-                    self.assertEqual(convert_reader_assets.prepare_native_media_item(small, source), small)
 
-    def test_media_pending_items_ignores_large_native_direct_checkpoint(self):
+    def test_media_pending_items_accepts_large_native_direct_checkpoint(self):
         from types import SimpleNamespace
         from unittest.mock import patch
         key = "repo\0large.mp3"
@@ -154,7 +156,7 @@ class ModernMediaContractTests(unittest.TestCase):
                  "mode": "audio", "profile": reader_assets.NATIVE_MEDIA_PROFILE,
                  "proof": "native-browser-media-codec-v1",
                  "source_revision": "a" * 40, "source_sha256": "b" * 64,
-                 "source_bytes": reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1}
+                 "source_bytes": 5 * 1024 * 1024}
         candidate = {"key": key, "repo": "repo", "path": "large.mp3", "extension": "mp3",
                      "revision": "a" * 40, "source_bytes": proof["source_bytes"]}
         args = SimpleNamespace(retry_failures=False, upgrade_profiles=False,
@@ -164,14 +166,12 @@ class ModernMediaContractTests(unittest.TestCase):
                 patch.object(media, "unchanged_sources", return_value=set()):
             selected, unchanged = media._pending_items(
                 args, {}, {"files": [], "failures": [], "native_direct": [proof]}, None)
-        self.assertEqual(selected, [candidate])
-        self.assertEqual(unchanged, set())
-        small_proof = {**proof, "source_bytes": 100}
-        with patch.object(media, "select_records", return_value=[candidate]), \
-                patch.object(media, "unchanged_sources", return_value=set()):
-            selected, _ = media._pending_items(
-                args, {}, {"files": [], "failures": [], "native_direct": [small_proof]}, None)
         self.assertEqual(selected, [])
+        self.assertEqual(unchanged, set())
+        for size in (100, 5 * 1024 * 1024):
+            self.assertTrue(reader_assets.native_media_direct_allowed("mp3", size))
+        self.assertFalse(reader_assets.native_media_direct_allowed("mp3", 0))
+        self.assertFalse(reader_assets.native_media_direct_allowed("aac", 100))
 
     def test_native_direct_proof_requires_exact_source_copy(self):
         item = {"repo": "repo", "path": "a.mp3", "extension": "mp3",

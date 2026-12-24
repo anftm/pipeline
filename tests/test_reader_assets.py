@@ -106,11 +106,8 @@ class ReaderAssetContractTests(unittest.TestCase):
             )
             self.assertEqual(
                 reader_assets.bucket_conversion_contract(
-                    "repo", f"media.{extension}", extension,
-                    reader_assets.NATIVE_MEDIA_DIRECT_MAX_BYTES + 1),
-                ((reader_assets.AUDIO_OPUS_PROFILE, "audio", "audio.webm")
-                 if mode == "audio"
-                 else (reader_assets.VIDEO_AV1_PROFILE, "video", "video.mp4")),
+                    "repo", f"media.{extension}", extension, 5 * 1024 * 1024),
+                (reader_assets.NATIVE_MEDIA_PROFILE, mode, output),
             )
         for extension in ("xls", "xlsx", "csv", "ods"):
             self.assertEqual(

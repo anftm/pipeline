@@ -44,11 +44,6 @@ NATIVE_TEXT_DIRECT_PROOFS = frozenset({
     "strict-utf8-profile-v1", "strict-utf8-object-v1",
 })
 MAX_NATIVE_TEXT_SOURCE_BYTES = 512 * 1024 * 1024
-# Browser-native audio/video is only served directly while small enough that a
-# modern Opus/WebM or AV1/MP4 derivative is not worth the extra encode. Larger
-# native media stays on the modern conversion path to reduce transfer and
-# storage for the site's media-heavy datasets.
-NATIVE_MEDIA_DIRECT_MAX_BYTES = 4 * 1024 * 1024
 NATIVE_MEDIA_EXTENSIONS = frozenset(BUCKET_NATIVE_MEDIA_EXTENSIONS)
 BUCKET_NATIVE_EXTENSIONS = {
     "txt": ("native-text-v1", "text", "document.txt"),
@@ -310,9 +305,9 @@ def is_native_browser_media_extension(extension: str) -> bool:
 
 
 def native_media_direct_allowed(extension: str, source_bytes) -> bool:
-    """Only small browser-native media may bypass Opus/WebM or AV1/MP4."""
+    """Browser-native media may bypass Opus/WebM or AV1/MP4 at any size."""
     return (str(extension or "").lower().lstrip(".") in NATIVE_MEDIA_EXTENSIONS
-            and type(source_bytes) is int and 0 < source_bytes <= NATIVE_MEDIA_DIRECT_MAX_BYTES)
+            and type(source_bytes) is int and source_bytes > 0)
 
 
 def eligible_native_media_direct_checkpoint(entry) -> bool:
@@ -382,11 +377,7 @@ def bucket_conversion_contract(repo: str, path: str, extension: str, source_byte
     if extension in BUCKET_NATIVE_EXTENSIONS:
         return BUCKET_NATIVE_EXTENSIONS[extension]
     if extension in BUCKET_NATIVE_MEDIA_EXTENSIONS:
-        contract = BUCKET_NATIVE_MEDIA_EXTENSIONS[extension]
-        if native_media_direct_allowed(extension, source_bytes):
-            return contract
-        return ((AUDIO_OPUS_PROFILE, "audio", "audio.webm") if contract[1] == "audio"
-                else (VIDEO_AV1_PROFILE, "video", "video.mp4"))
+        return BUCKET_NATIVE_MEDIA_EXTENSIONS[extension]
     if extension in {"xls", "xlsx", "csv", "ods"}:
         return (SPREADSHEET_HTML_PROFILE, "html", "document.html")
     contract = source_conversion_contract(repo, path, extension, source_bytes)
