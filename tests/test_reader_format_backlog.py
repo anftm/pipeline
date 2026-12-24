@@ -90,6 +90,38 @@ class MediaThresholdBacklogTests(unittest.TestCase):
         self.assertNotIn("nh", checked_extensions)
 
 
+    def test_legacy_derived_static_pdf_routes_are_checked_before_migration(self):
+        source = {**item('old', 'caj'), 'revision': OLD}
+        key = source['key']
+        derived = {'version': 1, 'kind': 'pdf-derived-source-index', 'files': [{
+            'key': key, 'repo': source['repo'], 'source_path': source['path'],
+            'source_extension': 'caj', 'source_revision': OLD, 'source_sha256': SHA_A,
+            'bucket': subject.shared.PDF_PAGES_BUCKET,
+            'new_path': 'objects/aa/' + SHA_A + '/doc/document.pdf'}]}
+        route_value = {'s': 2, 'm': 'p', 'b': subject.shared.PDF_PAGES_BUCKET,
+                       'p': derived['files'][0]['new_path']}
+        checked, checked_extensions = {}, set()
+        with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
+                          derived if bucket == subject.shared.PDF_PAGES_BUCKET else {}):
+            subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
+                                       checked, checked_extensions)
+        self.assertIn('caj', checked_extensions)
+        self.assertEqual(checked[key]['state'], 'same_revision')
+        report = next(row for row in subject.summarize({key: source}, {key: route_value}, checked,
+                                                       threshold=1, checked_extensions=checked_extensions)
+                      if row['extension'] == 'caj')
+        self.assertTrue(report['all_source_identities_checked'])
+        self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
+                          report['mapped_content_not_checked']), (0, 0, 0))
+        bad = copy.deepcopy(derived)
+        bad['files'][0]['new_path'] = '../escape.pdf'
+        with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
+                          bad if bucket == subject.shared.PDF_PAGES_BUCKET else {}):
+            with self.assertRaisesRegex(ValueError, 'legacy derived PDF entry metadata'):
+                subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
+                                           {}, set())
+
+
 class ReaderFormatBacklogTests(unittest.TestCase):
     def test_epub_same_revision_lfs_blob_changed_unknown_and_new(self):
         names = ('same', 'lfs-same', 'lfs-changed', 'git-same', 'git-changed', 'unknown', 'mismatch', 'new')

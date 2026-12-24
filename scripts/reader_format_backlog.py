@@ -24,7 +24,7 @@ try:
     from . import plan_reader_stream_matrix as matrix, finalize_image_index
     from . import publish_reader_v3 as publication
     from . import reader_image_avif as avif
-    from . import reader_assets, reader_lifecycle, reader_route_plan, reader_stream_index
+    from . import reader_assets, reader_lifecycle, reader_route_plan, reader_stream_index, shared
     from . import search_daily, search_generation, search_publication_pointer, search_snapshot
     from .reader_bucket_store import HubBucketStore, retry_read
     from .reader_chapter_profiles import CHM_PROFILE, chm_profile_upgrade, ebook_profile_upgrade
@@ -39,6 +39,7 @@ except ImportError:
     import reader_lifecycle
     import reader_route_plan
     import reader_stream_index
+    import shared
     import search_daily
     import search_generation
     import search_publication_pointer
@@ -52,6 +53,7 @@ except ImportError:
 SEARCH_BUCKET = search_publication_pointer.BUCKET
 READER_BUCKET = reader_assets.READER_ASSETS_BUCKET
 CURRENT = 'published/current.json'
+LEGACY_PDF_MANIFEST = 'reader-index/derived_pdf_manifest.json'
 MAX_COMPRESSED = 32 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
 REV = re.compile(r'[0-9a-f]{40}\Z')
@@ -240,6 +242,11 @@ def _metadata(api, requests):
 def _matches_route(entry, route):
     if not isinstance(entry, dict) or not isinstance(route, dict):
         return False
+    if entry.get('legacy_derived') is True:
+        return (entry.get('bucket') == shared.PDF_PAGES_BUCKET
+                and isinstance(entry.get('object'), str)
+                and route == {'s': 2, 'm': 'p', 'b': shared.PDF_PAGES_BUCKET,
+                              'p': entry['object']})
     if entry.get('bucket') != READER_BUCKET:
         return False
     refs = {(ref['bucket'], ref['path']) for ref in reader_lifecycle.sidecar_references({'f': {'entry': route}})}
@@ -762,8 +769,60 @@ def _inspect_media(fs, api, records, routes, checked, checked_extensions):
     return indexes, shards
 
 
-def _inspect_documents(fs, api, records, routes, checked, checked_extensions):
+def _legacy_static_pdf_entries(derived, extension):
+    """Expose valid old derived-PDF index rows until they are migrated.
+
+    Legacy caj/kdh routes live in the PDF bucket under the derived manifest
+    rather than the canonical static-PDF index. They are still current,
+    verified conversions; classification must not report them as unchecked or
+    mismatched while new canonical conversions are still arriving.
+    """
+    if not derived:
+        return {}
+    if (not isinstance(derived, dict) or derived.get('version') != 1
+            or derived.get('kind') != 'pdf-derived-source-index'
+            or not isinstance(derived.get('files'), list)):
+        raise ValueError('invalid legacy derived PDF manifest')
+    entries = {}
+    for value in derived['files']:
+        if not isinstance(value, dict):
+            raise ValueError('invalid legacy derived PDF entry')
+        key = value.get('key')
+        if (not isinstance(key, str) or key.count('\0') != 1
+                or not all(key.split('\0', 1))):
+            raise ValueError('invalid legacy derived PDF key')
+        repo, path = key.split('\0', 1)
+        if value.get('repo') != repo or value.get('source_path') != path:
+            raise ValueError('legacy derived PDF source identity differs')
+        if str(value.get('source_extension') or '').lower().lstrip('.') != extension:
+            continue
+        revision = value.get('source_revision')
+        digest = value.get('source_sha256')
+        object_path = value.get('new_path')
+        if (not isinstance(revision, str) or not REV.fullmatch(revision)
+                or not isinstance(digest, str) or not SHA.fullmatch(digest)
+                or not isinstance(object_path, str) or not object_path
+                or object_path.startswith('/') or '\\' in object_path
+                or any(part in {'', '.', '..'} for part in object_path.split('/'))
+                or value.get('bucket') != shared.PDF_PAGES_BUCKET):
+            raise ValueError('invalid legacy derived PDF entry metadata')
+        if key in entries:
+            raise ValueError('duplicate legacy derived PDF key')
+        entries[key] = {
+            'key': key, 'repo': repo, 'path': path,
+            'source_extension': extension, 'source_revision': revision,
+            'source_sha256': digest, 'bucket': shared.PDF_PAGES_BUCKET,
+            'object': object_path, 'legacy_derived': True,
+        }
+    return entries
+
+
+def _inspect_documents(fs, api, records, routes, checked, checked_extensions, *, legacy=None):
     indexes = {}
+    if legacy is None:
+        legacy = matrix.read_json(fs, shared.PDF_PAGES_BUCKET, LEGACY_PDF_MANIFEST)
+    legacy_entries = {extension: _legacy_static_pdf_entries(legacy, extension)
+                      for extension in FAMILIES['static-pdf'][0]}
     for family, prefix, kind, mode in (
             ('spreadsheet', 'documents/spreadsheet', 'spreadsheet-html-stream-index', 'h'),
             ('static-pdf', 'documents/pdf', 'static-pdf-stream-index', 'p')):
@@ -771,13 +830,24 @@ def _inspect_documents(fs, api, records, routes, checked, checked_extensions):
             path = f'{prefix}/{extension}/index.json'
             index = matrix.read_json(fs, READER_BUCKET, path)
             sources = [item for item in records.values() if item['extension'] == extension]
+            effective = index
+            if family == 'static-pdf':
+                fallback = legacy_entries.get(extension, {})
+                if fallback:
+                    files = list(index.get('files', [])) if index else []
+                    present = {entry.get('key') for entry in files if isinstance(entry, dict)}
+                    files.extend(entry for key, entry in sorted(fallback.items())
+                                 if key not in present)
+                    effective = {**(index or {'version': 1, 'kind': kind,
+                                              'files': [], 'failures': []}),
+                                 'files': files}
             # New static-PDF formats bootstrap their first index only when no
             # mapped route exists yet; any mapped route with a missing index
-            # stays fail-closed.
+            # stays fail-closed unless a validated legacy derived row covers it.
             unmapped_absent = (family == 'static-pdf' and not index and bool(sources)
                                and not any(routes.get(item['key']) is not None for item in sources))
-            if index or unmapped_absent:
-                effective = index or {'version': 1, 'kind': kind, 'files': [], 'failures': []}
+            if effective or unmapped_absent:
+                effective = effective or {'version': 1, 'kind': kind, 'files': [], 'failures': []}
                 checked.update(classify_indexed(records, routes, effective, [], api,
                                                 extensions={extension}, kind=kind, route_modes={mode}))
                 checked_extensions.add(extension)
@@ -823,7 +893,9 @@ def _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_e
     checked_extensions.update(office_extensions)
     image, image_shards = _inspect_images(fs, api, records, routes, checked, checked_extensions)
     media, media_shards = _inspect_media(fs, api, records, routes, checked, checked_extensions)
-    documents = _inspect_documents(fs, api, records, routes, checked, checked_extensions)
+    legacy_pdf = matrix.read_json(fs, shared.PDF_PAGES_BUCKET, LEGACY_PDF_MANIFEST)
+    documents = _inspect_documents(fs, api, records, routes, checked, checked_extensions,
+                                   legacy=legacy_pdf)
     text = matrix.read_json(fs, READER_BUCKET, 'documents/text/index.json')
     if text:
         extensions = set(FAMILIES['text'][0])
@@ -848,7 +920,7 @@ def _inspect_all_indexes(fs, api, records, routes, canonical, checked, checked_e
             office[path] = index
     return {'ebooks': ebooks, 'ebook_shards': ebook_shards, 'image': image, 'image_shards': image_shards,
             'media': media, 'media_shards': media_shards, 'documents': documents, 'office': office,
-            'text': text, 'web': web}
+            'text': text, 'web': web, 'legacy_pdf': legacy_pdf}
 
 
 def _check_shards(fs, root, shards, message, template='index-{number:02d}.json'):
@@ -887,6 +959,9 @@ def _check_all_indexes(fs, captured):
     for path, expected in captured.get('web', {}).items():
         if matrix.read_json(fs, READER_BUCKET, path) != expected:
             raise ValueError('Web source index changed during backlog inspection')
+    if ('legacy_pdf' in captured
+            and matrix.read_json(fs, shared.PDF_PAGES_BUCKET, LEGACY_PDF_MANIFEST) != captured['legacy_pdf']):
+        raise ValueError('legacy PDF derived manifest changed during backlog inspection')
 
 
 def _check_source_heads(api, revisions, message):
