@@ -117,7 +117,8 @@ def producer_limit(extension):
     return FORMATS[extension][2]
 COUNTS = ('sources', 'not_mapped', 'source_content_changed', 'source_content_unchanged',
           'native_direct', 'source_identity_unknown', 'mapped_content_not_checked', 'recorded_failure_current',
-          'pending_shard_checkpoint', 'profile_outdated', 'profile_upgrade_deferred', 'definite_backlog')
+          'unsupported_source', 'pending_shard_checkpoint', 'profile_outdated',
+          'profile_upgrade_deferred', 'definite_backlog')
 UNCERTAIN = ('source_identity_unknown', 'mapped_content_not_checked',
              'recorded_failure_current', 'pending_shard_checkpoint')
 
@@ -144,9 +145,10 @@ def _validate_source_counts(row, ext, family):
             or row['profile_outdated'] + row['profile_upgrade_deferred'] > row['source_content_unchanged']
             or ((row['profile_outdated'] or row['profile_upgrade_deferred']) and family not in {'chm','web','ebook','media'})
             or (row['native_direct'] and family not in {'image', 'media', 'text'})
+            or row['unsupported_source'] > row['sources']
             or sum(row[k] for k in ('not_mapped', 'source_content_changed', 'source_content_unchanged',
                                     'native_direct', 'source_identity_unknown',
-                                    'mapped_content_not_checked')) != row['sources']):
+                                    'mapped_content_not_checked', 'unsupported_source')) != row['sources']):
         raise ValueError('inconsistent source counts: ' + ext)
 
 

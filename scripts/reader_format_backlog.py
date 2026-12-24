@@ -306,6 +306,8 @@ def _failure_current(item, entry, failure_rows, *, kind, include_ebook_profile_u
     for failure in failure_rows.get(item['key'], []):
         if failure.get('source_revision') != item['revision']:
             continue
+        if item['extension'] in {'caj', 'kdh', 'nh'} and reader_assets.unsupported_caj_failure(failure):
+            continue
         if kind == WEB_INDEX_KIND and item['extension'] in FAMILIES['web'][0] and _web_profile_failure(failure):
             continue
         if (ebook_target and failure.get('profile') == ebook_target
@@ -320,6 +322,10 @@ def _failure_current(item, entry, failure_rows, *, kind, include_ebook_profile_u
 def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, include_ebook_profile_upgrades,
                     native_direct_keys=None):
     key = item['key']
+    unsupported_source = (item['extension'] in {'caj', 'kdh', 'nh'} and any(
+        failure.get('source_revision') == item['revision']
+        and reader_assets.unsupported_caj_failure(failure)
+        for failure in failure_rows.get(key, [])))
     failure_current = _failure_current(item, entry, failure_rows, kind=kind,
                                        include_ebook_profile_upgrades=include_ebook_profile_upgrades)
     row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current}
@@ -350,6 +356,9 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
             row['state'] = 'native_direct'
             row['proof'] = direct_proof
             row['recorded_failure'] = False
+        elif unsupported_source and not failure_current:
+            row['state'] = 'unsupported_source'
+            row['unsupported_source'] = True
         else:
             row['state'] = 'not_mapped'
     elif (route is None or not isinstance(route, dict) or route.get('s') != 2
@@ -662,6 +671,7 @@ def summarize(records: dict, routes: dict, checked_rows: dict, *, threshold: int
                        'source_identity_unknown': unverified,
                        'mapped_content_not_checked': counts['mapped_content_not_checked'],
                        'recorded_failure_current': counts['recorded_failure_current'],
+                       'unsupported_source': counts['unsupported_source'],
                        'pending_shard_checkpoint': counts['pending_shard_checkpoint'],
                        # Keep the legacy field name; reaching the threshold now qualifies.
                        'definite_backlog': actionable, 'threshold_exceeded': actionable >= threshold,

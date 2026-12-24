@@ -478,6 +478,25 @@ def asset_key(repo: str, path: str) -> str:
     return f"{repo}\0{path}"
 
 
+UNSUPPORTED_CAJ_MARKERS = (
+    'File is pure-text HN; cannot convert to pdf',
+    'Unknown file type.',
+    'struct.error: unpack requires a buffer of 12 bytes',
+)
+
+
+def unsupported_caj_error(error: str) -> bool:
+    return isinstance(error, str) and any(marker in error for marker in UNSUPPORTED_CAJ_MARKERS)
+
+
+def unsupported_caj_failure(entry: dict) -> bool:
+    if not isinstance(entry, dict) or entry.get('extension') not in {'caj', 'kdh', 'nh'}:
+        return False
+    if entry.get('failure_kind') == 'unsupported-source':
+        return True
+    return unsupported_caj_error(entry.get('error'))
+
+
 def source_url(repo: str, revision: str, path: str) -> str:
     return f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{urllib.parse.quote(path, safe='/')}"
 

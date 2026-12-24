@@ -47,7 +47,7 @@ try:
     from .reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json,
+        PASSWORD_RE, canonical_json, load_json, unsupported_caj_error,
         needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
         validate_storage_path,
     )
@@ -55,7 +55,7 @@ except ImportError:
     from reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json,
+        PASSWORD_RE, canonical_json, load_json, unsupported_caj_error,
         needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
         validate_storage_path,
     )
@@ -674,17 +674,6 @@ class ReaderConversionCommandError(RuntimeError):
 
 class UnsupportedCajSource(RuntimeError):
     """The pinned open-source CAJ converter cannot render this container."""
-
-
-UNSUPPORTED_CAJ_MARKERS = (
-    'File is pure-text HN; cannot convert to pdf',
-    'Unknown file type.',
-    'struct.error: unpack requires a buffer of 12 bytes',
-)
-
-
-def unsupported_caj_error(error: str) -> bool:
-    return any(marker in error for marker in UNSUPPORTED_CAJ_MARKERS)
 
 
 def conversion_error_class(exc: Exception) -> str:

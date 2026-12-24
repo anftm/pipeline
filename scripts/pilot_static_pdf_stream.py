@@ -17,10 +17,10 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from .convert_reader_assets import (UnsupportedCajSource, convert_caj_family,
-                                        unsupported_caj_error, validate_pdf_content)
+    from .convert_reader_assets import UnsupportedCajSource, convert_caj_family, validate_pdf_content
     from .pilot_office_stream import converted_output, run_libreoffice
-    from .reader_assets import decode_search_payload, relative_path, source_url
+    from .reader_assets import (decode_search_payload, relative_path, source_url,
+                                unsupported_caj_error, unsupported_caj_failure)
     from .reader_stream_index import (matching_relocation, matching_retired_keys,
                                       publish_checkpoint, read_index, relocated_entry,
                                       retired_index_keys, source_change_metadata,
@@ -28,10 +28,10 @@ try:
     from .shared import hash_file as stream_file_hash
     from . import office_symbol_fonts
 except ImportError:
-    from convert_reader_assets import (UnsupportedCajSource, convert_caj_family,
-                                       unsupported_caj_error, validate_pdf_content)
+    from convert_reader_assets import UnsupportedCajSource, convert_caj_family, validate_pdf_content
     from pilot_office_stream import converted_output, run_libreoffice
-    from reader_assets import decode_search_payload, relative_path, source_url
+    from reader_assets import (decode_search_payload, relative_path, source_url,
+                               unsupported_caj_error, unsupported_caj_failure)
     from reader_stream_index import (matching_relocation, matching_retired_keys,
                                      publish_checkpoint, read_index, relocated_entry,
                                      retired_index_keys, source_change_metadata,
@@ -101,15 +101,6 @@ def download(url: str, target: Path, token: str | None) -> None:
 
 def existing_index(bucket: str, token: str | None, root: str) -> dict:
     return read_index(bucket, f"{root}/index.json", token, "static-pdf-stream-index")
-
-
-def unsupported_caj_failure(entry: dict) -> bool:
-    if not isinstance(entry, dict) or entry.get('extension') not in {'caj', 'kdh', 'nh'}:
-        return False
-    if entry.get('failure_kind') == 'unsupported-source':
-        return True
-    error = entry.get('error')
-    return isinstance(error, str) and unsupported_caj_error(error)
 
 
 def handled(index: dict, key: str, revision: str, extension: str, *, retry_failures: bool) -> bool:

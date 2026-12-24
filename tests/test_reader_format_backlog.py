@@ -146,6 +146,25 @@ class ReaderFormatBacklogTests(unittest.TestCase):
         self.assertEqual(result[item('git-changed')['key']]['previous_git_blob'], '3' * 40)
         self.assertFalse(any(path == 'same.epub' for _repo, _rev, paths in api.calls for path in paths))
 
+    def test_unsupported_caj_failure_is_terminal_and_not_backlog(self):
+        key = 'repo\0book.caj'
+        source = {'key': key, 'repo': 'repo', 'path': 'book.caj', 'extension': 'caj',
+                  'revision': NEW, 'bytes': 123}
+        index = {'version': 1, 'kind': 'static-pdf-stream-index', 'files': [], 'failures': [
+            {'key': key, 'source_revision': NEW, 'extension': 'caj',
+             'error': 'ReaderConversionCommandError: conversion command failed: python3: File is pure-text HN; cannot convert to pdf'}]}
+        rows = subject.classify_indexed({key: source}, {}, index, [], Metadata({}),
+            extensions={'caj'}, kind=index['kind'], route_modes={'p'})
+        self.assertEqual(rows[key]['state'], 'unsupported_source')
+        self.assertTrue(rows[key]['unsupported_source'])
+        self.assertFalse(rows[key]['recorded_failure'])
+        report = next(r for r in subject.summarize({key: source}, {}, rows, threshold=1,
+                                                   checked_extensions={'caj'})
+                      if r['extension'] == 'caj')
+        self.assertEqual((report['unsupported_source'], report['recorded_failure_current'],
+                          report['definite_backlog'], report['not_mapped']), (1, 0, 0, 0))
+        self.assertTrue(report['all_source_identities_checked'])
+
     def test_missing_route_with_canonical_source_is_an_inconsistency_not_first_conversion(self):
         source = item('book', 'chm')
         key = source['key']

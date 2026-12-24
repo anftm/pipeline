@@ -371,6 +371,13 @@ class DailyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.controller(boost_canary='mp3', continuation={})
 
+    def test_unsupported_static_pdf_sources_are_complete_not_blocked(self):
+        data = summary(0, 'caj', unsupported_source=30, source_content_unchanged=0)
+        decision = subject.plan(data)['formats']['caj']
+        self.assertEqual(decision['state'], 'complete')
+        self.assertEqual(decision['counts']['unsupported_source'], 30)
+        self.assertEqual(decision['counts']['definite_backlog'], 0)
+
     def test_canary_refuses_small_or_blocked_refreshed_backlog(self):
         for n, changes in ((24, {}), (25, {'recorded_failure_current': 1}),
                            (25, {'pending_shard_checkpoint': 1})):
