@@ -114,6 +114,18 @@ class DailyTests(unittest.TestCase):
                 self.assertIn('ebook profile upgrades require reviewed serial publication', decision['reasons'])
                 self.assertEqual(subject.plan(summary(10, ext))['formats'][ext]['state'], 'triggered')
 
+    def test_ebook_batch_that_becomes_profile_outdated_blocks_without_zero_progress(self):
+        before = summary(10, 'azw3')
+        after = summary(0, 'azw3', profile_outdated=10, definite_backlog=10)
+        self.refresh.side_effect = [before, after]
+        result = self.controller().run(before)
+        self.assertNotIn('error', result)
+        self.assertEqual(result['batches'], 1)
+        self.assertEqual(result['formats']['azw3']['state'], 'blocked')
+        self.assertIn('ebook profile upgrades require reviewed serial publication',
+                      result['formats']['azw3']['reasons'])
+        self.assertEqual(len(self.api.posts), 2)
+
     def test_native_direct_counts_are_allowed_for_native_families(self):
         for extension in ('jpg', 'mp3', 'mp4', 'txt', 'md'):
             with self.subTest(extension=extension):

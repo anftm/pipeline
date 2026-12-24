@@ -1223,9 +1223,11 @@ class Controller:
         decision['counts'] = {key: after[key] for key in COUNTS}
         self.update_counts(current, triggered)
         self.checkpoint()
+        finished = self._update_batch_state(ext, decision, after, queue)
+        if decision['state'] == 'blocked':
+            return current, False
         if after['definite_backlog'] >= row['definite_backlog']:
             raise RuntimeError('zero progress: conversion backlog did not decrease for ' + ext)
-        finished = self._update_batch_state(ext, decision, after, queue)
         return current, finished
 
     def _check_final_formats(self, current, triggered):
