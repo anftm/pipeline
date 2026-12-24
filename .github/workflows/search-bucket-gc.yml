@@ -32,7 +32,7 @@ jobs:
   gc:
     if: github.repository == 'anftm/pipeline' && (github.event_name == 'workflow_dispatch' || vars.SEARCH_AUTOMATION_ENABLED == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'auto' }}
       SEARCH_AUTOMATION_ENABLED: ${{ vars.SEARCH_AUTOMATION_ENABLED }}

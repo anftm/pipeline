@@ -46,7 +46,9 @@ SUPERSESSION_WORKFLOW_BLOBS = frozenset({'a62e59ff2ac2272df619f93d6be7444d4dd717
                                        # Same two-job deploy topology; only pinned Node and pypdf patch versions changed.
                                        '7156a0cdfc7fd6267c5e260251f29edc7f4b4897',
                                        # Same deploy topology; normal pushes and Reader refreshes resolve and preserve the live Search generation.
-                                       '59b24e2eade3e8005c4ee34543049a5c0507dfaf'})
+                                       '59b24e2eade3e8005c4ee34543049a5c0507dfaf',
+                                       # Same deploy topology; only the bounded public readback wait increased for CDN propagation.
+                                       'af4742cb3e2a63346dd6505c20962109510f3709'})
 
 
 def _pending(store, operation: str) -> tuple[tx.Current, dict]:
