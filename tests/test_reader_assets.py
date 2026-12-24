@@ -3360,8 +3360,9 @@ class ReaderStreamWorkflowOptionsTests(unittest.TestCase):
         self.assertIn("6c4bc32b15ce748d211f45d536f5d5511ef9f368", workflow)
         self.assertIn("CAJ2PDF_DIR: /opt/caj2pdf", workflow)
         self.assertIn("PyPDF2==2.12.1", workflow)
-        self.assertIn("libpoppler-cpp-dev", workflow)
-        self.assertIn("libpoppler-private-dev", workflow)
+        self.assertIn("libjbig2dec0-dev", workflow)
+        self.assertIn("decode_jbig2data_x.cc", workflow)
+        self.assertIn("pkg-config --libs jbig2dec", workflow)
 
     def test_media_workflow_accepts_asf_extension(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/reader-media-stream.yml").read_text(encoding="utf-8")
