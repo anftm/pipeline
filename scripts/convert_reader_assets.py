@@ -47,7 +47,7 @@ try:
     from .reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json, native_media_direct_allowed,
+        PASSWORD_RE, canonical_json, load_json,
         needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
         validate_storage_path,
     )
@@ -55,7 +55,7 @@ except ImportError:
     from reader_assets import (
         AUDIO_OPUS_PROFILE, EPUB_CHAPTER_BUNDLE_DIR, EPUB_CHAPTER_PROFILE, GBK_PDF_CONTRACT,
         NATIVE_MEDIA_PROFILE, SPREADSHEET_HTML_PROFILE, VIDEO_AV1_PROFILE,
-        PASSWORD_RE, canonical_json, load_json, native_media_direct_allowed,
+        PASSWORD_RE, canonical_json, load_json,
         needs_epub_chapters, object_profile_path, reusable_object_key, source_password,
         validate_storage_path,
     )

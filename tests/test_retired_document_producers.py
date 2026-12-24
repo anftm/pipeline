@@ -113,21 +113,27 @@ class RetiredDocumentProducerTests(unittest.TestCase):
 
     def test_v3_unify_and_status_remain_available_but_old_text_operations_stop(self):
         workflow = (ROOT / 'reader-v3-publish.yml').read_text()
-        self.assertIn('unify|reset-documents|reclaim-native-images)', workflow)
+        self.assertIn('unify|reset-documents|reclaim-native-images|reclaim-native-assets)', workflow)
         config = yaml.safe_load(workflow)
         inputs = config.get('on', config.get(True))['workflow_dispatch']['inputs']
         self.assertEqual(inputs['operation']['options'],
-                         ['inspect', 'unify', 'ack', 'retire', 'withdraw', 'reset-documents',
-                          'reclaim-native-images',
-                          'remove-route', 'restore-route', 'verify-route', 'migrate-derived', 'resume-derived',
-                          'redirect-derived', 'finalize-derived-redirects', 'replace-derived-history',
-                          'replace-exact-web', 'verify-exact-web', 'replace-managed-web', 'verify-managed-web',
-                          'prepare-managed-web', 'upgrade-web-profile', 'record-web-retirement-hints',
-                          'verify-exact-office-report', 'replace-exact-office-report', 'prepare-exact-ebook',
-                          'replace-exact-ebook', 'recover-exact-ebook', 'prepare-single-chm',
-                          'acknowledge-exact-promotion', 'stage-web-history', 'refresh-reader-consumers', 'reconcile-derived-index',
-                          'reconcile-sidecar', 'compact-legacy-history', 'repair-gbk-pdf', 'optimize-caj-pdf', 'publish-generation',
-                          'verify-generation', 'verify-pages-lane'])
+                         ['inspect', 'unify', 'ack', 'acknowledge-legacy', 'retire',
+                          'retire-rollback-roots', 'retire-abandoned-generations',
+                          'retire-image-history-archives', 'detach-processing-roots',
+                          'retire-processing-roots', 'cleanup-image-v1-shards', 'withdraw',
+                          'reset-documents', 'reclaim-native-images', 'reclaim-native-assets',
+                          'audit-native-media', 'repair-native-media', 'record-native-media-proofs',
+                          'remove-route', 'restore-route', 'verify-route', 'migrate-derived',
+                          'resume-derived', 'redirect-derived', 'finalize-derived-redirects',
+                          'replace-derived-history', 'replace-exact-web', 'verify-exact-web',
+                          'replace-managed-web', 'verify-managed-web', 'prepare-managed-web',
+                          'upgrade-web-profile', 'record-web-retirement-hints',
+                          'verify-exact-office-report', 'replace-exact-office-report',
+                          'prepare-exact-ebook', 'replace-exact-ebook', 'recover-exact-ebook',
+                          'prepare-single-chm', 'acknowledge-exact-promotion', 'stage-web-history',
+                          'refresh-reader-consumers', 'reconcile-derived-index', 'reconcile-sidecar',
+                          'compact-legacy-history', 'repair-gbk-pdf', 'optimize-caj-pdf',
+                          'publish-generation', 'verify-generation', 'verify-pages-lane'])
         self.assertEqual(inputs['operation']['default'], 'inspect')
         self.assertFalse(inputs['apply']['default'])
 
