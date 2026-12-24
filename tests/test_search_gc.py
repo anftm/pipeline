@@ -156,6 +156,20 @@ class SearchGCTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'same run/rerun'):
             self.sweep()
 
+    def test_journal_view_reuses_verified_history_across_reads(self):
+        self.s.publish(self.previous, self.old, transition='2' * 32)
+        view = gc._journal_view(self.s)
+        self.assertIs(view, gc._journal_view(self.s))
+        self.assertIsInstance(view, tx.CachedTransitionStore)
+        calls = []
+        read_receipt = view.read_receipt
+        view.read_receipt = lambda key: (calls.append(key), read_receipt(key))[1]
+        first = tx.audit_history(view, tx.load(view))
+        self.assertGreater(first, 1)
+        calls.clear()
+        self.assertEqual(tx.audit_history(view, tx.load(view)), first)
+        self.assertEqual(calls, [])
+
     def test_old_terminal_history_does_not_pin_payload(self):
         history = self.s.publish(self.previous, self.old, transition='2' * 32)
         self.s.publish(self.current, self.previous, transition='3' * 32, history=history)

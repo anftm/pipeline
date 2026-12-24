@@ -126,9 +126,10 @@ def manifest_refs(raw, key):
     return _manifest_object_refs(value['objects'])
 
 
-class JournalView:
-    """Read-only bridge; reuse the unchanged records/receipts history audit."""
+class JournalView(tx.CachedTransitionStore):
+    """Read-only bridge; reuse verified history within one GC process."""
     def __init__(self, store):
+        super().__init__(store)
         self.store = store
 
     def read_head(self):
@@ -146,6 +147,17 @@ class JournalView:
     def read_receipt(self, key):
         tx.S3TransitionStore._check_receipt(key)
         return self.store.read(key)
+
+
+def _journal_view(store):
+    view = getattr(store, '_search_gc_journal_view', None)
+    if not isinstance(view, JournalView):
+        view = JournalView(store)
+        try:
+            store._search_gc_journal_view = view
+        except (AttributeError, TypeError):
+            pass
+    return view
 
 
 def inventory(store):
@@ -205,7 +217,7 @@ def _retained_manifests(pointer, consumer_generations, manifests, now):
 def graph(store, now):
     """Full manifest inventory. Any missing referenced object fails closed."""
     timestamp(now)
-    view = JournalView(store)
+    view = _journal_view(store)
     observation = journal.inspect(view)
     pointer = decode_pointer(view.read_pointer())
     root_provider = getattr(store, 'consumer_roots', None)
@@ -485,7 +497,7 @@ def delete_once(store, item, events, observation):
         return
     if observed != item:
         raise ValueError('delete identity changed: ' + key)
-    journal.verify_unchanged(observation, journal.inspect(JournalView(store)))
+    journal.verify_unchanged(observation, journal.inspect(_journal_view(store)))
     try:
         store.delete(item)
     except Exception:
@@ -549,7 +561,7 @@ def _sweep_objects(store, objects, current, approved, now, events):
             events.append({'key': key, 'status': 'retained-changed'})
             continue
         delete_once(store, item, events, current['journal'])
-    journal.verify_unchanged(current['journal'], journal.inspect(JournalView(store)))
+    journal.verify_unchanged(current['journal'], journal.inspect(_journal_view(store)))
 
 
 def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_coordinated=False):
