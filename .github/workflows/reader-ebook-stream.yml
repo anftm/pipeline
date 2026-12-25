@@ -203,6 +203,7 @@ jobs:
           EXTENSION: ${{ inputs.extension }}
           SEARCH_GENERATION: ${{ inputs.search_generation }}
           PROFILE_UPGRADE: ${{ inputs.profile_upgrade }}
+          FAILED_ONLY: ${{ inputs.failed_only }}
           READER_EBOOK_PROFILE_REBUILD_ENABLED: ${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}
         run: |
           set -euo pipefail
@@ -214,6 +215,7 @@ jobs:
             [[ "${READER_EBOOK_PROFILE_REBUILD_ENABLED:-}" == 'true' ]]
             args+=(--profile-upgrade --profile-proof output/ebook-profile-proof.json)
           fi
+          if [[ "${FAILED_ONLY:-false}" == 'true' ]]; then args+=(--failed-only); fi
           python scripts/reader_format_sources.py "${args[@]}"
           mv output/reader-actionable.json output/search_data.json
       - name: Plan pending ebook workers

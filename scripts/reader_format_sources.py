@@ -250,10 +250,25 @@ def _write_profile_proof(profile_proof, details, selected_by_key, web,
         stream.write('\n')
 
 
+def _select_failed_records(records, details, extension):
+    selected = []
+    for key, record in records.items():
+        if record['extension'] != extension:
+            continue
+        row = details['rows'].get(key)
+        if not row or row.get('key') != key or row.get('source_revision') != record['revision']:
+            continue
+        if not (row.get('recorded_failure') or row.get('unsupported_source')
+                or row.get('checkpoint_failure')):
+            continue
+        selected.append(record)
+    return selected
+
+
 def prepare(*, extension, generation, search_data, revisions, output, hub, api, fs, client,
             profile_proof=None, include_profile_upgrades=True, boost_limit=None,
             include_web_profile_upgrades=False, include_ebook_profile_upgrades=False,
-            profile_upgrade=False):
+            profile_upgrade=False, failed_only=False):
     """Inspect once, validate the full fetch, and write a new compact subset."""
     search_data, revisions, output, web, budget, profile_proof = _validate_inputs(
         extension, generation, search_data, revisions, output, profile_proof, boost_limit, profile_upgrade)
@@ -269,9 +284,12 @@ def prepare(*, extension, generation, search_data, revisions, output, hub, api, 
                                      include_ebook_profile_upgrades=include_ebook_profile_upgrades)
     _validate_inspected_corpus(summary, details, generation, source_revisions, records)
 
-    actionable_states = _actionable_states(extension, web, budget, include_web_profile_upgrades, profile_upgrade)
-    selected = _select_actionable_records(records, details, extension, actionable_states,
-                                          web, profile_proof)
+    if failed_only:
+        selected = _select_failed_records(records, details, extension)
+    else:
+        actionable_states = _actionable_states(extension, web, budget, include_web_profile_upgrades, profile_upgrade)
+        selected = _select_actionable_records(records, details, extension, actionable_states,
+                                              web, profile_proof)
 
     if budget is not None:
         # Fetch may omit sizes (MP3) or disagree with the published corpus.
@@ -315,6 +333,8 @@ def main(argv=None):
     parser.add_argument('--profile-proof', type=Path)
     parser.add_argument('--boost-limit', type=int)
     parser.add_argument('--profile-upgrade', action='store_true')
+    parser.add_argument('--failed-only', action='store_true',
+                        help='select only sources with a recorded or unsupported failure')
     args = parser.parse_args(argv)
     token = os.environ.get('HF_TOKEN')
     with backlog.httpx.Client(timeout=90, follow_redirects=True) as client:

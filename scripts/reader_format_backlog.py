@@ -331,7 +331,8 @@ def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, incl
         for failure in failure_rows.get(key, [])))
     failure_current = _failure_current(item, entry, failure_rows, kind=kind,
                                        include_ebook_profile_upgrades=include_ebook_profile_upgrades)
-    row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current}
+    row = {'key': key, 'source_revision': item['revision'], 'recorded_failure': failure_current,
+           'checkpoint_failure': bool(failure_rows.get(key))}
     # A canonical success for this exact source without a projected route
     # is an inconsistency to investigate, not proof of a first conversion.
     if route is None and entry is None:

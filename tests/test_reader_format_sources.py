@@ -379,6 +379,21 @@ class SourcesTests(unittest.TestCase):
         self.output = self.root / 'pending.json'
         self.assertEqual(self.prepare('epub')['selected_records'], 0)
 
+    def test_failed_only_selects_recorded_and_unsupported_ebook_failures(self):
+        failed = self.add('retry', 'epub', 'failure')
+        unsupported = self.add('unsupported', 'epub', 'failure')
+        index = self.indexes['chapters/ebook/epub/index.json']
+        next(item for item in index['failures'] if item['key'] == failed)['source_revision'] = OLD
+        next(item for item in index['failures'] if item['key'] == unsupported).update(
+            profile='epub-chapters-v10-native-navigation',
+            error="ProfileValidationError: profile bundle TOC anchor is missing or ambiguous")
+        self.add('new', 'epub', 'new')
+        self.write_source()
+        report = self.prepare('epub', failed_only=True)
+        self.assertEqual(report['selected_records'], 2)
+        decoded = reader_assets.decode_search_payload(json.loads(self.output.read_text()))
+        self.assertEqual({r['File'] for r in decoded}, {'retry', 'unsupported'})
+
     def test_real_48_new_39_changed_filter_keeps_only_known_source_changes(self):
         extensions = ('md', 'markdown', 'html', 'htm', 'mhtml', 'mht')
         for ext in extensions:
