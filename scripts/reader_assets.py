@@ -484,6 +484,7 @@ UNSUPPORTED_CAJ_MARKERS = (
     'struct.error: unpack requires a buffer of 12 bytes',
     'Command mutool returned non-zero exit status',
     'read length must be non-negative or -1',
+    'unusual image offset',
 )
 
 

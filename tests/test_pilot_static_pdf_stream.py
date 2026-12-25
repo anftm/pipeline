@@ -314,6 +314,33 @@ class StaticPdfCheckpointTests(unittest.TestCase):
                                          'revision': 'r'}, 'repo\0pure.caj', 'now',
                               stream.UnsupportedCajSource('File is pure-text HN; cannot convert to pdf'))
         self.assertEqual(failures['repo\0pure.caj']['failure_kind'], 'unsupported-source')
+        self.assertEqual(stream.blocking_failures(failures), [])
+        self.assertEqual(stream.blocking_failures({**failures, 'repo\0other.caj': transient}), [transient])
+
+    def test_strict_batch_records_terminal_unusual_image_offset_without_failing(self):
+        source = {'repo': 'repo', 'path': 'book.nh', 'extension': 'nh', 'revision': 'r'}
+        uploaded = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = root / 'commits.json'
+            revisions.write_text('{}')
+            args = SimpleNamespace(limit=0, extension='nh', bucket='bucket', apply=True,
+                retry_failures=False, strict=True, revisions=revisions, search_data=root / 'search.json')
+            def checkpoint(bucket, path, old, entries, failures, uploads, work, token, *, apply, kind):
+                from scripts.reader_stream_index import merge_indexes
+                result = merge_indexes(old, entries, failures, kind)
+                uploaded[path] = result
+                return result
+            with patch.object(stream, 'parse_args', return_value=args), \
+                    patch.object(stream, 'records', return_value=[source]), \
+                    patch.object(stream, 'existing_index', return_value={'files': [], 'failures': []}), \
+                    patch.object(stream, 'build', side_effect=stream.UnsupportedCajSource(
+                        'conversion command failed: python3: unusual image offset')), \
+                    patch.object(stream, 'publish_checkpoint', side_effect=checkpoint):
+                self.assertEqual(stream.main(), 0)
+        failure = uploaded['documents/pdf/nh/index.json']['failures'][0]
+        self.assertEqual(failure['failure_kind'], 'unsupported-source')
+        self.assertIn('unusual image offset', failure['error'])
 
     def test_failed_only_selects_retryable_failures_and_skips_unsupported_containers(self):
         rows = [

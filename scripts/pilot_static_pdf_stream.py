@@ -394,6 +394,13 @@ def publish_category(args, token, root, category, added, failures, uploads, *, r
                            **extra)
 
 
+def blocking_failures(failures) -> list[dict]:
+    """Terminal container-format failures stay in the index without failing a batch."""
+    return [value for value in failures.values()
+            if not (value.get('extension') in {'caj', 'kdh', 'nh'}
+                    and unsupported_caj_failure(value))]
+
+
 def main() -> int:
     args = parse_args()
     if args.limit < 0:
@@ -430,8 +437,9 @@ def main() -> int:
                              retired_keys=category_tombstones.get(category, ()))
         print(f"attempted={attempted} processed={len(entries)} failures={len(failures)} "
               f"objects={sum(len(files) for files in category_uploads.values())} apply={args.apply}")
-        if args.strict and failures:
-            print(f"strict static PDF conversion failed for {len(failures)} source(s)")
+        blocking = blocking_failures(failures)
+        if args.strict and blocking:
+            print(f"strict static PDF conversion failed for {len(blocking)} source(s)")
             return 1
     return 0
 

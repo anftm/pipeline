@@ -1388,6 +1388,10 @@ aW1hZ2U=
                                      "conversion command failed: python3: File is pure-text HN; cannot convert to pdf")):
                 with self.assertRaises(convert_reader_assets.UnsupportedCajSource):
                     convert_reader_assets.convert_caj_family(source, target, work)
+        for message in ('Command mutool returned non-zero exit status 1',
+                        'read length must be non-negative or -1', 'unusual image offset'):
+            with self.subTest(message=message):
+                self.assertTrue(convert_reader_assets.unsupported_caj_error(message))
 
     def test_nh_dispatches_to_caj_family_converter(self):
         with tempfile.TemporaryDirectory() as root:
