@@ -138,6 +138,30 @@ class S3SearchGCStore:
             raise ValueError('S3 JSON read size mismatch')
         return raw
 
+    def read_fresh(self, key):
+        """One GET for the exact journal head or pointer used by per-delete checks."""
+        if key not in (gc.tx.HEAD_KEY, 'published/current.json'):
+            raise ValueError('fresh GC read accepts only the exact journal head or pointer')
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+        except Exception as error:
+            if self._missing(error):
+                return None, None
+            raise
+        body = response.get('Body')
+        if body is None or not callable(getattr(body, 'read', None)) or not callable(getattr(body, 'close', None)):
+            raise ValueError('S3 fresh read body missing')
+        try:
+            received = self._meta(key, response)
+            if received['size'] > gc.MAX_JSON:
+                raise ValueError('S3 fresh JSON exceeds read cap')
+            raw = body.read(gc.MAX_JSON + 1)
+        finally:
+            body.close()
+        if not isinstance(raw, bytes) or len(raw) != received['size'] or len(raw) > gc.MAX_JSON:
+            raise ValueError('S3 fresh JSON read size mismatch')
+        return raw, received['etag']
+
     def create(self, key, raw):
         if not isinstance(key, str) or not gc.GC_RE.fullmatch(key):
             raise ValueError('GC creates only immutable GC metadata')

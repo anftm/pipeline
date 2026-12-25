@@ -179,6 +179,40 @@ class S3GCTests(unittest.TestCase):
         self.client.put_object.assert_called_once_with(Bucket='search-data-v1', Key='gc/plans/123.json',
                                                        Body=gc.canonical({}), ContentType='application/json', IfNoneMatch='*')
 
+    def test_fresh_journal_read_uses_one_get_and_validates_metadata(self):
+        key = 'published/current.json'
+        body = io.BytesIO(b'{}')
+        self.client.get_object.return_value = {**self.response, 'Body': body}
+        self.assertEqual(self.store.read_fresh(key), (b'{}', '"exact"'))
+        self.assertTrue(body.closed)
+        self.client.get_object.assert_called_once_with(Bucket='search-data-v1', Key=key)
+        self.client.head_object.assert_not_called()
+        for bad in (self.key, 'gc/plans/1.json', 'published/transitions/' + 'a' * 32 + '/x.json'):
+            with self.assertRaises(ValueError):
+                self.store.read_fresh(bad)
+        self.assertEqual(self.client.get_object.call_count, 1)
+        for response in ({**self.response, 'ContentLength': gc.MAX_JSON + 1},
+                         {**self.response, 'ETag': None}):
+            body = io.BytesIO(b'{}')
+            self.client.get_object.return_value = {**response, 'Body': body}
+            with self.assertRaises(ValueError):
+                self.store.read_fresh(key)
+            self.assertTrue(body.closed)
+        body = io.BytesIO(b'{')
+        self.client.get_object.return_value = {**self.response, 'Body': body}
+        with self.assertRaisesRegex(ValueError, 'size mismatch'):
+            self.store.read_fresh(key)
+        self.client.get_object.return_value = {**self.response, 'Body': None}
+        with self.assertRaisesRegex(ValueError, 'body missing'):
+            self.store.read_fresh(key)
+
+    def test_fresh_journal_read_missing_is_distinct_from_unknown(self):
+        self.client.get_object.side_effect = self.error('NoSuchKey', 404)
+        self.assertEqual(self.store.read_fresh('published/transition.json'), (None, None))
+        self.client.get_object.side_effect = self.error()
+        with self.assertRaises(ClientError):
+            self.store.read_fresh('published/current.json')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,7 +3,7 @@ run-name: Search bucket GC / ${{ inputs.mode || 'auto' }}
 
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -81,8 +81,9 @@ jobs:
             [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' && "$MODE" == 'sweep' ]]
             args+=(--plan-key "$PLAN_KEY")
           fi
-          # The GC script retains current/previous and generations for >=7 days;
-          # sweep requires a mark aged >=24 hours. Auto processes at most one plan.
+          # GC retains current/previous, newest two, and generations younger than
+          # 25h; sweep requires a mark aged >=24 hours. Auto processes at most one
+          # aged plan, waits for a young mark, or creates one bounded plan.
           python -B scripts/search_gc.py "${args[@]}"
       - name: Upload GC evidence
         if: always()

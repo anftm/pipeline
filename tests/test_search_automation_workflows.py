@@ -174,7 +174,7 @@ class AutomationWorkflowTests(unittest.TestCase):
                         exec(compile(code, '<fresh-verification>', 'exec'), {})
 
     def test_gc_schedule_manual_preview_and_write_gates(self):
-        self.assertEqual(self.gc['on']['schedule'], [{'cron': '0 3 * * *'}])
+        self.assertEqual(self.gc['on']['schedule'], [{'cron': '0 */2 * * *'}])
         inputs = self.gc['on']['workflow_dispatch']['inputs']
         self.assertEqual(inputs['mode']['default'], 'preview')
         self.assertEqual(inputs['mode']['options'], ['preview', 'auto', 'mark', 'sweep'])

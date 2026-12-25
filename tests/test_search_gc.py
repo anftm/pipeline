@@ -133,7 +133,7 @@ class SearchGCTests(unittest.TestCase):
         young2 = self.s.generation('young2', gc.DAY / 3)
         young3 = self.s.generation('young3', gc.DAY / 2)
         value = gc.plan(self.s, run_id='100', now=NOW)
-        self.assertEqual(set(value['manifests']), {self.old, self.staged})
+        self.assertEqual(set(value['manifests']), {self.old, self.staged, self.newest})
         self.assertTrue({self.current, self.previous, young, young2, young3}.isdisjoint(value['manifests']))
         self.assertEqual(self.s.writes, [])
         self.assertEqual(self.s.deletes, [])
@@ -300,14 +300,15 @@ class SearchGCTests(unittest.TestCase):
         self.assertEqual(self.s.deletes, [])
 
     def test_budget_limits_and_invalid_plan_evidence(self):
-        for n in range(4):
-            self.s.generation(f'old-{n}', (40 + n) * gc.DAY)
+        for n in range(gc.MAX_MANIFESTS + 2):
+            self.s.generation(f'old-{n}', (n + 1) * gc.DAY)
+        self.s.generation('huge-count', 80 * gc.DAY, count=gc.MAX_OBJECTS + 5)
+        chunks = gc.MAX_BYTES // (32 * 1024 * 1024) + 2
+        self.s.generation('huge-bytes', 81 * gc.DAY, count=chunks, size=32 * 1024 * 1024)
         value = gc.plan(self.s, run_id='100', now=NOW)
-        self.assertEqual(len(value['manifests']), 2)
-        self.s.generation('huge-count', 60 * gc.DAY, count=101)
-        self.s.generation('huge-bytes', 61 * gc.DAY, count=5, size=32 * 1024 * 1024)
-        value = gc.plan(self.s, run_id='100', now=NOW)
-        self.assertLessEqual(len(value['objects']), 100)
+        self.assertEqual(len(value['manifests']), gc.MAX_MANIFESTS)
+        self.assertGreater(len(value['deferred_generations']), 0)
+        self.assertLessEqual(len(value['objects']), gc.MAX_OBJECTS)
         self.assertLessEqual(sum(x['size'] for x in value['objects'].values()), gc.MAX_BYTES)
         gc.validate_plan(value)
         tampered = copy.deepcopy(value)
@@ -336,6 +337,19 @@ class SearchGCTests(unittest.TestCase):
             self.mark()
         self.assertEqual(self.s.writes, ['gc/plans/100.json'])
         self.assertEqual(self.s.deletes, [])
+
+    def test_auto_waits_for_existing_young_plan_instead_of_duplicate_mark(self):
+        self.assertEqual(gc.auto(self.s, run_id='100', now=NOW, known_writers_coordinated=True)['status'], 'marked')
+        before = list(self.s.writes)
+        waiting = gc.auto(self.s, run_id='101', now=NOW + gc.MARK_DELAY - 0.001,
+                          known_writers_coordinated=True)
+        self.assertEqual(waiting['status'], 'skip')
+        self.assertEqual(waiting['plan_key'], 'gc/plans/100.json')
+        self.assertEqual(self.s.writes, before)
+        result = gc.auto(self.s, run_id='200', now=NOW + gc.MARK_DELAY,
+                         known_writers_coordinated=True)
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(result['plan_key'], 'gc/plans/100.json')
 
     def test_auto_one_action_and_empty_skip_cli_preview(self):
         self.assertEqual(gc.auto(self.s, run_id='100', now=NOW, known_writers_coordinated=True)['status'], 'marked')
@@ -377,14 +391,15 @@ class SearchGCTests(unittest.TestCase):
         self.assertNotIn(orphan, self.s.deletes)
 
     def test_large_generation_retires_and_leftover_orphans_progress_across_runs(self):
-        for count, size in ((105, None), (5, 32 * 1024 * 1024)):
+        chunks = gc.MAX_BYTES // (32 * 1024 * 1024) + 2
+        for count, size in ((gc.MAX_OBJECTS + 5, None), (chunks, 32 * 1024 * 1024)):
             with self.subTest(count=count, size=size):
                 self.setUp()
                 large = self.s.generation('large', 60 * gc.DAY, count=count, size=size)
                 refs = set(gc.manifest_refs(self.s.files[large], large))
                 first = self.mark()['plan']
                 self.assertIn(large, first['manifests'])
-                self.assertLessEqual(len(first['objects']), 100)
+                self.assertLessEqual(len(first['objects']), gc.MAX_OBJECTS)
                 self.assertLessEqual(sum(i['size'] for i in first['objects'].values()), gc.MAX_BYTES)
                 self.assertGreater(len(refs - first['objects'].keys()), 0)
                 self.sweep()
@@ -580,17 +595,27 @@ class SearchGCTests(unittest.TestCase):
             gc.auto(self.s, run_id='500', now=self.s.now, known_writers_coordinated=True)
         self.assertEqual(self.s.deletes, before)
 
+    def _fresh_reads(self):
+        self.s.read_fresh = lambda key: (
+            (None, None) if self.s.meta.get(key) is None
+            else (self.s.files[key], self.s.meta[key]['etag']))
+
     def test_journal_change_between_delete_requests_stops_before_next_delete(self):
-        self.s.generation('also-old', 31 * gc.DAY)
-        self.mark()
-        def change_journal(key):
-            self.s.on_delete = None
-            self.s.publish(self.current, self.previous, transition='7' * 32)
-        self.s.on_delete = change_journal
-        with self.assertRaisesRegex(ValueError, 'changed during the daily run'):
-            self.sweep()
-        self.assertEqual(len(self.s.deletes), 1)
-        self.assertEqual(json.loads(self.s.files['gc/results/200.json'])['status'], 'stopped')
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                self.setUp()
+                if fresh:
+                    self._fresh_reads()
+                self.s.generation('also-old', 31 * gc.DAY)
+                self.mark()
+                def change_journal(key):
+                    self.s.on_delete = None
+                    self.s.publish(self.current, self.previous, transition='7' * 32)
+                self.s.on_delete = change_journal
+                with self.assertRaisesRegex(ValueError, 'changed during the daily run'):
+                    self.sweep()
+                self.assertEqual(len(self.s.deletes), 1)
+                self.assertEqual(json.loads(self.s.files['gc/results/200.json'])['status'], 'stopped')
 
 
 if __name__ == '__main__':

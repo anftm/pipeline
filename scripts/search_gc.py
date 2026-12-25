@@ -36,9 +36,11 @@ DAY = 86400
 # covers the discarded fraction for payload retention and the mark grace period.
 RETENTION = DAY + 1
 MARK_DELAY = DAY + 1
-MAX_MANIFESTS = 2
-MAX_OBJECTS = 100
-MAX_BYTES = 128 * 1024 * 1024
+# One bounded plan can drain a full bucket backlog and keep up with daily
+# publication. The counts/bytes cap still bounds each immutable plan and run.
+MAX_MANIFESTS = 64
+MAX_OBJECTS = 1000
+MAX_BYTES = 2 * 1024 * 1024 * 1024
 MAX_JSON = 4 * 1024 * 1024
 MANIFEST_RE = re.compile(r'generations/([0-9a-f]{64})/manifest\.json\Z')
 OBJECT_RE = re.compile(r'objects/sha256/([0-9a-f]{2})/([0-9a-f]{64})\Z')
@@ -158,6 +160,32 @@ def _journal_view(store):
         except (AttributeError, TypeError):
             pass
     return view
+
+
+def _verify_journal_unchanged(store, observation):
+    """Cheap per-delete check using the verified invocation-local history cache.
+
+    The S3 adapter reads the exact head and pointer once each without the
+    redundant HEAD/GET pairs of the general inventory reader. Their bytes and
+    strong ETags must still match the fully audited observation. Other stores
+    use the existing complete inspect fallback.
+    """
+    fresh = getattr(store, 'read_fresh', None)
+    if fresh is None:
+        journal.verify_unchanged(observation, journal.inspect(_journal_view(store)))
+        return
+    if not isinstance(observation, dict):
+        raise ValueError('invalid search journal observation')
+    head_raw, head_etag = fresh(tx.HEAD_KEY)
+    pointer_raw, _ = fresh('published/current.json')
+    actual = {
+        'head_sha256': None if head_raw is None else hashlib.sha256(head_raw).hexdigest(),
+        'head_etag_sha256': None if head_etag is None else hashlib.sha256(head_etag.encode('utf8')).hexdigest(),
+        'pointer_sha256': None if pointer_raw is None else hashlib.sha256(pointer_raw).hexdigest(),
+    }
+    if (head_raw is None or pointer_raw is None
+            or any(observation.get(key) != value for key, value in actual.items())):
+        raise ValueError('search journal or exact pointer changed during the daily run')
 
 
 def inventory(store):
@@ -489,15 +517,19 @@ def mark(store, *, run_id, now, run_attempt='1', known_writers_coordinated=False
     return {'status': 'marked', 'plan_key': key, 'plan': value}
 
 
-def delete_once(store, item, events, observation):
+_OBSERVED_HERE = object()
+
+
+def delete_once(store, item, events, observation, observed=_OBSERVED_HERE):
     key = item['key']
-    observed = store.head(key)
+    if observed is _OBSERVED_HERE:
+        observed = store.head(key)
     if observed is None:
         events.append({'key': key, 'status': 'absent'})
         return
     if observed != item:
         raise ValueError('delete identity changed: ' + key)
-    journal.verify_unchanged(observation, journal.inspect(_journal_view(store)))
+    _verify_journal_unchanged(store, observation)
     try:
         store.delete(item)
     except Exception:
@@ -560,8 +592,8 @@ def _sweep_objects(store, objects, current, approved, now, events):
         if observed is not None and observed != item:
             events.append({'key': key, 'status': 'retained-changed'})
             continue
-        delete_once(store, item, events, current['journal'])
-    journal.verify_unchanged(current['journal'], journal.inspect(_journal_view(store)))
+        delete_once(store, item, events, current['journal'], observed=observed)
+    _verify_journal_unchanged(store, current['journal'])
 
 
 def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_coordinated=False):
@@ -597,29 +629,40 @@ def sweep(store, *, plan_key=None, run_id, now, run_attempt='1', known_writers_c
     return result
 
 
-def oldest_plan(store, *, run_id, now):
+def _plan_queue(store, *, run_id):
     items = inventory(store)
     finished = set()
     for result, _value in verified_results(store, items):
         if result['status'] == 'complete':
             finished.add(result['plan_key'])
+    queue = []
     for key in sorted(items, key=lambda k: (items[k]['mtime'], k)):
         if key.startswith('gc/plans/'):
             value = validate_plan(decode(store.read(key, items[key])))
-            if (key not in finished and value['run_id'] != run_id
-                    and now - max(value['created_at'], items[key]['mtime']) >= MARK_DELAY):
-                return key
+            if key not in finished and value['run_id'] != run_id:
+                queue.append((key, value, items[key]))
+    return queue
+
+
+def oldest_plan(store, *, run_id, now):
+    for key, value, item in _plan_queue(store, run_id=run_id):
+        if now - max(value['created_at'], item['mtime']) >= MARK_DELAY:
+            return key
     return None
 
 
 def auto(store, *, run_id, now, run_attempt='1', known_writers_coordinated=False):
-    """At most one old batch OR one new mark per invocation."""
+    """Sweep one eligible old plan, otherwise mark one plan or wait for a young mark."""
     coordinated(known_writers_coordinated)
     unused_run(store, run_id)
-    key = oldest_plan(store, run_id=run_id, now=now)
+    queue = _plan_queue(store, run_id=run_id)
     kwargs = dict(run_id=run_id, now=now, run_attempt=run_attempt, known_writers_coordinated=True)
-    if key is not None:
-        return sweep(store, plan_key=key, **kwargs)
+    for key, value, item in queue:
+        if now - max(value['created_at'], item['mtime']) >= MARK_DELAY:
+            return sweep(store, plan_key=key, **kwargs)
+    if queue:
+        return {'status': 'skip', 'reason': 'existing marked plan is not yet 24h eligible',
+                'plan_key': queue[0][0]}
     return mark(store, **kwargs)
 
 
