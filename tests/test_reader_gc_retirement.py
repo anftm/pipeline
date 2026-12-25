@@ -127,6 +127,14 @@ class RetirementTests(unittest.TestCase):
         retirement.validate(hint_path, updates[hint_path])
         self.assertEqual(updates[hint_path]['roots'], [{'bucket': PDF, 'root': root}])
 
+    def test_legacy_pdf_bucket_retirement_receipt_remains_valid(self):
+        path = 'derived/legacy/' + 'b' * 32 + '/document.pdf'
+        name, value = retirement.record(
+            [{'bucket': 'vomebook/pdf-pages-v2', 'path': path}], [], 'c' * 32, 'v3-replacement')
+        retirement.validate(name, value)
+        self.assertEqual(value['roots'], [{'bucket': 'vomebook/pdf-pages-v2',
+                                           'root': 'derived/legacy/' + 'b' * 32}])
+
     def test_receipt_refuses_unbounded_roots_and_changed_content(self):
         for path in ['objects/', 'documents/office/docx', '../source.pdf', 'objects/aa/' + SOURCE + '/../../x']:
             self.assertIsNone(retirement.bundle_root(path))

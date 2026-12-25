@@ -19,7 +19,8 @@ except ImportError:
     import shared
 
 ASSETS = shared.READER_ASSETS_BUCKET
-BUCKETS = {ASSETS, shared.READER_ASSETS_BUCKET, shared.PDF_OCR_INPUT_BUCKET}
+LEGACY_RETIREMENT_BUCKETS = {"vomebook/pdf-pages-v2"}
+BUCKETS = {ASSETS, shared.PDF_OCR_INPUT_BUCKET, *LEGACY_RETIREMENT_BUCKETS}
 PREFIX = 'reader-index/gc/retirements/'
 CURSOR = 'reader-index/gc/automatic/current.json'
 KINDS = {'catalog-replacement', 'v3-replacement', 'processing-handoff'}
