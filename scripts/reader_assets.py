@@ -108,7 +108,6 @@ CONVERTIBLE_EXTENSIONS = {
     "ts": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
     "wmv": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
     "asf": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
-    "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
     "mov": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
     "mp4": (VIDEO_AV1_PROFILE, "video", "video.mp4"),
 }
@@ -326,7 +325,7 @@ def valid_native_media_direct_checkpoint(entry) -> bool:
             or repo != key.split("\0", 1)[0] or path != key.split("\0", 1)[1]
             or not isinstance(extension, str)
             or extension.lower().lstrip(".") not in NATIVE_MEDIA_EXTENSIONS
-            or entry.get("mode") not in {"audio", "video", "swf"}):
+            or entry.get("mode") not in {"audio", "video"}):
         return False
     contract = BUCKET_NATIVE_MEDIA_EXTENSIONS.get(extension.lower().lstrip("."))
     if contract is None or (entry.get("mode"), entry.get("profile")) != (contract[1], contract[0]):
@@ -381,7 +380,7 @@ def bucket_conversion_contract(repo: str, path: str, extension: str, source_byte
     if extension in {"xls", "xlsx", "csv", "ods"}:
         return (SPREADSHEET_HTML_PROFILE, "html", "document.html")
     contract = source_conversion_contract(repo, path, extension, source_bytes)
-    if contract and contract[1] in {"docx", "html", "text", "markdown", "image", "pdf", "foliate", "epub", "swf", "audio", "video"}:
+    if contract and contract[1] in {"docx", "html", "text", "markdown", "image", "pdf", "foliate", "epub", "audio", "video"}:
         return contract
     return None
 
@@ -422,7 +421,7 @@ def _validate_manifest_entry(key, entry):
     if status != "ready":
         return
     _validate_ready_storage(entry)
-    if "reader_mode" in entry and entry.get("reader_mode") not in {"pdf", "epub", "foliate", "docx", "html", "text", "markdown", "image", "audio", "video", "swf"}:
+    if "reader_mode" in entry and entry.get("reader_mode") not in {"pdf", "epub", "foliate", "docx", "html", "text", "markdown", "image", "audio", "video"}:
         raise ValueError("reader manifest ready entry has invalid reader mode")
     if "bytes" in entry and (not isinstance(entry.get("bytes"), int) or entry["bytes"] <= 0):
         raise ValueError("reader manifest ready entry has invalid byte count")

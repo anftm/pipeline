@@ -86,12 +86,19 @@ def managed_prefixes(bucket: str) -> tuple[str, ...]:
     return ccrd_lifecycle.MANAGED_PREFIXES if bucket == ccrd_lifecycle.BUCKET else MANAGED_PREFIXES
 
 
+RETIRED_SWF_INDEX = re.compile(r"media/swf/index(?:-0[0-7])?\.json\Z")
+
+
 def is_root(path: str, bucket: str | None = None) -> bool:
     if bucket == ccrd_lifecycle.BUCKET:
         return ccrd_lifecycle.is_root(path)
     name = posixpath.basename(path)
     if path.startswith((
             "reader-index/generations/", "reader-index/snapshots/") + RETAINED_PREFIXES):
+        return False
+    # SWF stays on its original dataset URL; its retired index is only
+    # unreferenced managed data until the next collector removes it.
+    if RETIRED_SWF_INDEX.fullmatch(path):
         return False
     return (path.startswith("reader-index/") and path.endswith((".json", ".json.gz"))) or (
         name == "index.json" or name.startswith("index-") and name.endswith(".json"))

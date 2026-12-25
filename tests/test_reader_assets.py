@@ -32,7 +32,7 @@ class ReaderAssetContractTests(unittest.TestCase):
             set(reader_assets.CONVERTIBLE_EXTENSIONS),
             {"doc", "docx", "epub", "htm", "html", "mobi", "azw3", "fb2", "odt", "rtf", "chm",
              "ppt", "pptx", "pps", "odp", "xls", "xlsx", "csv", "ods", "wps", "mht", "mhtml", "ps", "caj", "kdh", "nh",
-             "pdz", "ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx", "asf", "swf", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg",
+             "pdz", "ape", "wma", "amr", "aac", "flac", "m4a", "mpga", "wav", "asx", "asf", "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg",
              "mpeg", "mts", "ts", "wmv", "mov", "mp4"},
         )
         for extension in ("pdg", "dat", "mp3", "djvu"):
@@ -80,7 +80,6 @@ class ReaderAssetContractTests(unittest.TestCase):
             "aac": ("ffmpeg-audio-opus-webm-v3", "audio", "audio.webm"),
             "asx": ("ffmpeg-media-auto-v1", "video", "video.mp4"),
             "asf": ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4"),
-            "swf": ("native-swf-ruffle-v1", "swf", "document.swf"),
             **{extension: ("ffmpeg-video-mp4-av1-aac-v2", "video", "video.mp4") for extension in (
                 "flv", "f4v", "rm", "rmvb", "mkv", "avi", "mpg", "mpeg", "mts", "ts", "wmv",
             )},
@@ -90,10 +89,7 @@ class ReaderAssetContractTests(unittest.TestCase):
             reader_assets.bucket_conversion_contract("repo", "table.xlsx", "xlsx"),
             (reader_assets.SPREADSHEET_HTML_PROFILE, "html", "document.html"),
         )
-        self.assertEqual(
-            reader_assets.bucket_conversion_contract("repo", "animation.swf", "swf"),
-            ("native-swf-ruffle-v1", "swf", "document.swf"),
-        )
+        self.assertIsNone(reader_assets.bucket_conversion_contract("repo", "animation.swf", "swf"))
         for extension, mode, output in (
             ("mp3", "audio", "audio.mp3"), ("wav", "audio", "audio.wav"),
             ("m4a", "audio", "audio.m4a"), ("flac", "audio", "audio.flac"),

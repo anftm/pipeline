@@ -189,7 +189,7 @@ class SourcesTests(unittest.TestCase):
         self.assertFalse(restored['publication_ready'])
 
     def test_real_classification_to_sources_and_controller_for_all_63_formats(self):
-        self.assertEqual(len(backlog.EXTENSIONS), 63)
+        self.assertEqual(len(backlog.EXTENSIONS), 62)
         self.assertEqual(set(backlog.EXTENSIONS), set(daily.FORMATS))
         configs = {
             'image': ('pages/image/index-v2.json', 'image-stream-index', 'i', 'path'),
@@ -205,7 +205,7 @@ class SourcesTests(unittest.TestCase):
                                                    'ebook-chapter-stream-index', 'e', 'manifest')
             elif family == 'media':
                 media_kind = reader_assets.bucket_conversion_contract('', '', ext)[1]
-                mode = {'audio': 'a', 'video': 'v', 'swf': 'f'}[media_kind]
+                mode = {'audio': 'a', 'video': 'v'}[media_kind]
                 index_path, kind, field = f'media/{media_kind}/index.json', 'media-stream-index', 'object'
             elif family in {'web', 'spreadsheet', 'static-pdf'}:
                 prefix, kind, mode = {'web': ('web', 'web-document-stream-index', 'h'),

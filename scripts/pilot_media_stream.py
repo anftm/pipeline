@@ -42,7 +42,7 @@ TARGET_BUCKET = "vomebook/reader-assets-v2"
 MEDIA_EXTENSIONS = {
     "mp3", "wav", "m4a", "flac", "mpga", "ape", "wma", "amr", "aac",
     "mp4", "mov", "asx", "asf", "flv", "f4v", "rm", "rmvb", "mkv", "avi",
-    "mpg", "mpeg", "mts", "ts", "wmv", "swf",
+    "mpg", "mpeg", "mts", "ts", "wmv",
 }
 
 
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--search-data", type=Path, default=Path("output/search_data.json"))
     parser.add_argument("--revisions", type=Path, default=Path("state/commits.json"))
-    parser.add_argument("--kind", choices=("audio", "video", "swf"), required=True)
+    parser.add_argument("--kind", choices=("audio", "video"), required=True)
     parser.add_argument("--extension", choices=("all", *sorted(MEDIA_EXTENSIONS)), default="all",
                         help="filter source extension within the selected media kind")
     parser.add_argument("--limit", type=int, default=0)
@@ -92,9 +92,7 @@ def _record_contract(record: dict, extension: str):
 
 
 def _contract_matches(contract, kind: str, extension: str) -> bool:
-    if not contract or contract[1] != kind:
-        return kind == "swf" and extension == "swf"
-    return True
+    return bool(contract and contract[1] == kind)
 
 
 def _media_entry(record: dict, revisions: dict, kind: str, wanted_extension: str) -> dict | None:
@@ -163,7 +161,7 @@ def build_one(item: dict, work: Path, bucket: str, *, boost_canary: bool = False
     # Publish the converter's actual artifact rather than the input contract.
     mode = result["reader_mode"]
     output_name = artifact.name
-    root_kind = "swf" if mode == "swf" else mode
+    root_kind = mode
     remote_root = f"media/{root_kind}/{extension}/{result['sha256']}"
     remote_path = f"{remote_root}/{output_name}"
     target = work / output_name

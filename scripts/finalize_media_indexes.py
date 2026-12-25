@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge media shard indexes into canonical audio/video/SWF indexes."""
+"""Merge media shard indexes into canonical audio/video indexes."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ except ImportError:
     from reader_bucket_store import retry_s3
 
 
-KINDS = ("audio", "video", "swf")
+KINDS = ("audio", "video")
 
 
 def main() -> int:

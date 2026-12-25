@@ -14,7 +14,7 @@ except ImportError:
     import shared
 
 STATUS = {"ready": 2, "failed": 4}
-MODE = {"pdf": "p", "epub": "e", "foliate": "e", "docx": "d", "html": "h", "text": "t", "markdown": "k", "image": "i", "audio": "a", "video": "v", "swf": "f"}
+MODE = {"pdf": "p", "epub": "e", "foliate": "e", "docx": "d", "html": "h", "text": "t", "markdown": "k", "image": "i", "audio": "a", "video": "v"}
 
 
 def _add_ready_fields(compact: dict, entry: dict) -> None:

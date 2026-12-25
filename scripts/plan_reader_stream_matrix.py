@@ -34,7 +34,7 @@ except ImportError:
 
 KINDS = {
     "image": {"extensions": ("jpg", "jpeg", "png", "bmp", "webp", "gif", "tif", "tiff"), "sharded": True},
-    "media": {"extensions": ("audio", "video", "swf"), "sharded": True},
+    "media": {"extensions": ("audio", "video"), "sharded": True},
     "ebook": {"extensions": ("epub", "mobi", "azw3", "fb2", "chm"), "sharded": True},
     "office-chapters": {"extensions": ("doc", "docx", "odt", "rtf"), "sharded": False},
     "converted-ebook": {"extensions": ("mobi", "azw3", "fb2"), "sharded": False},
@@ -57,7 +57,7 @@ def args() -> argparse.Namespace:
     p.add_argument("--kind", choices=KINDS)
     p.add_argument("--extension", action="append", dest="extensions")
     p.add_argument("--media-extension", choices=("all", *sorted(MEDIA_EXTENSIONS)), default="all",
-                   help="filter media source extension; --extension still selects audio/video/swf")
+                   help="filter media source extension; --extension still selects audio/video")
     p.add_argument("--search-data", type=Path, default=Path("output/search_data.json"))
     p.add_argument("--revisions", type=Path, default=Path("state/commits.json"))
     p.add_argument("--bucket", default="vomebook/reader-assets-v2")
@@ -100,8 +100,8 @@ def _media_selection(record, ext, repo, rel, media_extension, wanted):
     if ext not in MEDIA_EXTENSIONS or (media_extension != "all" and ext != media_extension):
         return False, None
     contract = bucket_conversion_contract(repo, rel, ext, int(record.get("Size") or 0))
-    media_kind = contract[1] if contract else ("swf" if ext == "swf" else "")
-    # Media worker names are audio/video/swf, while source extensions vary.
+    media_kind = contract[1] if contract else ""
+    # Media worker names are audio/video, while source extensions vary.
     # Browser-native extensions still need codec proof (or transcoding) before
     # they can be treated as direct; only the converter can establish that.
     return media_kind in wanted, media_kind

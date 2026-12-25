@@ -86,7 +86,7 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
 
     def test_stream_upload_roots_are_included_in_catalog_handoff(self):
         indexes = sidecar.stream_processing_indexes("vomebook/reader-assets-v2")
-        self.assertEqual(len(indexes), 12)
+        self.assertEqual(len(indexes), 11)
         for path in ("documents/web/html/index.json", "documents/spreadsheet/csv/index.json", "media/audio/index.json",
                      "pages/image/index-v2.json"):
             self.assertIn(("vomebook/reader-assets-v2", path), indexes)

@@ -604,6 +604,22 @@ class ReaderGcGraphTests(unittest.TestCase):
         self.assertTrue(report["graph_complete"], report["blockers"])
         self.assertEqual(report["buckets"][ASSETS]["candidates"], [])
 
+    def test_retired_swf_index_does_not_pin_its_objects(self):
+        store = MemoryStore()
+        root = "media/swf/swf/" + "a" * 64
+        store.put(ASSETS, "media/swf/index.json", {
+            "version": 1, "kind": "media-stream-index",
+            "files": [{"key": "fixture/reader\0clip.swf", "object": root + "/document.swf"}],
+            "failures": []})
+        store.put(ASSETS, "media/swf/index-00.json", {"files": [], "failures": []})
+        store.put(ASSETS, root + "/document.swf", b"FWS")
+        report = gc.ReferenceGraph(store).build()
+        self.assertTrue(report["graph_complete"], report["blockers"])
+        candidates = set(report["buckets"][ASSETS]["candidates"])
+        self.assertIn("media/swf/index.json", candidates)
+        self.assertIn("media/swf/index-00.json", candidates)
+        self.assertIn(root + "/document.swf", candidates)
+
     def test_static_pdf_web_office_text_spreadsheet_and_media_bundles(self):
         store = MemoryStore()
         for category, name in (("documents/pdf/pptx", "document.pdf"),

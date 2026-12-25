@@ -160,7 +160,7 @@ class V2BuildContracts(unittest.TestCase):
             ('documents/spreadsheet', 'xls xlsx csv ods'), ('documents/pdf', 'ppt pptx pps wps ps caj kdh nh pdz tif tiff'),
             ('chapters/ebook', 'epub mobi azw3 fb2 chm')) for ext in extensions.split()]
         + ['pages/image/index.json', 'pages/image/index-v2.json', 'media/audio/index.json',
-           'media/video/index.json', 'media/swf/index.json']
+           'media/video/index.json']
     )
 
     def test_mixed_format_sidecar_exact_mapping_and_read_order(self):

@@ -62,7 +62,7 @@ def processing_index_paths():
     paths = set()
     for extension in ("epub", "mobi", "azw3", "fb2", "chm"):
         paths.update(_sharded(f"chapters/ebook/{extension}/index"))
-    for kind in ("audio", "video", "swf"):
+    for kind in ("audio", "video"):
         paths.update(_sharded(f"media/{kind}/index"))
     paths.update(_sharded("pages/image/index-v2"))
     paths.add("pages/image/index.json")

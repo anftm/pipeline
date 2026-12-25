@@ -667,7 +667,7 @@ gh() { printf '%s\\n' "$*"; }
         self.assertEqual(set(schema['extension']['options']), media.MEDIA_EXTENSIONS | {'all'})
         self.assertFalse(schema['extension']['required'])
         self.assertEqual(schema['extension']['default'], 'all')
-        for extension in ('all', 'mp3', 'asx', 'swf'):
+        for extension in ('all', 'mp3', 'asx'):
             for job_name, script_name, expected_kind, option in (
                 ('plan', 'plan_reader_stream_matrix.py', 'media', '--media-extension'),
                 ('media', 'pilot_media_stream.py', 'audio', '--extension')):
@@ -710,9 +710,9 @@ class MediaExtensionTests(unittest.TestCase):
             source, revisions = self.fixture(Path(directory))
             revision_map = json.loads(revisions.read_text())
             for extension in sorted(media.MEDIA_EXTENSIONS):
-                planned = planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'}, extension)
+                planned = planner.selected_records(source, revision_map, 'media', {'audio', 'video'}, extension)
                 selected = []
-                for kind in ('audio', 'video', 'swf'):
+                for kind in ('audio', 'video'):
                     selected.extend(media.select_records(source, revision_map, kind, extension))
                 # Browser-native extensions still need the converter to verify
                 # codec compatibility or transcode unsupported containers.
@@ -722,7 +722,7 @@ class MediaExtensionTests(unittest.TestCase):
             self.assertEqual(media.select_records(source, revision_map, 'video', 'mp3'), [])
             self.assertEqual(planner.selected_records(source, revision_map, 'media', {'video'}, 'mp3'), [])
             self.assertGreater(len(media.select_records(source, revision_map, 'audio')), 1)
-            self.assertEqual(len(planner.selected_records(source, revision_map, 'media', {'audio', 'video', 'swf'})),
+            self.assertEqual(len(planner.selected_records(source, revision_map, 'media', {'audio', 'video'})),
                              len(media.MEDIA_EXTENSIONS))
 
     def test_unknown_extensions_fail_cli_and_selection_before_io(self):

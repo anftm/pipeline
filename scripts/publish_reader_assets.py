@@ -43,7 +43,7 @@ except ImportError:
     import shared
 
 SIDECAR_NAME = "reader_assets.json.gz"
-BUCKET_READER_MODES = {"docx", "html", "text", "markdown", "image", "foliate", "epub", "audio", "video", "swf"}
+BUCKET_READER_MODES = {"docx", "html", "text", "markdown", "image", "foliate", "epub", "audio", "video"}
 EBOOK_CHAPTERS_PREFIX = "ebook-chapters/"
 
 

@@ -298,7 +298,7 @@ def stream_processing_indexes(assets_bucket: str) -> list[tuple[str, str]]:
             for family, extensions in (("web", ("html", "htm", "mht", "mhtml")),
                                        ("spreadsheet", ("xls", "xlsx", "csv", "ods")))
             for extension in extensions] + [(assets_bucket, f"media/{kind}/index.json")
-                                           for kind in ("audio", "video", "swf")] + [
+                                           for kind in ("audio", "video")] + [
                                                (assets_bucket, 'pages/image/index-v2.json')]
 
 
@@ -378,14 +378,14 @@ def _add_legacy_tiff_index(files, old_image_payload, assets_bucket):
 
 
 def _add_media_indexes(files, fs, assets_bucket):
-    for kind, mode in (("audio", "a"), ("video", "v"), ("swf", "f")):
+    for kind, mode in (("audio", "a"), ("video", "v")):
         payload = read_json(fs, assets_bucket, f"media/{kind}/index.json")
         for entry in payload.get("files", []):
             if not isinstance(entry, dict) or not entry.get("key"):
                 continue
             object_path = entry.get("object")
             if isinstance(object_path, str):
-                actual_mode = {"audio": "a", "video": "v", "swf": "f"}.get(entry.get("mode"), mode)
+                actual_mode = {"audio": "a", "video": "v"}.get(entry.get("mode"), mode)
                 files[entry["key"]] = {"s": 2, "m": actual_mode, "p": object_path, "b": assets_bucket}
 
 def _add_derived_index(files, derived, pdf_bucket):

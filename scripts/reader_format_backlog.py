@@ -75,7 +75,7 @@ FAMILIES = {
                    'reader-static-pdf-stream.yml', 'pdf'),
     'media': (('mp3', 'wav', 'm4a', 'flac', 'mpga', 'ape', 'wma', 'amr', 'aac',
                'mp4', 'mov', 'asx', 'asf', 'flv', 'f4v', 'rm', 'rmvb', 'mkv', 'avi',
-               'mpg', 'mpeg', 'mts', 'ts', 'wmv', 'swf'), 'reader-media-stream.yml', 'media'),
+               'mpg', 'mpeg', 'mts', 'ts', 'wmv'), 'reader-media-stream.yml', 'media'),
 }
 EXTENSIONS = {extension: (family, workflow, mode)
               for family, (extensions, workflow, mode) in FAMILIES.items() for extension in extensions}
@@ -727,7 +727,7 @@ def _inspect_images(fs, api, records, routes, checked, checked_extensions):
 
 def _inspect_media(fs, api, records, routes, checked, checked_extensions):
     indexes, shards = {}, {}
-    for media_kind in ('audio', 'video', 'swf'):
+    for media_kind in ('audio', 'video'):
         root = f'media/{media_kind}'
         index = matrix.read_json(fs, READER_BUCKET, root + '/index.json')
         # A missing required index leaves these formats unverified.

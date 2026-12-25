@@ -229,7 +229,7 @@ def build_queue(records, revisions, manifest, *, repo="", extension="", exact_pa
                   "ape": 3, "wma": 3, "amr": 3, "aac": 3, "asx": 4, "asf": 4,
                   "mp3": 3, "wav": 3, "m4a": 3, "flac": 3, "mpga": 3,
                   "flv": 4, "f4v": 4, "rm": 4, "rmvb": 4, "mkv": 4, "avi": 4,
-                  "mpg": 4, "mpeg": 4, "mts": 4, "ts": 4, "wmv": 4, "mp4": 4, "mov": 4, "swf": 4}
+                  "mpg": 4, "mpeg": 4, "mts": 4, "ts": 4, "wmv": 4, "mp4": 4, "mov": 4}
     selected.sort(key=lambda item: (priority[item["extension"]], item["repo"], item["path"]))
     return selected[:limit] if limit > 0 else selected
 

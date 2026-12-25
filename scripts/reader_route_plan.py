@@ -45,7 +45,7 @@ INDEXES = tuple(dict.fromkeys([
     *((publication.ASSETS, path, True) for _, path in source_indexes.ebook_chapter_indexes(publication.ASSETS)),
     (publication.ASSETS, 'pages/image/index.json', False),
     (publication.ASSETS, 'pages/image/index-v2.json', False),
-    *((publication.ASSETS, f'media/{kind}/index.json', True) for kind in ('audio', 'video', 'swf')),
+    *((publication.ASSETS, f'media/{kind}/index.json', True) for kind in ('audio', 'video')),
     (publication.ASSETS, 'reader-index/derived_pdf_manifest.json', True),
 ]))
 

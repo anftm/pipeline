@@ -54,7 +54,6 @@ EBOOK_PROFILE_WORKERS = 4
 IMAGE_BATCH_LIMIT = 200
 AUDIO_BATCH_LIMIT = 200
 VIDEO_BATCH_LIMIT = 10
-SWF_BATCH_LIMIT = 50
 EBOOK_BATCH_LIMIT = 20
 OFFICE_BATCH_LIMIT = 50
 WEB_BATCH_LIMIT = 50
@@ -80,7 +79,7 @@ FAMILIES = {
     'spreadsheet': ('xls xlsx csv ods', 'reader-spreadsheet-stream.yml', 10),
     'web': ('html htm mht mhtml', 'reader-web-stream.yml', 10),
     'static-pdf': ('ppt pptx pps wps ps caj kdh nh', 'reader-static-pdf-stream.yml', 10),
-    'media': ('mp3 wav m4a flac mpga ape wma amr aac mp4 mov asx asf flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv swf',
+    'media': ('mp3 wav m4a flac mpga ape wma amr aac mp4 mov asx asf flv f4v rm rmvb mkv avi mpg mpeg mts ts wmv',
               'reader-media-stream.yml', 3),
     'text': ('txt md markdown vcf ini', 'reader-text-stream.yml', 10),
 }
@@ -98,8 +97,6 @@ def producer_limit(extension):
             return AUDIO_BATCH_LIMIT
         if extension in VIDEO_MEDIA_EXTENSIONS:
             return VIDEO_BATCH_LIMIT
-        if extension == 'swf':
-            return SWF_BATCH_LIMIT
     if family == 'ebook':
         return EBOOK_BATCH_LIMIT
     if family == 'office-chapters':
@@ -322,7 +319,7 @@ def producer_inputs(extension, automation_id, *, expected_sha, search_generation
         inputs['shard'] = 'all'
     if family == 'media':
         inputs['kind'] = ('audio' if extension in 'mp3 wav m4a flac mpga ape wma amr aac'.split()
-                          else 'swf' if extension == 'swf' else 'video')
+                          else 'video')
     return inputs
 
 

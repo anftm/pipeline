@@ -2895,7 +2895,7 @@ def convert_file(item: dict, source: Path, target: Path, work: Path,
                  source_sha256: str = "", object_path: str = "", *, web_typography: bool = False) -> None:
     ext = item["extension"]
     _reject_retired_djvu(ext)
-    if item.get("profile") == NATIVE_MEDIA_PROFILE or item.get("reader_mode") == "swf":
+    if item.get("profile") == NATIVE_MEDIA_PROFILE:
         shutil.copyfile(source, target)
         return
     if item.get("transcode_media"):
@@ -2937,8 +2937,6 @@ def _validate_flat_output(path: Path, reader_mode: str) -> None:
         raise RuntimeError("conversion output is empty")
     if reader_mode == "foliate" and path.stat().st_size == 0:
         raise RuntimeError("conversion output is empty")
-    if reader_mode == "swf" and path.read_bytes()[:3] not in {b"FWS", b"CWS", b"ZWS"}:
-        raise RuntimeError("conversion output is not a SWF")
 
 
 def validate_output(path: Path, reader_mode: str, *, native_media=False) -> None:
