@@ -1,853 +1,1104 @@
-"""Backlog threshold must reflect verified source content, not revision churn."""
-import copy
-import gzip
+import io
 import hashlib
 import json
+import os
 import tempfile
 import unittest
-from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scripts import reader_format_backlog as subject
-from scripts import reader_assets, reader_chapter_profiles, reader_stream_index, search_publication_pointer, search_snapshot
+import yaml
 
-OLD, NEW, SHA_A, SHA_B = 'a' * 40, 'b' * 40, '1' * 64, '2' * 64
-REPO = 'VoiceOfML/Test'
-
-
-def corpus(names):
-    return {'v': 2, 'rp': [REPO], 'fd': [[]],
-            'rc': [[0, name, ext, 0, 1, 0] for name, ext in names]}
-
-
-def item(name, ext='epub'):
-    path = name + '.' + ext
-    return {'key': REPO + '\0' + path, 'repo': REPO, 'path': path,
-            'extension': ext, 'revision': NEW, 'bytes': 1}
+from scripts import reader_stream_index as index
+from scripts import pilot_epub_chapters as ebook
+from scripts import pilot_media_stream as media
+from scripts import pilot_spreadsheet_stream as spreadsheet
+from scripts import pilot_web_stream as web
+from scripts import finalize_ebook_indexes as finalize_ebook
+from scripts import finalize_media_indexes as finalize_media
 
 
-def row(name, revision=OLD, digest=SHA_A):
-    obj = item(name)
-    return {'key': obj['key'], 'source_revision': revision, 'source_sha256': digest,
-            'source_extension': 'epub', 'bucket': subject.READER_BUCKET,
-            'manifest': 'chapters/ebook/epub/' + name + '/chapter-manifest.json'}
+BUCKET = "vomebook/reader-assets-v2"
 
 
-def route(entry):
-    return {'s': 2, 'm': 'e', 'b': subject.READER_BUCKET, 'p': entry['manifest']}
-
-
-class Metadata:
-    def __init__(self, values): self.values, self.calls = values, []
-    def get_paths_info(self, repo, paths, *, repo_type, revision, expand):
-        self.calls.append((repo, revision, tuple(paths)))
-        return [self.values[(revision, path)] for path in paths if (revision, path) in self.values]
-
-
-def file(path, *, lfs=None, blob=None):
-    return SimpleNamespace(path=path, lfs={'sha256': lfs} if lfs is not None else None, blob_id=blob)
-
-
-class MediaThresholdBacklogTests(unittest.TestCase):
-    def test_large_native_direct_proof_stays_native_direct(self):
-        key = REPO + "\0recording.mp3"
-        media_item = {"key": key, "repo": REPO, "path": "recording.mp3",
-                      "extension": "mp3", "revision": NEW, "bytes": 5 * 1024 * 1024}
-        proof = {"key": key, "repo": REPO, "path": "recording.mp3", "extension": "mp3",
-                 "mode": "audio", "profile": reader_assets.NATIVE_MEDIA_PROFILE,
-                 "proof": "native-browser-media-codec-v1",
-                 "source_revision": NEW, "source_sha256": SHA_A,
-                 "source_bytes": media_item["bytes"]}
-        for size in (media_item["bytes"], 100):
-            item = {**media_item, "bytes": size}
-            row = subject._classify_route(
-                item, None, None, {}, {"a"}, kind="media-stream-index",
-                include_ebook_profile_upgrades=False,
-                native_direct_keys={key: {**proof, "source_bytes": size}})
-            self.assertEqual((row["state"], row["proof"]),
-                             ("native_direct", "native-browser-media-codec-v1"))
-
-    def test_new_static_pdf_format_bootstraps_index_only_without_mapped_route(self):
-        records = {REPO + "\0a.nh": {
-            "key": REPO + "\0a.nh", "repo": REPO, "path": "a.nh",
-            "extension": "nh", "revision": NEW, "bytes": 1}}
-        checked, checked_extensions = {}, set()
-        with patch.object(subject.matrix, "read_json", return_value={}):
-            subject._inspect_documents(object(), Mock(), records, {}, checked, checked_extensions)
-        self.assertIn("nh", checked_extensions)
-        self.assertEqual(checked[REPO + "\0a.nh"]["state"], "not_mapped")
-        checked, checked_extensions = {}, set()
-        mapped = {REPO + "\0a.nh": {"s": 2, "m": "p", "b": subject.READER_BUCKET, "p": "x"}}
-        with patch.object(subject.matrix, "read_json", return_value={}):
-            subject._inspect_documents(object(), Mock(), records, mapped, checked, checked_extensions)
-        self.assertNotIn("nh", checked_extensions)
-
-
-    def test_legacy_derived_static_pdf_routes_are_checked_before_migration(self):
-        source = {**item('old', 'caj'), 'revision': OLD}
-        key = source['key']
-        derived = {'version': 1, 'kind': 'pdf-derived-source-index', 'files': [{
-            'key': key, 'repo': source['repo'], 'source_path': source['path'],
-            'source_extension': 'caj', 'source_revision': OLD, 'source_sha256': SHA_A,
-            'bucket': subject.READER_BUCKET,
-            'new_path': 'objects/aa/' + SHA_A + '/doc/document.pdf'}]}
-        route_value = {'s': 2, 'm': 'p', 'b': subject.READER_BUCKET,
-                       'p': derived['files'][0]['new_path']}
-        checked, checked_extensions = {}, set()
-        with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
-                          derived if (bucket == subject.READER_BUCKET
-                                      and path == subject.LEGACY_PDF_MANIFEST) else {}):
-            subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
-                                       checked, checked_extensions)
-        self.assertIn('caj', checked_extensions)
-        self.assertEqual(checked[key]['state'], 'same_revision')
-        report = next(row for row in subject.summarize({key: source}, {key: route_value}, checked,
-                                                       threshold=1, checked_extensions=checked_extensions)
-                      if row['extension'] == 'caj')
-        self.assertTrue(report['all_source_identities_checked'])
-        self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
-                          report['mapped_content_not_checked']), (0, 0, 0))
-        bad = copy.deepcopy(derived)
-        bad['files'][0]['new_path'] = '../escape.pdf'
-        with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
-                          bad if (bucket == subject.READER_BUCKET
-                                  and path == subject.LEGACY_PDF_MANIFEST) else {}):
-            with self.assertRaisesRegex(ValueError, 'legacy derived PDF entry metadata'):
-                subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
-                                           {}, set())
-
-
-class ReaderFormatBacklogTests(unittest.TestCase):
-    def test_epub_same_revision_lfs_blob_changed_unknown_and_new(self):
-        names = ('same', 'lfs-same', 'lfs-changed', 'git-same', 'git-changed', 'unknown', 'mismatch', 'new')
-        records = {item(name)['key']: item(name) for name in names}
-        entries = [row(name, NEW if name == 'same' else OLD) for name in names if name != 'new']
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': entries, 'failures': []}
-        routes = {entry['key']: route(entry) for entry in entries}
-        routes[item('mismatch')['key']] = {'s': 2, 'm': 'e', 'p': 'other', 'b': subject.READER_BUCKET}
-        values = {
-            (NEW, 'lfs-same.epub'): file('lfs-same.epub', lfs=SHA_A, blob='d' * 40),
-            (NEW, 'lfs-changed.epub'): file('lfs-changed.epub', lfs=SHA_B, blob='e' * 40),
-            (NEW, 'git-same.epub'): file('git-same.epub', blob='1' * 40),
-            (OLD, 'git-same.epub'): file('git-same.epub', blob='1' * 40),
-            (NEW, 'git-changed.epub'): file('git-changed.epub', blob='2' * 40),
-            (OLD, 'git-changed.epub'): file('git-changed.epub', blob='3' * 40),
-            (NEW, 'unknown.epub'): file('unknown.epub', blob='4' * 40),
+class ReaderStreamCheckpointTests(unittest.TestCase):
+    def test_validate_index_accepts_text_and_media_native_direct_proofs(self):
+        media_entry = {
+            "key": "repo\0song.mp3", "repo": "repo", "path": "song.mp3",
+            "extension": "mp3", "mode": "audio",
+            "profile": "native-media-cdn-v1",
+            "proof": "native-browser-media-codec-v1",
+            "source_revision": "a" * 40, "source_sha256": "b" * 64,
+            "source_bytes": 12,
         }
-        api = Metadata(values)
-        result = subject.classify_epub(records, routes, index, [], api)
-        expected = {'same': 'same_revision', 'lfs-same': 'content_unchanged',
-                    'lfs-changed': 'content_changed', 'git-same': 'content_unchanged',
-                    'git-changed': 'content_changed', 'unknown': 'source_identity_unknown',
-                    'mismatch': 'route_or_index_mismatch', 'new': 'not_mapped'}
-        self.assertEqual({name: result[item(name)['key']]['state'] for name in names}, expected)
-        self.assertEqual(result[item('lfs-changed')['key']]['current_source_sha256'], SHA_B)
-        self.assertEqual(result[item('git-changed')['key']]['proof'], 'exact-revision-git-blobs')
-        self.assertEqual(result[item('git-changed')['key']]['previous_git_blob'], '3' * 40)
-        self.assertFalse(any(path == 'same.epub' for _repo, _rev, paths in api.calls for path in paths))
+        text_entry = {
+            "key": "repo\0book.txt", "extension": "txt",
+            "profile": "strict-utf8-bom-v1", "proof": "strict-utf8-profile-v1",
+            "source_revision": "a" * 40, "source_sha256": "b" * 64,
+            "source_encoding": "utf-8", "source_bytes": 12,
+        }
+        self.assertEqual(index.validate_index({"files": [], "native_direct": [media_entry]}, "media")["native_direct"], [media_entry])
+        self.assertEqual(index.validate_index({"files": [], "native_direct": [text_entry]}, "text")["native_direct"], [text_entry])
+        with self.assertRaisesRegex(ValueError, "invalid native direct media checkpoint"):
+            index.validate_index({"files": [], "native_direct": [{**media_entry, "proof": "bad"}]}, "media")
 
-    def test_unsupported_caj_failure_is_terminal_and_not_backlog(self):
-        key = 'repo\0book.caj'
-        source = {'key': key, 'repo': 'repo', 'path': 'book.caj', 'extension': 'caj',
-                  'revision': NEW, 'bytes': 123}
-        index = {'version': 1, 'kind': 'static-pdf-stream-index', 'files': [], 'failures': [
-            {'key': key, 'source_revision': NEW, 'extension': 'caj',
-             'error': 'ReaderConversionCommandError: conversion command failed: python3: File is pure-text HN; cannot convert to pdf'}]}
-        rows = subject.classify_indexed({key: source}, {}, index, [], Metadata({}),
-            extensions={'caj'}, kind=index['kind'], route_modes={'p'})
-        self.assertEqual(rows[key]['state'], 'unsupported_source')
-        self.assertTrue(rows[key]['unsupported_source'])
-        self.assertFalse(rows[key]['recorded_failure'])
-        report = next(r for r in subject.summarize({key: source}, {}, rows, threshold=1,
-                                                   checked_extensions={'caj'})
-                      if r['extension'] == 'caj')
-        self.assertEqual((report['unsupported_source'], report['recorded_failure_current'],
-                          report['definite_backlog'], report['not_mapped']), (1, 0, 0, 0))
-        self.assertTrue(report['all_source_identities_checked'])
-        for extension, message in (
-                ('kdh', 'Command mutool returned non-zero exit status 1'),
-                ('kdh', 'ValueError: read length must be non-negative or -1'),
-                ('nh', 'conversion command failed: python3: unusual image offset')):
-            failed = {**source, 'extension': extension, 'path': f'book.{extension}',
-                      'key': f'repo\0book.{extension}'}
-            failure = {'key': failed['key'], 'source_revision': NEW, 'extension': extension, 'error': message}
-            index = {'version': 1, 'kind': 'static-pdf-stream-index', 'files': [], 'failures': [failure]}
-            rows = subject.classify_indexed({failed['key']: failed}, {}, index, [], Metadata({}),
-                extensions={extension}, kind=index['kind'], route_modes={'p'})
-            self.assertEqual(rows[failed['key']]['state'], 'unsupported_source')
-            self.assertFalse(rows[failed['key']]['recorded_failure'])
-
-    def test_unsupported_ebook_container_failure_is_terminal_and_not_backlog(self):
-        key = 'repo\0book.epub'
-        source = {'key': key, 'repo': 'repo', 'path': 'book.epub', 'extension': 'epub',
-                  'revision': NEW, 'bytes': 123}
-        failure = {'key': key, 'source_revision': NEW, 'source_extension': 'epub',
-                   'error': "KeyError: 'META-INF/container.xml'"}
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': [failure]}
-        rows = subject.classify_indexed({key: source}, {}, index, [], Metadata({}),
-            extensions={'epub'}, kind=index['kind'], route_modes={'e'})
-        self.assertEqual(rows[key]['state'], 'unsupported_source')
-        self.assertTrue(rows[key]['unsupported_source'])
-        self.assertFalse(rows[key]['recorded_failure'])
-        self.assertFalse(subject.reader_assets.unsupported_ebook_failure(
-            {**failure, 'error': 'ValueError: unexpected converter bug'}))
-        report = next(r for r in subject.summarize({key: source}, {}, rows, threshold=1,
-                                                   checked_extensions={'epub'})
-                      if r['extension'] == 'epub')
-        self.assertEqual((report['unsupported_source'], report['recorded_failure_current'],
-                          report['definite_backlog'], report['not_mapped']), (1, 0, 0, 0))
-        self.assertTrue(report['all_source_identities_checked'])
-
-    def test_missing_route_with_canonical_source_is_an_inconsistency_not_first_conversion(self):
-        source = item('book', 'chm')
-        key = source['key']
-        for revision in (NEW, OLD, None, 'malformed'):
-            for profile in (reader_chapter_profiles.CHM_PROFILE, 'chm-epub-chapters-v9-source-text', None):
-                with self.subTest(revision=revision, profile=profile):
-                    entry = {'key': key, 'source_revision': revision, 'profile': profile,
-                             'source_extension': 'chm', 'source_sha256': SHA_A,
-                             'bucket': subject.READER_BUCKET, 'manifest': 'shared/chapter-manifest.json'}
-                    index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-                    api = Metadata({})
-                    rows = subject.classify_indexed({key: source}, {}, index, [], api,
-                        extensions={'chm'}, kind=index['kind'], route_modes={'e'})
-                    self.assertEqual(rows[key]['state'], 'route_or_index_mismatch')
-                    self.assertNotIn('proof', rows[key])
-                    self.assertEqual(api.calls, [])
-                    report = next(r for r in subject.summarize(
-                        {key: source}, {}, rows, threshold=1, checked_extensions={'chm'}) if r['extension'] == 'chm')
-                    self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
-                                      report['definite_backlog']), (0, 1, 0))
-                    self.assertFalse(report['all_source_identities_checked'])
-                    self.assertFalse(report['threshold_exceeded'])
-                    self.assertFalse(report['trigger_ready'])
-
-    def test_missing_route_preserves_pending_and_failure_observations(self):
-        sources = {name: item(name) for name in ('orphan', 'pending', 'failed', 'stale-failure', 'foreign-failure')}
-        entries = [row('orphan', NEW)]
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': entries,
-                 'failures': [{'key': sources['orphan']['key'], 'source_revision': NEW},
-                              {'key': sources['stale-failure']['key'], 'source_revision': OLD}]}
-        parts = {}
-        def shard(number):
-            return parts.setdefault(number, {'version': 1, 'kind': index['kind'], 'files': [], 'failures': []})
-        def owner(name):
-            return reader_stream_index.shard_for(sources[name]['key'], 8)
-        shard(owner('orphan'))['files'].append({**entries[0], 'manifest': 'new', 'checkpointed_at': '2026-01-01'})
-        shard(owner('pending'))['files'].append(row('pending', NEW))
-        shard(owner('failed'))['failures'].append({'key': sources['failed']['key'], 'source_revision': NEW})
-        shard((owner('foreign-failure') + 1) % 8)['failures'].append(
-            {'key': sources['foreign-failure']['key'], 'source_revision': NEW})
-        records = {source['key']: source for source in sources.values()}
-        rows = subject.classify_epub(records, {}, index, sorted(parts.items()), Metadata({}))
-        orphan = rows[sources['orphan']['key']]
-        self.assertEqual(orphan['state'], 'route_or_index_mismatch')
-        self.assertTrue(orphan['pending_shard_checkpoint'])
-        self.assertTrue(orphan['recorded_failure'])
-        pending = rows[sources['pending']['key']]
-        self.assertEqual(pending['state'], 'not_mapped')
-        self.assertTrue(pending['pending_shard_checkpoint'])
-        self.assertTrue(rows[sources['failed']['key']]['recorded_failure'])
-        self.assertFalse(rows[sources['stale-failure']['key']]['recorded_failure'])
-        self.assertFalse(rows[sources['foreign-failure']['key']]['recorded_failure'])
-        report = next(r for r in subject.summarize(records, {}, rows, threshold=1) if r['extension'] == 'epub')
-        self.assertEqual((report['not_mapped'], report['source_identity_unknown'],
-                          report['pending_shard_checkpoint'], report['recorded_failure_current']), (4, 1, 2, 2))
-        self.assertFalse(report['all_source_identities_checked'])
-        self.assertFalse(report['trigger_ready'])
-
-    def test_same_source_legacy_ebook_profiles_enter_opt_in_rebuild_backlog(self):
-        for extension, (target, predecessors) in reader_chapter_profiles.EBOOK_REBUILDS.items():
-            for prior in (*predecessors, target, 'future-profile'):
-                with self.subTest(extension=extension, prior=prior):
-                    source = item('book', extension)
-                    key = source['key']
-                    entry = dict(key=key, repo=source['repo'], path=source['path'], source_revision=NEW,
-                                 source_sha256=SHA_A, profile=prior, source_extension=extension,
-                                 bucket=subject.READER_BUCKET,
-                                 manifest=f'chapters/ebook/{extension}/{SHA_A}/'+ 'd'*16+'/chapter-manifest.json')
-                    index = dict(version=1, kind='ebook-chapter-stream-index', files=[entry], failures=[])
-                    def classify(enabled):
-                        return subject.classify_indexed({key: source}, {key: route(entry)}, index, [], Metadata({}),
-                            extensions={extension}, kind=index['kind'], route_modes={'e'},
-                            include_ebook_profile_upgrades=enabled)[key]
-                    self.assertEqual(classify(False)['state'], 'same_revision')
-                    res = classify(True)
-                    if prior in predecessors:
-                        self.assertEqual(res['state'], 'profile_outdated')
-                        self.assertEqual(res['target_profile'], target)
-                        index['failures'] = [dict(key=key, source_revision=NEW, source_sha256=SHA_A, profile=target)]
-                        self.assertTrue(classify(True)['profile_upgrade_deferred'])
-                        self.assertFalse(classify(True)['recorded_failure'])
-                        index['failures'] = [dict(key=key, source_revision=NEW, profile='unrelated')]
-                        self.assertTrue(classify(True)['recorded_failure'])
-                    else:
-                        self.assertEqual(res['state'], 'same_revision')
-
-    def test_changed_legacy_ebook_source_is_profile_upgrade_with_current_digest(self):
-        source = item('mobi-book', 'mobi'); key = source['key']
-        entry = dict(key=key, repo=source['repo'], path=source['path'], source_revision=OLD,
-                     source_sha256=SHA_A, source_extension='mobi', profile='epub-chapters-v9-cover-toc',
-                     bucket=subject.READER_BUCKET,
-                     manifest=f'chapters/ebook/mobi/{SHA_A}/' + 'd' * 16 + '/chapter-manifest.json')
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-        routes = {key: {'s': 2, 'm': 'e', 'b': subject.READER_BUCKET, 'p': entry['manifest']}}
-        api = Metadata({(NEW, source['path']): file(source['path'], lfs=SHA_B)})
-        def classify(enabled=True):
-            return subject.classify_indexed({key: source}, routes, index, [], api,
-                extensions={'mobi'}, kind=index['kind'], route_modes={'e'},
-                include_ebook_profile_upgrades=enabled)[key]
-        self.assertEqual(classify(False)['state'], 'content_changed')
-        row = classify(True)
-        self.assertEqual(row['state'], 'profile_outdated')
-        self.assertEqual(row['target_profile'], 'kindle-chapters-v10-native-navigation')
-        self.assertEqual((row['previous_source_sha256'], row['current_source_sha256']), (SHA_A, SHA_B))
-        report = next(r for r in subject.summarize({key: source}, routes, {key: row}, threshold=1,
-                                                   checked_extensions={'mobi'}) if r['extension'] == 'mobi')
-        self.assertEqual((report['source_content_changed'], report['profile_outdated'],
-                          report['definite_backlog']), (0, 1, 1))
-        index['failures'] = [dict(key=key, source_revision=OLD, source_sha256=SHA_A,
-                                  profile='kindle-chapters-v10-native-navigation')]
-        self.assertEqual(classify(True)['state'], 'profile_outdated')
-        self.assertFalse(classify(True).get('profile_upgrade_deferred'))
-        index['failures'] = [dict(key=key, source_revision=NEW, source_sha256=SHA_B,
-                                  profile='kindle-chapters-v10-native-navigation')]
-        deferred = classify(True)
-        self.assertEqual(deferred['state'], 'content_changed')
-        self.assertTrue(deferred['profile_upgrade_deferred'])
-
-    def test_switching_lfs_to_git_does_not_infer_content_change(self):
-        records = {item('book')['key']: item('book')}; entry = row('book')
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-        metadata = {(NEW, 'book.epub'): file('book.epub', blob='b' * 40),
-                    (OLD, 'book.epub'): file('book.epub', lfs=SHA_A, blob='a' * 40)}
-        result = subject.classify_epub(records, {entry['key']: route(entry)}, index, [], Metadata(metadata))
-        self.assertEqual(result[entry['key']]['state'], 'source_identity_unknown')
-
-    def test_web_content_comparison_is_not_a_claim_about_relative_resources(self):
-        source = item('page', 'html');key = source['key']
-        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A, 'bucket': subject.READER_BUCKET,
-                 'object': 'documents/web/html/hash/document.html',
-                 'manifest': 'documents/web/html/hash/document-manifest.json'}
-        route = {'s': 2, 'm': 'h', 'b': subject.READER_BUCKET, 'p': entry['object']}
-        canonical = {'version': 1, 'kind': 'web-document-stream-index', 'files': [entry], 'failures': []}
-        api = Metadata({(NEW, 'page.html'): file('page.html', lfs=SHA_B)})
-        rows = subject.classify_indexed({key: source}, {key: route}, canonical, [], api,
-                                        extensions={'html'}, kind='web-document-stream-index', route_modes={'h'})
-        self.assertEqual(rows[key]['state'], 'content_changed')
-        report = {row['extension']: row for row in subject.summarize(
-            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'html'})}['html']
-        self.assertEqual(report['source_content_changed'], 1)
-        self.assertTrue(report['threshold_exceeded'])
-        self.assertFalse(report['trigger_ready'])
-        self.assertFalse(report['conversion_dependencies_checked'])
-
-    def test_browser_native_images_are_direct_not_conversion_backlog(self):
-        small = item('small', 'jpg'); small['bytes'] = 1024 * 1024
-        large = item('large', 'jpg'); large['bytes'] = 1024 * 1024 + 1
-        tiff = item('scan', 'tif'); tiff['bytes'] = 100
-        records = {value['key']: value for value in (small, large, tiff)}
-        index = {'version': 1, 'kind': 'image-stream-index', 'files': [], 'failures': []}
-        rows = subject.classify_indexed(records, {}, index, [], Metadata({}), extensions={'jpg', 'tif'},
-                                        kind=index['kind'], route_modes={'i', 'f'},
-                                        merge=lambda before, *args: before)
-        self.assertEqual(rows[small['key']]['state'], 'native_direct')
-        self.assertEqual(rows[large['key']]['state'], 'native_direct')
-        self.assertEqual(rows[tiff['key']]['state'], 'not_mapped')
-        report = {row['extension']: row for row in subject.summarize(
-            records, {}, rows, threshold=1, checked_extensions={'jpg', 'tif'})}
-        self.assertEqual((report['jpg']['native_direct'], report['jpg']['not_mapped'],
-                          report['jpg']['definite_backlog']), (2, 0, 0))
-        self.assertEqual((report['tif']['native_direct'], report['tif']['not_mapped']), (0, 1))
-
-    def test_image_content_uses_image_path_and_preserves_canonical_merge_rules(self):
-        source = item('scan', 'jpg');key = source['key']
-        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A, 'bucket': subject.READER_BUCKET,
-                 'mode': 'image', 'path': 'pages/image/jpg/hash/document.webp'}
-        route = {'s': 2, 'm': 'i', 'b': subject.READER_BUCKET, 'p': entry['path']}
-        canonical = {'version': 1, 'kind': 'image-stream-index', 'files': [entry]}
-        api = Metadata({(NEW, 'scan.jpg'): file('scan.jpg', lfs=SHA_B)})
-        def image_merge(before, parts, _kind, _extensions, count):
-            return subject.finalize_image_index.merge(before, parts, count)
-        rows = subject.classify_indexed({key: source}, {key: route}, canonical, [], api,
-                                        extensions={'jpg'}, kind='image-stream-index', route_modes={'i', 'f'},
-                                        merge=image_merge)
-        self.assertEqual(rows[key]['state'], 'native_direct')
-        self.assertTrue(rows[key]['stale_conversion_route'])
-        report = {row['extension']: row for row in subject.summarize(
-            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'jpg'})}['jpg']
-        self.assertEqual(report['native_direct'], 1)
-        self.assertEqual(report['source_content_changed'], 0)
-        self.assertTrue(report['all_source_identities_checked'])
-        foreign = {'version': 1, 'kind': 'image-stream-index', 'files': [{**entry, 'key': 'other'}]}
-        bad_shard = (reader_stream_index.shard_for('other', 8) + 1) % 8
-        with self.assertRaisesRegex(ValueError, 'duplicate or foreign'):
-            subject.classify_indexed({key: source}, {key: route}, canonical, [(bad_shard, foreign)], api,
-                                     extensions={'jpg'}, kind='image-stream-index', route_modes={'i', 'f'},
-                                     merge=image_merge)
-
-    def test_media_changed_bytes_with_native_profile_still_need_probe(self):
-        source = item('audio', 'mp3');key = source['key']
-        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A, 'bucket': subject.READER_BUCKET,
-                 'object': 'media/audio/mp3/hash/audio.mp3', 'profile': 'native-media-cdn-v1'}
-        route = {'s': 2, 'm': 'a', 'b': subject.READER_BUCKET, 'p': entry['object']}
-        canonical = {'version': 1, 'kind': 'media-stream-index', 'files': [entry], 'failures': []}
-        rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
-                                       Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_B)}),
-                                       extensions={'mp3'}, kind='media-stream-index', route_modes={'a', 'v', 'f'})
-        self.assertEqual(rows[key]['state'], 'content_changed')
-        self.assertNotIn('stale_conversion_route', rows[key])
-        report = {r['extension']: r for r in subject.summarize(
-            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'mp3'})}['mp3']
-        self.assertEqual((report['native_direct'], report['source_content_changed']), (0, 1))
-        self.assertTrue(report['all_source_identities_checked'])
-        self.assertTrue(report['threshold_exceeded'])
-
-    def test_media_direct_requires_revision_matched_codec_proof(self):
-        source = item('audio', 'mp3'); key = source['key']
-        proof = {'key': key, 'repo': source['repo'], 'path': source['path'], 'extension': 'mp3',
-                 'mode': 'audio', 'profile': subject.reader_assets.NATIVE_MEDIA_PROFILE,
-                 'proof': 'native-browser-media-codec-v1', 'source_revision': OLD,
-                 'source_sha256': SHA_A, 'source_bytes': 1}
-        canonical = {'version': 1, 'kind': 'media-stream-index', 'files': [], 'failures': [],
-                     'native_direct': [proof]}
-        proven = subject.classify_indexed({key: source}, {}, canonical, [],
-                                          Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_A)}),
-                                          extensions={'mp3'}, kind='media-stream-index',
-                                          route_modes={'a', 'v', 'f'},
-                                          native_direct_keys={key: proof})
-        self.assertEqual(proven[key]['state'], 'native_direct')
-        self.assertEqual(proven[key]['proof'], 'native-browser-media-codec-v1')
-        changed = subject.classify_indexed({key: source}, {}, canonical, [],
-                                           Metadata({(NEW, 'audio.mp3'): file('audio.mp3', lfs=SHA_B)}),
-                                           extensions={'mp3'}, kind='media-stream-index',
-                                           route_modes={'a', 'v', 'f'},
-                                           native_direct_keys={key: proof})
-        self.assertEqual(changed[key]['state'], 'content_changed')
-        unproven = subject.classify_indexed({key: source}, {}, canonical, [],
-                                            Metadata({}), extensions={'mp3'},
-                                            kind='media-stream-index', route_modes={'a', 'v', 'f'})
-        self.assertEqual(unproven[key]['state'], 'not_mapped')
-
-    def test_media_changed_bytes_keep_codec_converted_routes_in_backlog(self):
-        source = item('video', 'mp4'); key = source['key']
-        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A,
-                 'bucket': subject.READER_BUCKET,
-                 'object': 'media/video/mp4/hash/video.mp4',
-                 'profile': 'ffmpeg-video-mp4-h264-aac-v1'}
-        route = {'s': 2, 'm': 'v', 'b': subject.READER_BUCKET, 'p': entry['object']}
-        canonical = {'version': 1, 'kind': 'media-stream-index', 'files': [entry], 'failures': []}
-        rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
-                                       Metadata({(NEW, 'video.mp4'): file('video.mp4', lfs=SHA_B)}),
-                                       extensions={'mp4'}, kind='media-stream-index', route_modes={'a', 'v', 'f'})
-        self.assertEqual(rows[key]['state'], 'content_changed')
-        self.assertNotIn('stale_conversion_route', rows[key])
-        report = {r['extension']: r for r in subject.summarize(
-            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'mp4'})}['mp4']
-        self.assertEqual((report['native_direct'], report['source_content_changed']), (0, 1))
-        self.assertTrue(report['threshold_exceeded'])
-
-    def test_office_and_non_epub_books_compare_content_against_their_own_route(self):
-        for extension in ('docx', 'mobi', 'chm'):
-            with self.subTest(extension=extension):
-                source = item('updated', extension);key = source['key']
-                entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A,
-                         'source_extension': extension, 'bucket': subject.READER_BUCKET,
-                         'manifest': 'chapters/ebook/' + extension + '/hash/chapter-manifest.json'}
-                route = {'s': 2, 'm': 'e', 'b': subject.READER_BUCKET, 'p': entry['manifest']}
-                canonical = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-                rows = subject.classify_indexed({key: source}, {key: route}, canonical, [],
-                    Metadata({(NEW, 'updated.' + extension): file('updated.' + extension, lfs=SHA_B)}),
-                    extensions={extension}, kind='ebook-chapter-stream-index', route_modes={'e'})
-                self.assertEqual(rows[key]['state'], 'content_changed')
-                result = {r['extension']: r for r in subject.summarize(
-                    {key: source}, {key: route}, rows, threshold=0, checked_extensions={extension})}[extension]
-                self.assertTrue(result['threshold_exceeded'])
-                self.assertEqual(result['source_content_changed'], 1)
-                self.assertFalse(result['trigger_ready'])
-
-    def test_text_source_change_counts_separately_from_markdown_dependencies(self):
-        source = item('note', 'md');key = source['key']
-        entry = {'key': key, 'source_revision': OLD, 'source_sha256': SHA_A,
-                 'bucket': subject.READER_BUCKET, 'object': 'documents/text/md/hash/document.md'}
-        route = {'s': 2, 'm': 'k', 'b': subject.READER_BUCKET, 'p': entry['object']}
-        index = {'version': 1, 'kind': 'text-stream-index', 'files': [entry], 'failures': []}
-        rows = subject.classify_indexed({key: source}, {key: route}, index, [],
-            Metadata({(NEW, 'note.md'): file('note.md', lfs=SHA_B)}), extensions={'md'},
-            kind='text-stream-index', route_modes={'t', 'k'})
-        result = {r['extension']: r for r in subject.summarize(
-            {key: source}, {key: route}, rows, threshold=0, checked_extensions={'md'})}['md']
-        self.assertEqual(result['source_content_changed'], 1)
-        self.assertFalse(result['conversion_dependencies_checked'])
-        self.assertEqual(result['workflow'], 'reader-text-stream.yml')
-        self.assertFalse(result['trigger_ready'])
-
-    def test_malformed_lfs_or_wrong_response_never_becomes_content_proof(self):
-        records = {item('book')['key']: item('book')}; entry = row('book')
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-        malformed = {(NEW, 'book.epub'): file('book.epub', lfs='bad', blob='a' * 40)}
-        with self.assertRaisesRegex(ValueError, 'malformed source LFS'):
-            subject.classify_epub(records, {entry['key']: route(entry)}, index, [], Metadata(malformed))
-        api = Mock(); api.get_paths_info.return_value = [file('foreign.epub', lfs=SHA_A)]
-        with self.assertRaisesRegex(ValueError, 'foreign'):
-            subject.classify_epub(records, {entry['key']: route(entry)}, index, [], api)
-
-    def test_shard_change_and_current_failure_are_visible_but_never_published(self):
-        source = item('book'); entry = row('book', NEW)
-        number = reader_stream_index.shard_for(source['key'], 8)
-        later = {**entry, 'checkpointed_at': '2026-01-01T00:00:00Z', 'manifest': 'other'}
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [entry], 'failures': []}
-        shard = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [later],
-                 'failures': [{'key': source['key'], 'source_revision': NEW}]}
-        result = subject.classify_epub({source['key']: source}, {source['key']: route(entry)}, index,
-                                       [(number, shard)], Metadata({}))
-        self.assertTrue(result[source['key']]['pending_shard_checkpoint'])
-        self.assertTrue(result[source['key']]['recorded_failure'])
-        self.assertEqual(index['files'], [entry])
-        with self.assertRaisesRegex(ValueError, 'duplicate Reader shard'):
-            subject.classify_epub({source['key']: source}, {source['key']: route(entry)}, index,
-                                  [(number, shard), (number, shard)], Metadata({}))
-
-    def test_default_threshold_9_10_11_for_each_format(self):
-        for extension in subject.EXTENSIONS:
-            for count in (9, 10, 11):
-                with self.subTest(extension=extension, count=count):
-                    records = {item(str(n), extension)['key']: item(str(n), extension) for n in range(count)}
-                    rows = {key: {'state': 'not_mapped'} for key in records}
-                    rows[item('0', extension)['key']] = {'state': 'content_changed'}
-                    report = {r['extension']: r for r in subject.summarize(
-                        records, {}, rows, checked_extensions={extension})}[extension]
-                    self.assertEqual(report['definite_backlog'], count)
-                    self.assertEqual(report['not_mapped'], count - 1)
-                    self.assertEqual(report['source_content_changed'], 1)
-                    self.assertEqual(report['threshold_exceeded'], count >= 10)
-                    self.assertTrue(report['all_source_identities_checked'])
-                    self.assertFalse(report['trigger_ready'])
-
-    def test_custom_threshold_remains_inclusive(self):
-        source = item('book'); records = {source['key']: source}
-        rows = {source['key']: {'state': 'not_mapped'}}
-        for threshold, expected in ((0, True), (1, True), (2, False)):
-            with self.subTest(threshold=threshold):
-                report = {r['extension']: r for r in subject.summarize(
-                    records, {}, rows, threshold=threshold)}['epub']
-                self.assertEqual(report['threshold_exceeded'], expected)
-        for threshold in (-1, True, 1.5):
-            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
-                subject.summarize(records, {}, rows, threshold=threshold)
-
-    def test_old_mapped_routes_without_checked_index_are_not_claimed_current(self):
-        for extension in subject.EXTENSIONS:
-            with self.subTest(extension=extension):
-                source = item('mapped', extension)
-                report = {r['extension']: r for r in subject.summarize(
-                    {source['key']: source}, {source['key']: {'s': 2}}, {},
-                    checked_extensions=set())}[extension]
-                self.assertEqual(report['mapped_content_not_checked'], 1)
-                self.assertEqual(report['source_content_unchanged'], 0)
-                self.assertEqual(report['definite_backlog'], 0)
-                self.assertFalse(report['all_source_identities_checked'])
-                self.assertFalse(report['trigger_ready'])
-
-    def test_unknown_checkpoint_and_failure_do_not_hide_at_threshold(self):
-        records = {item(str(n))['key']: item(str(n)) for n in range(11)}
-        rows = {key: {'state': 'not_mapped'} for key in records}
-        for extra in ({'state': 'source_identity_unknown'}, {'state': 'route_or_index_mismatch'},
-                      {'state': 'same_revision', 'pending_shard_checkpoint': True},
-                      {'state': 'same_revision', 'recorded_failure': True}):
-            with self.subTest(extra=extra):
-                rows[item('10')['key']] = extra
-                report = {r['extension']: r for r in subject.summarize(records, {}, rows)}['epub']
-                self.assertEqual(report['definite_backlog'], 10)
-                self.assertTrue(report['threshold_exceeded'])
-                self.assertFalse(report['all_source_identities_checked'])
-                self.assertFalse(report['trigger_ready'])
-
-    def test_unchanged_html_and_markdown_do_not_prove_dependencies_complete(self):
-        for extension in ('html', 'htm', 'mht', 'mhtml', 'md', 'markdown'):
-            with self.subTest(extension=extension):
-                source = item('page', extension)
-                report = {r['extension']: r for r in subject.summarize(
-                    {source['key']: source}, {}, {source['key']: {'state': 'same_revision'}},
-                    checked_extensions={extension})}[extension]
-                self.assertEqual(report['source_content_unchanged'], 1)
-                self.assertEqual(report['definite_backlog'], 0)
-                self.assertTrue(report['all_source_identities_checked'])
-                self.assertFalse(report['conversion_dependencies_checked'])
-                self.assertFalse(report['trigger_ready'])
-
-    def test_source_payload_rejects_missing_revision_and_duplicate_key(self):
-        source = corpus([('a', 'epub')])
-        with self.assertRaises(ValueError): subject.source_records(source, {})
-        duplicate = corpus([('a', 'epub'), ('a', 'epub')])
-        with self.assertRaisesRegex(ValueError, 'duplicate'):
-            subject.source_records(duplicate, {REPO: NEW})
-
-    def test_capture_checks_corpus_and_pointer_identity_without_mutations(self):
-        raw_corpus = json.dumps(corpus([('a', 'epub')]), separators=(',', ':')).encode()
-        compressed = gzip.compress(raw_corpus, mtime=0)
-        digest = hashlib.sha256(compressed).hexdigest()
-        member = {'sha256': digest, 'bytes': len(compressed), 'object': f'objects/sha256/{digest[:2]}/{digest}'}
-        manifest = {'version': 1, 'kind': 'search-snapshot-local', 'record_count': 1,
-                    'source_revisions': {REPO: NEW}, 'files': {'pages': {'search_data.json.gz':
-                        {'sha256': digest, 'bytes': len(compressed)}}}}
-        generation = hashlib.sha256(search_snapshot.canonical(manifest)).hexdigest()
-        manifest.update(generation=generation, object_layout='objects/sha256/<first-two>/<sha256>',
-                        objects={'pages': {'search_data.json.gz': member}}, remote_writes='none', publication_ready=False)
-        pointer = search_publication_pointer.make_pointer(generation, None, '1' * 32)
-        class Store:
-            def __init__(self): self.reads = 0
-            def read_bytes(self, bucket, path):
-                if path == subject.CURRENT:
-                    self.reads += 1; return pointer
-                if path.endswith('/manifest.json'): return search_snapshot.canonical(manifest)
-                return compressed
-        store = Store()
-        got = subject.capture_search(store, observe=lambda *_a, **_k: {'both': True})
-        self.assertEqual(got[2], corpus([('a', 'epub')]))
-        self.assertEqual(store.reads, 2)
-        with patch.object(subject.search_generation, '_validate_corpus', side_effect=ValueError('bad corpus')):
-            with self.assertRaisesRegex(ValueError, 'bad corpus'):
-                subject.capture_search(store, observe=lambda *_a, **_k: {})
-
-    def test_capture_generation_is_pointer_independent_and_current_revisions_use_pointer(self):
-        def fixture(revision, name):
-            raw = json.dumps(corpus([(name, 'epub')]), separators=(',', ':')).encode()
-            compressed = gzip.compress(raw, mtime=0)
-            digest = hashlib.sha256(compressed).hexdigest()
-            member = {'sha256': digest, 'bytes': len(compressed),
-                      'object': f'objects/sha256/{digest[:2]}/{digest}'}
-            manifest = {'version': 1, 'kind': 'search-snapshot-local', 'record_count': 1,
-                        'source_revisions': {REPO: revision},
-                        'files': {'pages': {'search_data.json.gz': {'sha256': digest, 'bytes': len(compressed)}}}}
-            generation = hashlib.sha256(search_snapshot.canonical(manifest)).hexdigest()
-            manifest.update(generation=generation, object_layout='objects/sha256/<first-two>/<sha256>',
-                            objects={'pages': {'search_data.json.gz': member}},
-                            remote_writes='none', publication_ready=False)
-            return generation, search_snapshot.canonical(manifest), compressed
-        old_gen, old_manifest, old_compressed = fixture(OLD, 'old')
-        new_gen, new_manifest, new_compressed = fixture(NEW, 'new')
-        current = search_publication_pointer.make_pointer(new_gen, None, '1' * 32)
-        objects = {f'generations/{old_gen}/manifest.json': old_manifest,
-                   f'generations/{new_gen}/manifest.json': new_manifest,
-                   f'objects/sha256/{hashlib.sha256(old_compressed).hexdigest()[:2]}/'
-                   f'{hashlib.sha256(old_compressed).hexdigest()}': old_compressed}
-        class Store:
-            def read_bytes(self, bucket, path):
-                return current if path == subject.CURRENT else objects[path]
-        store = Store()
-        manifest_raw, decoded, revisions = subject.capture_generation(store, old_gen)
-        self.assertEqual(manifest_raw, old_manifest)
-        self.assertEqual(decoded, corpus([('old', 'epub')]))
-        self.assertEqual(revisions, {REPO: OLD})
-        self.assertEqual(subject.current_source_revisions(store), {REPO: NEW})
-
-    def test_monitor_is_read_only_and_never_dispatches_or_deletes(self):
-        import yaml
-        path = Path(__file__).resolve().parents[1] / '.github/workflows/reader-backlog-monitor.yml'
-        flow = yaml.load(path.read_text(encoding='utf8'), Loader=yaml.BaseLoader)
-        self.assertEqual(set(flow['on']), {'schedule', 'workflow_dispatch'})
-        self.assertEqual(flow['permissions'], {'contents': 'read'})
-        commands = '\n'.join(step.get('run', '') for step in flow['jobs']['inspect']['steps'])
-        self.assertRegex(commands, r'scripts/reader_format_backlog\.py --threshold 10(?:\s|$)')
-        for forbidden in ('--apply', 'workflow run', 'git push', 'delete', 'OCR'):
-            self.assertNotIn(forbidden, commands)
-        self.assertEqual(flow['concurrency']['queue'], 'max')
-
-    def test_epub_scope_reads_only_epub_checkpoints_not_other_formats(self):
-        from unittest.mock import call
-        pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
-        records = corpus([('a', 'epub'), ('b', 'jpg')])
-        reader_pointer = {'generation': '3'*64}
-        catalog = {'base_sidecar': {'sha256': '4'*64}}
-        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': []}
-        mock_hub = Mock()
-        mock_hub.read_bytes.side_effect = lambda bucket, path: pointer if path == subject.CURRENT else b'manifest'
-        api = Mock();api.repo_info.return_value = SimpleNamespace(sha=NEW)
+    def test_index_reads_fail_closed_except_confirmed_missing(self):
         fs = Mock()
+        with patch.object(index, "HfFileSystem", return_value=fs):
+            fs.open.side_effect = FileNotFoundError("missing")
+            self.assertEqual(index.read_index(BUCKET, "index.json", None, "fixture")["files"], [])
+            for error in (PermissionError("denied"), OSError("network")):
+                fs.open.side_effect = error
+                with self.assertRaises(type(error)):
+                    index.read_index(BUCKET, "index.json", None, "fixture")
+            fs.open.side_effect = None
+            for raw in (b"[]", b"not json", b'{"files":{}}', b'{"files":[],"failures":{}}',
+                        b'{"files":[{"path":"missing key"}]}'):
+                fs.open.return_value = io.BytesIO(raw)
+                with self.assertRaises(ValueError):
+                    index.read_index(BUCKET, "index.json", None, "fixture")
+
+    def test_failed_new_revision_keeps_good_old_mapping_and_failure(self):
+        key = "repo\0book.epub"
+        good = {"key": key, "source_revision": "old"}
+        failure = {"key": key, "source_revision": "new", "error": "bad"}
+        result = index.merge_indexes({"files": [good]}, [], [failure], "fixture")
+        self.assertEqual(result["files"], [good])
+        self.assertEqual(result["failures"], [failure])
+        self.assertEqual(index.completed_revisions(result)[key], "new")
+        self.assertEqual(index.completed_revisions(result, True)[key], "old")
+        recovered = {"key": key, "source_revision": "new"}
+        self.assertEqual(index.merge_indexes(result, [recovered], [], "fixture")["failures"], [])
+        recovered = {**recovered, "source_revision": "newer", "checkpointed_at": "2026-10-22T15:00:00+00:00"}
+        self.assertEqual(index.merge_indexes({"files": [recovered]}, [], [failure], "fixture")["failures"], [])
+
+    def test_later_failure_at_same_revision_is_not_hidden_by_previous_success(self):
+        key = 'repo\0image.png'
+        success = {'key': key, 'source_revision': 'same', 'checkpointed_at': '2026-11-07T10:00:00+00:00'}
+        failure = {'key': key, 'source_revision': 'same', 'checkpointed_at': '2026-11-07T11:00:00+00:00'}
+        result = index.merge_indexes({'files': [success]}, [], [failure], 'image-stream-index')
+        self.assertEqual(result['files'], [success])
+        self.assertEqual(result['failures'], [failure])
+        repaired = {**success, 'checkpointed_at': '2026-11-07T12:00:00+00:00'}
+        self.assertEqual(index.merge_indexes(result, [repaired], [], 'image-stream-index')['failures'], [])
+        self.assertEqual(index.merge_indexes({'files': [repaired]}, [], [failure], 'image-stream-index')['failures'], [])
+
+    def test_new_chm_profile_failure_is_not_hidden_by_old_same_revision_success(self):
+        good = {"key": "repo\0book.chm", "source_revision": "same", "profile": "old"}
+        failure = {**good, "profile": "new", "error": "bad"}
+        result = index.merge_indexes({"files": [good]}, [], [failure], "fixture")
+        self.assertEqual(result["failures"], [failure])
+
+    def test_canonical_merge_preserves_office_and_ignores_other_shards_stale_copies(self):
+        office = {"key": "repo\0book.docx", "source_revision": "new-office", "source_extension": "docx"}
+        chapter = {"key": "repo\0book.epub", "source_revision": "old", "source_extension": "epub"}
+        shard = index.shard_for(chapter["key"], 8)
+        canonical = {"files": [office, chapter]}
+        new = {**chapter, "source_revision": "new", "checkpointed_at": "2026-10-22T12:00:00+00:00"}
+        stale = {"files": [{**office, "source_revision": "old-office"}, chapter]}
+        result = index.merge_shards(canonical, [(shard, {"files": [new]}), ((shard + 1) % 8, stale)],
+                                    "ebook-chapter-stream-index", {"epub"})
+        self.assertEqual({e["key"]: e for e in result["files"]}, {office["key"]: office, chapter["key"]: new})
+        later_canonical = {"files": [{**new, "checkpointed_at": "2026-10-22T13:00:00+00:00"}]}
+        self.assertEqual(index.merge_shards(later_canonical, [(shard, {"files": [new]})],
+                                           "fixture", {"epub"})["files"], later_canonical["files"])
+
+    def test_ebook_finalizer_does_not_revert_exact_same_source_epub_upgrade(self):
+        old = {'key': 'repo\0book.epub', 'source_extension': 'epub', 'source_sha256': 'a' * 64,
+               'source_revision': 'old', 'profile': 'epub-chapters-v9-cover-toc', 'manifest': 'old-route'}
+        upgraded = {**old, 'profile': index.EPUB_PROFILE, 'manifest': 'new-route'}
+        kind = 'ebook-chapter-stream-index'
+        shard = index.shard_for(old['key'], 8)
+        for profile in (None, 'epub-chapters-v8-bucket', old['profile']):
+            for extra in ({}, {'checkpointed_at': '2026-11-23T10:00:00Z', 'source_revision': 'new'}):
+                with self.subTest(profile=profile, extra=extra):
+                    stale = {**old, 'profile': profile, **extra}
+                    result = index.merge_shards({'files': [upgraded]}, [(shard, {'files': [stale]})], kind, {'epub'})
+                    self.assertEqual(result['files'], [upgraded])
+        for incoming in ({**old, 'source_sha256': 'b' * 64}, {**old, 'profile': 'epub-v11'},
+                         {**upgraded, 'manifest': 'superseding-route'}):
+            with self.subTest(incoming=incoming):
+                self.assertEqual(index.merge_shards({'files': [upgraded]}, [(shard, {'files': [incoming]})],
+                                                    kind, {'epub'})['files'], [incoming])
+
+    def test_source_authority_is_only_read_when_merge_guard_is_enabled(self):
+        from scripts import reader_format_backlog as backlog
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(index.source_revisions_authority())
+        with patch.dict(os.environ, {'READER_MERGE_SOURCE_GUARD': 'true'}, clear=True), \
+                patch.object(backlog, 'current_source_revisions',
+                             return_value={'repo': 'revision'}) as current:
+            self.assertEqual(index.source_revisions_authority(), {'repo': 'revision'})
+        current.assert_called_once_with()
+        self.assertTrue(index.stale_source_update(
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'source_revision': 'old', 'source_sha256': 'a' * 64},
+            {'repo': 'new'}))
+        self.assertFalse(index.stale_source_update(
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'source_revision': 'new', 'source_sha256': 'b' * 64},
+            {'repo': 'new'}))
+
+    def test_stale_generation_results_never_replace_current_source_content(self):
+        key = 'repo\0book.epub'
+        old = {'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64,
+               'checkpointed_at': '2026-11-01T00:00:00+00:00'}
+        new = {'key': key, 'source_revision': 'new', 'source_sha256': 'b' * 64,
+               'checkpointed_at': '2026-11-02T00:00:00+00:00'}
+        stale_newer_timestamp = {**old, 'checkpointed_at': '2026-11-03T00:00:00+00:00'}
+        authority = {'repo': 'new'}
+        result = index.merge_indexes({'files': [new]}, [stale_newer_timestamp], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+        result = index.merge_indexes({'files': [old]}, [new], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+        # Stale results may fill an absent key, but not overwrite newer content.
+        result = index.merge_indexes({'files': []}, [stale_newer_timestamp], [], 'ebook-chapter-stream-index',
+                                     source_revisions=authority)
+        self.assertEqual(result['files'], [stale_newer_timestamp])
+        shard = index.shard_for(key, 8)
+        result = index.merge_shards({'files': [new]}, [(shard, {'files': [stale_newer_timestamp]})],
+                                    'ebook-chapter-stream-index', {'epub'}, source_revisions=authority)
+        self.assertEqual(result['files'], [new])
+
+    def test_image_merge_rejects_stale_generation_over_newer_content(self):
+        from scripts import finalize_image_index
+        key = 'repo\0page.jpg'
+        old = {'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64,
+               'checkpointed_at': '2026-11-01T00:00:00+00:00'}
+        new = {'key': key, 'source_revision': 'new', 'source_sha256': 'b' * 64,
+               'checkpointed_at': '2026-11-02T00:00:00+00:00'}
+        stale = {**old, 'checkpointed_at': '2026-11-03T00:00:00+00:00'}
+        shard = index.shard_for(key, 8)
+        result = finalize_image_index.merge(
+            {'version': 1, 'kind': 'image-stream-index', 'files': [new]},
+            [(shard, {'version': 1, 'kind': 'image-stream-index', 'files': [stale]})],
+            source_revisions={'repo': 'new'})
+        self.assertEqual(result['files'], [new])
+
+    def test_content_is_protected_and_uploaded_before_checkpoint(self):
+        events = []
+        entry = {"key": "repo\0book.html", "source_revision": "rev", "object": "documents/web/html/hash/document.html"}
+        def upload(bucket, files, token, **options):
+            self.assertEqual(options, {"reset_xet_on_retry": True})
+            events.append([(remote, Path(local).read_bytes()) for local, remote in files])
+        with tempfile.TemporaryDirectory() as temporary, patch.object(index, "batch_bucket_files_with_retry", side_effect=upload), \
+                patch.object(index, "remote_identity", side_effect=[None, (hashlib.sha256(b'body').hexdigest(), 4)]), \
+                patch.object(index, "read_index", side_effect=lambda *args: json.loads(events[-1][0][1])), \
+                patch.object(index, "HfFileSystem"):
+            work = Path(temporary)
+            content = work / "document.html"
+            content.write_bytes(b"body")
+            result = index.publish_checkpoint(BUCKET, "documents/web/html/index.json", {"files": []},
+                                               [entry], [], {entry["object"]: str(content)}, work,
+                                               "token", apply=True, kind="fixture")
+        self.assertEqual(len(events), 3)
+        self.assertTrue(events[0][0][0].startswith("reader-index/processing/stream-upload-"))
+        self.assertEqual(events[1], [(entry["object"], b"body")])
+        self.assertEqual(events[2][0][0], "documents/web/html/index.json")
+        self.assertTrue(result["files"][0]["processing_roots"])
+
+    def test_chm_full_epub_upload_is_blocked_before_any_remote_write(self):
+        epub='native/ebook/chm/'+'a'*64+'/document.epub'
+        entry={'key':'repo\0book.chm','source_revision':'rev',
+               'root':'chapters/ebook/chm/'+'a'*64+'/'+'b'*16}
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(index,'batch_bucket_files_with_retry') as upload:
+            for apply in (False,True):
+                with self.subTest(apply=apply), \
+                     self.assertRaisesRegex(ValueError,'full CHM EPUB is prohibited'):
+                    index.publish_checkpoint(BUCKET,'chapters/ebook/chm/index-00.json',{'files':[]},
+                        [dict(entry)],[],{epub:'not-read'},Path(temporary),None,apply=apply,
+                        kind='ebook-chapter-stream-index')
+            upload.assert_not_called()
+
+    def test_failure_only_batch_persists_before_strict_exit_and_limit_counts_attempts(self):
+        events = []
+        source = {"repo": "repo", "revision": "rev", "extension": "html"}
+        def upload(_bucket, files, _token, **options):
+            self.assertEqual(options, {"reset_xet_on_retry": True})
+            events.extend(json.loads(Path(local).read_text()) for local, remote in files if remote.endswith("index.json"))
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(index, "read_index", side_effect=lambda *args: events[-1] if events else {"files": []}), \
+                patch.object(index, "batch_bucket_files_with_retry", side_effect=upload):
+            build = Mock(side_effect=RuntimeError("HTTP 429"))
+            code = index.run_documents([{**source, "path": f"{i}.html"} for i in range(3)], bucket=BUCKET,
+                token=None, limit=2, retry_failures=False, strict=True, apply=True, prefix="documents/web",
+                kind="fixture", build=build, work=Path(temporary), checkpoint_every=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(len(events[-1]["failures"]), 2)
+        self.assertIn("HTTP 429", events[-1]["failures"][0]["error"])
+        self.assertTrue(events[-1]["failures"][0]["checkpointed_at"])
+
+    def test_corrupt_content_readback_never_advances_index(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            content = work / "document.html"
+            content.write_bytes(b"body")
+            entry = {"key": "repo\0book.html", "source_revision": "rev", "object": "documents/web/html/hash/document.html"}
+            with patch.object(index, "batch_bucket_files_with_retry") as upload, \
+                    patch.object(index, "remote_identity", side_effect=[None, ("wrong", 1)]), \
+                    patch.object(index, "HfFileSystem"):
+                with self.assertRaisesRegex(ValueError, "readback failed"):
+                    index.publish_checkpoint(BUCKET, "documents/web/html/index.json", {"files": []},
+                        [entry], [], {entry["object"]: str(content)}, work, None, apply=True, kind="fixture")
+            self.assertEqual(upload.call_count, 2)
+            self.assertFalse(any(remote.endswith("index.json") for call in upload.call_args_list
+                                 for _local, remote in call.args[1]))
+
+    def test_failed_processing_root_upload_preserves_previous_checkpoint_and_blocks_content(self):
+        previous = {"files": [{"key": "repo\0old.epub", "source_revision": "saved"}], "failures": []}
+        entry = {"key": "repo\0new.epub", "source_revision": "new",
+                 "root": "chapters/ebook/epub/hash/version",
+                 "manifest": "chapters/ebook/epub/hash/version/chapter-manifest.json"}
+        error = RuntimeError("Previous task error: HTTP status client error (429 Too Many Requests), domain: xet-write-token")
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            manifest = work / "chapter-manifest.json"
+            manifest.write_bytes(b"{}")
+            with patch.object(index, "batch_bucket_files_with_retry", side_effect=error) as upload, \
+                    patch.object(index, "remote_identity") as identity:
+                with self.assertRaises(RuntimeError) as raised:
+                    index.publish_checkpoint(BUCKET, "chapters/ebook/epub/index-02.json", previous,
+                        [entry], [], {entry["manifest"]: str(manifest)}, work, None,
+                        apply=True, kind="ebook-chapter-stream-index")
+            self.assertIs(raised.exception, error)
+            upload.assert_called_once()
+            self.assertEqual(upload.call_args.kwargs, {"reset_xet_on_retry": True})
+            self.assertTrue(all(path.startswith("reader-index/processing/") for _, path in upload.call_args.args[1]))
+            identity.assert_not_called()
+        self.assertEqual(previous, {"files": [{"key": "repo\0old.epub", "source_revision": "saved"}], "failures": []})
+
+    def test_s3_readback_streams_sha_and_missing_is_not_an_access_error(self):
+        from botocore.exceptions import ClientError
+        client = Mock()
+        client.get_object.return_value = {"Body": io.BytesIO(b"complete bytes")}
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                patch.object(index, "s3_client", return_value=client):
+            self.assertEqual(index.remote_identity(Mock(), BUCKET, "documents/x"),
+                             (hashlib.sha256(b"complete bytes").hexdigest(), 14))
+            for code, expected in (("NoSuchKey", None), ("AccessDenied", PermissionError)):
+                client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
+                if expected is None:
+                    self.assertIsNone(index.remote_identity(Mock(), BUCKET, "documents/x"))
+                else:
+                    with self.assertRaises(ClientError):
+                        index.remote_identity(Mock(), BUCKET, "documents/x")
+
+    def test_exhausted_s3_throttling_verifies_same_hub_bytes_during_bounded_cooldown(self):
+        from botocore.exceptions import ClientError
+        throttled = ClientError({"Error": {"Code": "SlowDown"},
+                                 "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject")
+        fs = Mock()
+        fs.open.side_effect = lambda *args: io.BytesIO(b"complete bytes")
+        expected = (hashlib.sha256(b"complete bytes").hexdigest(), 14)
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                patch.object(index, "_s3_readback_retry_at", 0), \
+                patch.object(index.time, "monotonic", side_effect=[10, 10, 20, 311, 700, 700]), \
+                patch.object(index, "retry_s3", side_effect=throttled) as s3:
+            self.assertEqual(index.remote_identity(fs, BUCKET, "documents/x"), expected)
+            self.assertEqual(index.remote_identity(fs, BUCKET, "documents/x"), expected)
+            self.assertEqual(s3.call_count, 2)
+            self.assertEqual([call.kwargs.get("attempts") for call in s3.call_args_list], [None, 1])
+            self.assertEqual(index.remote_identity(fs, BUCKET, "documents/x"), expected)
+            self.assertEqual(s3.call_count, 3)
+            self.assertEqual(s3.call_args_list[-1].kwargs.get("attempts"), None)
+        self.assertEqual(fs.open.call_count, 3)
+        for call in fs.open.call_args_list:
+            self.assertEqual(call.args, (f"hf://buckets/{BUCKET}/documents/x", "rb"))
+        self.assertEqual(fs.invalidate_cache.call_count, 3)
+
+    def test_s3_access_and_integrity_errors_never_fall_back_to_hub(self):
+        from botocore.exceptions import ChecksumError, ClientError, NoCredentialsError, SSLError
+        for code in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"):
+            fs = Mock()
+            denied = ClientError({"Error": {"Code": code},
+                                  "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject")
+            with self.subTest(code=code), \
+                    patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                    patch.object(index, "_s3_readback_retry_at", 0), \
+                    patch.object(index, "retry_s3", side_effect=denied):
+                with self.assertRaises(ClientError):
+                    index.remote_identity(fs, BUCKET, "documents/x")
+            fs.open.assert_not_called()
+        for error in (ValueError("invalid stream identity"), NoCredentialsError(),
+                      ChecksumError(checksum_type="sha256", expected_checksum="expected", actual_checksum="wrong"),
+                      SSLError(endpoint_url="https://s3.hf.co", error="certificate mismatch")):
+            fs = Mock()
+            with self.subTest(error=type(error).__name__), \
+                    patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                    patch.object(index, "_s3_readback_retry_at", 0), \
+                    patch.object(index, "retry_s3", side_effect=error):
+                with self.assertRaises(type(error)):
+                    index.remote_identity(fs, BUCKET, "documents/x")
+            fs.open.assert_not_called()
+
+    def test_hub_fallback_access_failure_is_not_a_missing_object(self):
+        from botocore.exceptions import ClientError
+        throttled = ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+        fs = Mock()
+        fs.open.side_effect = PermissionError("Hub denied")
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                patch.object(index, "_s3_readback_retry_at", 0), \
+                patch.object(index, "retry_s3", side_effect=throttled):
+            with self.assertRaisesRegex(PermissionError, "Hub denied"):
+                index.remote_identity(fs, BUCKET, "documents/x")
+        fs.open.assert_called_once()
+
+    def test_hub_readback_retries_partial_stream_from_fresh_hash(self):
+        import httpx
+        class Interrupted(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    raise httpx.RemoteProtocolError("stream interrupted")
+                return super().read(7)
+        fs = Mock()
+        fs.open.side_effect = [Interrupted(b"partial bytes"), io.BytesIO(b"complete bytes")]
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "", "HF_S3_SECRET_ACCESS_KEY": ""}), \
+                patch("scripts.reader_bucket_store.time.sleep"):
+            self.assertEqual(index.remote_identity(fs, BUCKET, "documents/x"),
+                             (hashlib.sha256(b"complete bytes").hexdigest(), 14))
+        self.assertEqual(fs.open.call_count, 2)
+
+    def test_corrupt_hub_fallback_after_s3_throttling_never_advances_checkpoint(self):
+        from botocore.exceptions import ClientError
+        throttled = ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+        fs = Mock()
+        fs.open.side_effect = [FileNotFoundError("new object"), io.BytesIO(b"wrong bytes")]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            content = work / "document.html"
+            content.write_bytes(b"body")
+            entry = {"key": "repo\0book.html", "source_revision": "rev", "object": "documents/web/hash/document.html"}
+            with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                    patch.object(index, "_s3_readback_retry_at", 0), \
+                    patch.object(index, "retry_s3", side_effect=throttled), \
+                    patch.object(index, "HfFileSystem", return_value=fs), \
+                    patch.object(index, "batch_bucket_files_with_retry") as upload:
+                with self.assertRaisesRegex(ValueError, "readback failed"):
+                    index.publish_checkpoint(BUCKET, "documents/web/index.json", {"files": []},
+                        [entry], [], {entry["object"]: str(content)}, work, None, apply=True, kind="fixture")
+            self.assertEqual(upload.call_count, 2)
+            self.assertFalse(any(remote.endswith("index.json") for call in upload.call_args_list
+                                 for _local, remote in call.args[1]))
+
+    def test_source_sha_reuses_only_verified_lfs_identity_at_pinned_revision(self):
+        rows = [{"key": "repo\0same.mp3", "revision": "new"}, {"key": "repo\0changed.mp3", "revision": "new"}]
+        previous = {"files": [{"key": row["key"], "source_revision": "old", "source_sha256": "a" * 64} for row in rows]}
+        api = Mock()
+        api.get_paths_info.return_value = [SimpleNamespace(path="same.mp3", lfs=SimpleNamespace(sha256="a" * 64)),
+                                           SimpleNamespace(path="changed.mp3", lfs={"sha256": "b" * 64})]
+        with patch.object(index, "HfApi", return_value=api):
+            self.assertEqual(index.unchanged_sources(rows, previous, "token"), {"repo\0same.mp3"})
+        api.get_paths_info.assert_called_once_with("repo", ["same.mp3", "changed.mp3"], revision="new", repo_type="dataset")
+
+    def test_mislabeled_transcoded_checkpoint_is_requeued_even_with_same_source_sha(self):
+        bad = {"key": "repo\0book.wav", "source_revision": "same", "source_sha256": "a" * 64,
+               "profile": "ffmpeg-audio-mp3-v1", "object": "media/audio/wav/hash/audio.wav"}
+        self.assertNotIn(bad["key"], index.completed_revisions({"files": [bad]}))
+        with patch.object(index, "HfApi") as api:
+            self.assertEqual(index.unchanged_sources([{"key": bad["key"], "revision": "new"}], {"files": [bad]}, None), set())
+        api.return_value.get_paths_info.assert_not_called()
+
+    def test_real_finalizer_entrypoints_preserve_canonical_and_read_back(self):
+        for module, option, family, extension in ((finalize_ebook, "--extension", "chapters/ebook", "epub"),
+                                                  (finalize_media, "--kind", "media", "audio")):
+            with self.subTest(module=module.__name__):
+                source_ext = "epub" if extension == "epub" else "mp3"
+                key = "repo\0book." + source_ext
+                shard = index.shard_for(key, 8)
+                root = f"{family}/{extension}"
+                canonical_path, shard_path = root + "/index.json", root + f"/index-{shard:02d}.json"
+                kept = {"key": "repo\0keep.docx", "source_revision": "office"}
+                values = {canonical_path: {"files": [kept]}, shard_path: {"files": [{"key": key, "source_revision": "rev"}]}}
+                client = Mock()
+                client.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": shard_path}]}]
+                def get(**kwargs): return {"Body": io.BytesIO(json.dumps(values[kwargs["Key"]]).encode())}
+                def put(**kwargs): values[kwargs["Key"]] = json.loads(kwargs["Body"])
+                client.get_object.side_effect = get
+                client.put_object.side_effect = put
+                with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                        patch("sys.argv", ["finalize", option, extension]), \
+                        patch.object(module.boto3, "client", return_value=client):
+                    self.assertEqual(module.main(), 0)
+                self.assertEqual({e["key"] for e in values[canonical_path]["files"]}, {key, kept["key"]})
+                self.assertEqual(client.get_object.call_count, 3)
+
+
+class FormatProducerRegressionTests(unittest.TestCase):
+    def test_shared_source_download_honors_rate_limit_countdown(self):
+        import urllib.error
+        from scripts import convert_reader_assets as converter
+        error = urllib.error.HTTPError("https://example.test/source", 429, "limited", {"Retry-After": "27"}, io.BytesIO(b"limited"))
+        response = Mock(status=200, headers={})
+        response.__enter__ = lambda value: value
+        response.__exit__ = lambda *args: None
+        response.read.side_effect = [b"complete", b""]
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(converter.urllib.request, "urlopen", side_effect=[error, response]), \
+                patch.object(converter.time, "sleep") as sleep:
+            digest, size = converter.download_source("https://example.test/source", Path(temporary) / "source")
+        sleep.assert_called_once_with(27)
+        self.assertEqual(size, 8)
+        self.assertEqual(digest, hashlib.sha256(b"complete").hexdigest())
+
+    def test_media_publishes_actual_transcoded_filename_kind_and_digest(self):
+        cases = [("wma", "audio", "audio.webm"), ("aac", "audio", "audio.webm"),
+                 ("mkv", "video", "video.mp4"), ("asx", "audio", "audio.webm")]
+        for extension, mode, filename in cases:
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                work = Path(temporary)
+                def convert(item, bundle):
+                    target = bundle / "objects/hash" / filename
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(b"converted")
+                    return {"path": target.relative_to(bundle).as_posix(), "reader_mode": mode,
+                            "source_sha256": "a" * 64, "sha256": "b" * 64, "profile": "transcoded"}
+                with patch.object(media, "convert_item", side_effect=convert):
+                    entry, uploads = media.build_one({"repo": "repo", "path": "book." + extension,
+                        "extension": extension, "revision": "rev", "source_bytes": 100}, work, BUCKET)
+                self.assertEqual(entry["mode"], mode)
+                self.assertEqual(entry["object"], f"media/{mode}/{extension}/{'b' * 64}/{filename}")
+                self.assertEqual(Path(uploads[entry["object"]]).read_bytes(), b"converted")
+
+    def test_csv_and_ods_do_not_use_office_encryption_parser(self):
+        for extension in ("csv", "ods"):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                work = Path(temporary)
+                def download(_url, target, _token): target.write_bytes(b"source")
+                def convert(_source, target, _work, _item): target.write_text("<p>complete</p>")
+                with patch.object(spreadsheet, "download", side_effect=download), \
+                        patch("scripts.convert_reader_assets.convert_spreadsheet_to_html", side_effect=convert), \
+                        patch("msoffcrypto.OfficeFile", side_effect=AssertionError("not an Office container")):
+                    entry, uploads = spreadsheet.build({"repo": "repo", "path": "book." + extension,
+                        "extension": extension, "revision": "rev"}, work / "book", None, BUCKET)
+                self.assertIn(entry["object"], uploads)
+
+    def test_legacy_xls_honors_configured_conversion_password(self):
+        from scripts import convert_reader_assets as converter
+        encrypted = Mock()
+        encrypted.is_encrypted.return_value = True
+        encrypted.decrypt.side_effect = lambda handle: handle.write(b"plaintext")
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source = work / "source.xls"
+            source.write_bytes(converter.OLE_SIGNATURE + b"encrypted")
+            with patch.dict("os.environ", {"READER_CONVERSION_PASSWORD": "fixture"}), \
+                    patch("msoffcrypto.OfficeFile", return_value=encrypted), \
+                    patch.object(converter, "convert_spreadsheet_to_html") as convert:
+                converter.convert_file({"repo": "repo", "path": "book.xls", "extension": "xls",
+                    "profile": converter.SPREADSHEET_HTML_PROFILE}, source, work / "out.html", work)
+            encrypted.load_key.assert_called_once_with(password="fixture")
+            self.assertEqual(convert.call_args.args[0].read_bytes(), b"plaintext")
+
+    def test_web_asset_identity_changes_with_inlined_resources(self):
         paths = []
-        def read_index(_fs, _bucket, path):
-            paths.append(path)
-            return index if path.endswith('/index.json') else {}
-        epub_row = {item('a')['key']: {'key': item('a')['key'], 'state': 'not_mapped'}}
-        with patch.object(subject, 'capture_search', return_value=(pointer, b'manifest', records, {REPO: NEW}, {})),                 patch.object(subject.publication, 'current', return_value=(reader_pointer, catalog)),                 patch.object(subject.publication, 'pinned_base', return_value={'f': {}}),                 patch.object(subject.publication, 'project_sidecar', return_value={'f': {}}),                 patch.object(subject.publication, 'observe_consumer', return_value={'generation': '3'*64, 'projection_verified': True}),                 patch.object(subject.matrix, 'read_json', side_effect=read_index),                 patch.object(subject, 'classify_epub', return_value=epub_row):
-            summary, details = subject.inspect(hub=mock_hub, api=api, fs=fs, client=Mock(), scope='epub')
-        self.assertEqual(len(details['rows']), 1)
-        self.assertEqual(summary['threshold'], 10)
-        self.assertIn('EPUB only', summary['scope'])
-        self.assertTrue(paths)
-        self.assertTrue(all(path.startswith('chapters/ebook/epub/index') for path in paths))
-        self.assertEqual(api.repo_info.call_count, 2)
-        with self.assertRaisesRegex(ValueError, 'invalid Reader backlog inspection scope'):
-            subject.inspect(hub=mock_hub, api=api, fs=fs, client=Mock(), scope='bogus')
+        with tempfile.TemporaryDirectory() as temporary:
+            for number, output in enumerate(("<p>same text</p>", "<p>same text, updated resource</p>")):
+                work = Path(temporary) / str(number)
+                def download(_url, target, _token): target.write_bytes(b"same-source")
+                def inline(_source, _url, root):
+                    result = root / "document.html"
+                    result.write_text(output)
+                    return result
+                with patch.object(web, "download", side_effect=download), \
+                        patch.object(web, "inline_html_resources", side_effect=inline):
+                    entry, _ = web.build_one({"repo": "repo", "path": "book.html", "extension": "html", "revision": "rev"}, work, None, BUCKET)
+                    paths.append(entry["object"])
+        self.assertNotEqual(*paths)
 
-    def test_web_scope_preserves_web_counts_without_reading_other_indexes(self):
-        pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
-        payload = corpus([('a', 'html'), ('b', 'epub'), ('c', 'jpg')])
-        reader = {'generation': '3'*64}
-        web_path = 'documents/web/html/index.json'
-        paths = []
-        reads = 0
-        changed = False
-        hub = Mock()
-        hub.read_bytes.side_effect = lambda bucket, path: pointer if path == subject.CURRENT else b'manifest'
-        api = Mock(); api.repo_info.return_value = SimpleNamespace(sha=NEW)
+    def test_ebook_strict_failure_checkpoints_before_returning_nonzero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            revisions = root / "revisions.json"
+            revisions.write_text('{}')
+            args = SimpleNamespace(limit=0, max_source_bytes=0, workers=1, shard_count=1, shard_index=0,
+                extension="epub", bucket=BUCKET, retry_failures=False, failed_only=False, strict=True,
+                apply=True, plan_only=False, revisions=revisions, search_data=root / "search.json",
+                chm_profile_proof=None)
+            with patch.object(ebook, "parse_args", return_value=args), \
+                    patch.object(ebook, "existing_index", return_value={"files": []}), \
+                    patch.object(ebook, "select_records", return_value=[{"repo": "repo", "path": "bad.epub", "revision": "rev"}]), \
+                    patch.object(ebook, "unchanged_sources", return_value=set()), \
+                    patch.object(ebook, "build_one", side_effect=RuntimeError("broken EPUB")), \
+                    patch.object(ebook, "publish_checkpoint", return_value={"files": []}) as publish:
+                self.assertEqual(ebook.main(), 1)
+            failure = publish.call_args.args[4][0]
+            self.assertEqual(failure["source_extension"], "epub")
+            self.assertIn("broken EPUB", failure["error"])
 
-        def read_index(_fs, _bucket, path):
-            nonlocal reads
-            paths.append(path)
-            if path == web_path:
-                reads += 1
-                return {'version': 1, 'kind': subject.WEB_INDEX_KIND, 'files': [], 'failures': []}
-            if path == 'documents/web/htm/index.json' and changed and reads > 1:
-                return {'new': 'appeared'}
-            return {'files': [{'key': 'historical'}]} if path == 'pages/image/index-v2.json' else {}
+    def test_restored_workflows_are_strict_retryable_and_reconcile_empty_matrices(self):
+        root = Path(__file__).resolve().parents[1] / ".github/workflows"
+        for name, job in (("ebook", "ebook-stream"), ("web", "web-stream"),
+                          ("spreadsheet", "spreadsheet-stream"), ("media", "media")):
+            with self.subTest(format=name):
+                workflow = yaml.safe_load((root / f"reader-{name}-stream.yml").read_text())
+                commands = "\n".join(s.get("run", "") for s in workflow["jobs"][job]["steps"])
+                self.assertIn("--apply --strict", commands)
+                self.assertIn("--retry-failures", commands)
+                if name in {'ebook', 'web', 'spreadsheet', 'media'}:
+                    self.assertNotIn('schedule', workflow.get('on', workflow.get(True)))
+                else:
+                    self.assertIn('== "schedule" ||', commands)
+                self.assertIn(f"needs.{job}.result == 'success'", workflow["jobs"]["finalize"]["if"])
+                # An ordinary empty plan must not rebuild the sidecar or dispatch unify.
+                # Ebook recovery explicitly skips both jobs via finalize_only instead.
+                from tests.test_reader_format_workflow_automation import inputs_for, job_runs
+                needs = {key: {'result': 'success'} for key in workflow['jobs']['finalize']['needs']}
+                needs[job]['result'] = 'skipped'
+                self.assertFalse(job_runs(workflow['jobs']['finalize'], inputs_for(workflow, apply=True), needs))
+                self.assertNotIn("!= 'cancelled'", workflow["jobs"]["finalize"]["if"])
+                self.assertEqual(workflow["jobs"]["finalize"]["concurrency"]["group"], "reader-sidecar")
 
-        def classify(*args, extensions, **kwargs):
-            if extensions == {'html'}:
-                return {item('a', 'html')['key']: {'state': 'profile_outdated'}}
-            return {item('c', 'jpg')['key']: {'state': 'not_mapped'}} if 'jpg' in extensions else {}
+    def test_web_and_spreadsheet_workflows_are_manual_bounded_and_serialized(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        for family, extensions in (('web', web.SUPPORTED_EXTENSIONS), ('spreadsheet', spreadsheet.EXTENSIONS)):
+            workflow = yaml.safe_load((root / f'reader-{family}-stream.yml').read_text())
+            triggers = workflow.get('on', workflow.get(True))
+            self.assertEqual(set(triggers), {'workflow_dispatch'})
+            inputs = triggers['workflow_dispatch']['inputs']
+            self.assertEqual(set(inputs['extension']['options']), {'all'} | extensions)
+            self.assertEqual(inputs['limit']['default'], '1')
+            self.assertFalse(inputs['apply']['default'])
+            for name in (f'{family}-stream', 'finalize'):
+                self.assertEqual(workflow['jobs'][name]['concurrency']['group'], 'reader-sidecar')
+            command = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+            guard = command.split('args=(', 1)[0]
+            for limit, apply, valid in [('0', 'false', True), ('1', 'true', True), ('10', 'true', True),
+                                        ('0', 'true', False), ('11', 'true', False), ('-1', 'false', False),
+                                        ('1;echo injected', 'true', False)]:
+                with self.subTest(family=family, limit=limit, apply=apply):
+                    result = subprocess.run(['bash', '-e', '-c', guard],
+                        env={'LIMIT': limit, 'APPLY': apply}, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+            stream = '\n'.join(step.get('run', '') for step in workflow['jobs'][f'{family}-stream']['steps'])
+            self.assertIn('^([1-9]|10)$', stream)
+            self.assertNotIn('${{ inputs.limit', stream)
 
-        with patch.object(subject, 'capture_search', return_value=(pointer, b'manifest', payload, {REPO: NEW}, {})), \
-                patch.object(subject.publication, 'current', return_value=(reader, {'base_sidecar': True})), \
-                patch.object(subject.publication, 'pinned_base'), \
-                patch.object(subject.publication, 'project_sidecar', return_value={'f': {}}), \
-                patch.object(subject.publication, 'observe_consumer', return_value={'generation': reader['generation'], 'projection_verified': True}) as observed, \
-                patch.object(subject.matrix, 'read_json', side_effect=read_index), \
-                patch.object(subject, 'classify_epub', return_value={item('b')['key']: {'key': item('b')['key'], 'state': 'not_mapped'}}), \
-                patch.object(subject, 'classify_indexed', side_effect=classify):
-            summary, details = subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock(), scope='web',
-                                               include_web_profile_upgrades=True)
-            self.assertEqual(len(paths), 8)
-            self.assertTrue(all(path.startswith('documents/web/') for path in paths))
-            self.assertEqual(api.repo_info.call_count, 2)
-            self.assertEqual(observed.call_count, 4)
-            self.assertEqual(details['rows'], [])
-            formats = {row['extension']: row for row in summary['formats']}
-            self.assertEqual(formats['html']['profile_outdated'], 1)
-            self.assertFalse(formats['epub']['all_source_identities_checked'])
-            all_summary, _ = subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock(), scope='all',
-                                             include_web_profile_upgrades=True)
-            self.assertEqual([row for row in all_summary['formats'] if row['family'] == 'web'],
-                             [row for row in summary['formats'] if row['family'] == 'web'])
-            changed = True
-            reads = 0
-            with self.assertRaisesRegex(ValueError, 'Web source index changed'):
-                subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock(), scope='web')
+    def test_office_manual_stream_is_bounded_and_serializes_shared_epub_index(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        workflow = yaml.safe_load((root / 'reader-office-chapters.yml').read_text())
+        triggers = workflow.get('on', workflow.get(True))
+        self.assertEqual(set(triggers), {'workflow_dispatch'})
+        inputs = triggers['workflow_dispatch']['inputs']
+        self.assertEqual(set(inputs['extension']['options']), {'all', 'doc', 'docx', 'odt', 'rtf'})
+        self.assertEqual(inputs['limit']['default'], '1')
+        self.assertFalse(inputs['apply']['default'])
+        for name in ('build', 'finalize'):
+            self.assertEqual(workflow['jobs'][name]['concurrency']['group'], 'reader-sidecar')
+        command = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+        guard = command.split('retry_args=()', 1)[0]
+        for limit, apply, valid in [('0', 'false', True), ('1', 'true', True), ('5', 'true', True),
+                                    ('0', 'true', False), ('6', 'true', False), ('-1', 'false', False),
+                                    ('1;echo injected', 'true', False)]:
+            with self.subTest(limit=limit, apply=apply):
+                result = subprocess.run(['bash', '-e', '-c', guard],
+                    env={'LIMIT': limit, 'APPLY': apply, 'EXTENSION': 'docx'}, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+        commands = '\n'.join(s.get('run', '') for s in workflow['jobs']['build']['steps'])
+        self.assertIn('^[1-5]$', commands)
+        self.assertIn('--apply --strict', commands)
+        self.assertNotIn('${{ inputs.limit', commands)
 
-    def test_all_scope_missing_indexes_leave_mapped_sources_unverified(self):
-        pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
-        extensions = ('mobi', 'mp3', 'xlsx', 'pptx', 'txt', 'html', 'mhtml')
-        payload = corpus([('mapped', extension) for extension in extensions])
-        reader_pointer = {'generation': '3'*64}
-        routes = {item('mapped', extension)['key']: {'s': 2} for extension in extensions}
-        ebook_index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': []}
-        image_index = {'version': 1, 'kind': 'image-stream-index', 'files': [{'key': 'historical-image'}]}
-        hub = Mock()
-        hub.read_bytes.side_effect = lambda bucket, path: pointer if path == subject.CURRENT else b'manifest'
-        api = Mock(); api.repo_info.return_value = SimpleNamespace(sha=NEW)
-        def read_index(_fs, _bucket, path):
-            return {'chapters/ebook/epub/index.json': ebook_index,
-                    'pages/image/index-v2.json': image_index}.get(path, {})
-        with patch.object(subject, 'capture_search', return_value=(pointer, b'manifest', payload, {REPO: NEW}, {})), \
-                patch.object(subject.publication, 'current', return_value=(reader_pointer, {'base_sidecar': {'sha256': '4'*64}})), \
-                patch.object(subject.publication, 'pinned_base', return_value={'f': routes}), \
-                patch.object(subject.publication, 'project_sidecar', return_value={'f': routes}), \
-                patch.object(subject.publication, 'observe_consumer', return_value={'generation': '3'*64, 'projection_verified': True}), \
-                patch.object(subject.matrix, 'read_json', side_effect=read_index):
-            summary, _details = subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock())
-        self.assertEqual(summary['threshold'], 10)
-        self.assertEqual(summary['remote_writes'], 0)
-        self.assertFalse(summary['publication_ready'])
-        reports = {row['extension']: row for row in summary['formats']}
-        for extension in extensions:
-            with self.subTest(extension=extension):
-                report = reports[extension]
-                self.assertEqual(report['sources'], 1)
-                self.assertEqual(report['mapped_content_not_checked'], 1)
-                self.assertEqual(report['source_content_unchanged'], 0)
-                self.assertFalse(report['all_source_identities_checked'])
-                self.assertFalse(report['trigger_ready'])
-        self.assertFalse(reports['html']['conversion_dependencies_checked'])
+    def test_ebook_manual_stream_is_bounded_and_uses_shared_writer_lock(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        workflow = yaml.safe_load((root / 'reader-ebook-stream.yml').read_text())
+        triggers = workflow.get('on', workflow.get(True))
+        self.assertEqual(set(triggers), {'workflow_dispatch'})
+        inputs = triggers['workflow_dispatch']['inputs']
+        self.assertEqual(set(inputs['extension']['options']), {'all', 'epub', 'mobi', 'azw3', 'fb2'})
+        self.assertEqual(inputs['limit']['default'], '1')
+        self.assertFalse(inputs['apply']['default'])
+        self.assertFalse(inputs['failed_only']['default'])
+        self.assertEqual(workflow['jobs']['ebook-stream']['concurrency']['group'],
+                         'reader-sidecar-shard-${{ matrix.shard }}')
+        self.assertEqual(workflow['jobs']['finalize']['concurrency']['group'], 'reader-sidecar')
+        command = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+        guard = command.split('args=(', 1)[0]
+        for limit, apply, valid in [('0', 'false', True), ('1', 'true', True), ('3', 'true', True),
+                                    ('0', 'true', False), ('4', 'true', False), ('-1', 'false', False),
+                                    ('1;echo injected', 'true', False)]:
+            with self.subTest(limit=limit, apply=apply):
+                result = subprocess.run(['bash', '-e', '-c', guard],
+                    env={'LIMIT': limit, 'APPLY': apply, 'MAX_SOURCE_BYTES': '0', 'WORKERS': '1'},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+        commands = '\n'.join(s.get('run', '') for s in workflow['jobs']['ebook-stream']['steps'])
+        self.assertIn('^[1-3]$', commands)
+        self.assertNotIn('${{ inputs.limit', commands)
+        self.assertIn('--apply --strict', commands)
+        self.assertIn('--failed-only', commands)
 
-    def test_missing_index_with_only_unmapped_sources_bootstraps_first_conversion(self):
-        pointer = search_publication_pointer.make_pointer('1'*64, None, '2'*32)
-        payload = corpus([('mhtml-page', 'mhtml')])
-        reader_pointer = {'generation': '3'*64}
-        routes = {}
-        hub = Mock()
-        hub.read_bytes.side_effect = lambda bucket, path: pointer if path == subject.CURRENT else b'manifest'
-        api = Mock(); api.repo_info.return_value = SimpleNamespace(sha=NEW)
-        ebook_index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': []}
-        image_index = {'version': 1, 'kind': 'image-stream-index', 'files': [{'key': 'historical-image'}]}
-        def read_index(_fs, _bucket, path):
-            return {'chapters/ebook/epub/index.json': ebook_index,
-                    'pages/image/index-v2.json': image_index}.get(path, {})
-        mocks = [
-            patch.object(subject, 'capture_search', return_value=(pointer, b'manifest', payload, {REPO: NEW}, {})),
-            patch.object(subject.publication, 'current', return_value=(reader_pointer, {'base_sidecar': {'sha256': '4'*64}})),
-            patch.object(subject.publication, 'pinned_base', return_value={'f': routes}),
-            patch.object(subject.publication, 'project_sidecar', return_value={'f': routes}),
-            patch.object(subject.publication, 'observe_consumer', return_value={'generation': '3'*64, 'projection_verified': True}),
-            patch.object(subject.matrix, 'read_json', side_effect=read_index),
-        ]
-        with ExitStack() as stack:
-            for mock in mocks:
-                stack.enter_context(mock)
-            summary, _details = subject.inspect(hub=hub, api=api, fs=Mock(), client=Mock())
-        reports = {row['extension']: row for row in summary['formats']}
-        row = reports['mhtml']
-        self.assertEqual(row['sources'], 1)
-        self.assertEqual(row['not_mapped'], 1)
-        self.assertEqual(row['definite_backlog'], 1)
-        self.assertTrue(row['all_source_identities_checked'])
-        self.assertFalse(row['conversion_dependencies_checked'])
-        self.assertFalse(reports['html']['all_source_identities_checked'])
-
-    def test_moving_snapshot_restarts_bounded_whole_observation(self):
-        from unittest.mock import Mock
-        observe=Mock(side_effect=[ValueError('Reader image shard changed during backlog inspection'),({'ok':True},{})])
-        self.assertEqual(subject.observe_stable(observe),({'ok':True},{}))
-        self.assertEqual(observe.call_count,2)
-        observe=Mock(side_effect=ValueError('Reader image shard changed during backlog inspection'))
-        with self.assertRaises(ValueError):subject.observe_stable(observe)
-        self.assertEqual(observe.call_count,3)
-        observe=Mock(side_effect=ValueError('invalid source identity'))
-        with self.assertRaises(ValueError):subject.observe_stable(observe)
-        observe.assert_called_once()
-
-    def test_cli_failure_preserves_diagnostic_without_fake_summary(self):
+    def test_media_retry_does_not_reuse_an_older_same_sha_success(self):
+        key = 'VoiceOfML/Test\0bad.wma'
+        source = {'repo': 'VoiceOfML/Test', 'path': 'bad.wma', 'extension': 'wma',
+                  'revision': 'new', 'source_bytes': 42}
+        previous = {'files': [{'key': key, 'source_revision': 'old', 'source_sha256': 'a' * 64}],
+                    'failures': [{'key': key, 'source_revision': 'new', 'error': 'bad'}]}
         with tempfile.TemporaryDirectory() as directory:
-            output,details=Path(directory)/'summary.json',Path(directory)/'details.json'
-            with patch.object(subject,'inspect',side_effect=ValueError('Reader image shard changed during backlog inspection')), \
-                    patch.object(subject,'HubBucketStore'),patch.object(subject,'HfApi'), \
-                    patch.object(subject,'HfFileSystem') as filesystem, patch.object(subject.httpx,'Client'):
-                with self.assertRaises(ValueError):subject.main(['--output',str(output),'--epub-details',str(details)])
-                self.assertEqual(filesystem.call_count, 3)
-                self.assertTrue(all(call.kwargs['skip_instance_cache'] for call in filesystem.call_args_list))
-            self.assertFalse(output.exists());self.assertFalse(details.exists())
-            report=json.loads((output.parent/'summary-failure.json').read_text())
-            self.assertFalse(report['complete']);self.assertEqual(report['remote_writes'],0)
+            root = Path(directory)
+            revisions = root / 'revisions.json'
+            revisions.write_text('{}')
+            args = SimpleNamespace(limit=1, shard_count=1, shard_index=0, kind='audio', bucket=BUCKET,
+                retry_failures=True, strict=True, apply=True, revisions=revisions, search_data=root/'search.json')
+            with patch.object(media, 'parse_args', return_value=args), \
+                    patch.object(media, 'existing_index', return_value=previous), \
+                    patch.object(media, 'select_records', return_value=[source]), \
+                    patch.object(media, 'unchanged_sources', return_value=set()) as reuse, \
+                    patch.object(media, 'build_one', side_effect=RuntimeError('still bad')) as build, \
+                    patch.object(media, 'publish_checkpoint', return_value=previous) as checkpoint:
+                self.assertEqual(media.main(), 1)
+            self.assertEqual(reuse.call_args.args[1]['files'], [])
+            build.assert_called_once()
+            self.assertEqual(len(checkpoint.call_args.args[4]), 1)
 
-    def test_cli_default_threshold_is_ten(self):
+    def test_media_manual_stream_is_bounded_and_uses_shared_writer_lock(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        self.assertFalse((root / 'reader-media-backfill.yml').exists())
+        workflow = yaml.safe_load((root / 'reader-media-stream.yml').read_text())
+        triggers = workflow.get('on', workflow.get(True))
+        self.assertEqual(set(triggers), {'workflow_dispatch'})
+        inputs = triggers['workflow_dispatch']['inputs']
+        self.assertEqual(inputs['limit']['default'], '1')
+        self.assertFalse(inputs['apply']['default'])
+        self.assertEqual(workflow['concurrency']['group'], 'reader-media')
+        self.assertEqual(workflow['jobs']['media']['concurrency']['group'],
+                         'reader-sidecar-shard-${{ matrix.shard }}')
+        self.assertEqual(workflow['jobs']['media']['strategy']['max-parallel'], 8)
+        self.assertEqual(workflow['jobs']['finalize']['concurrency']['group'], 'reader-sidecar')
+        command = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+        guard = command.split('args=(', 1)[0]
+        for limit, apply, valid in [('0', 'false', True), ('1', 'true', True), ('3', 'true', True),
+                                    ('0', 'true', False), ('4', 'true', False), ('-1', 'false', False),
+                                    ('1;echo injected', 'true', False)]:
+            with self.subTest(limit=limit, apply=apply):
+                result = subprocess.run(['bash', '-e', '-c', guard],
+                    env={'LIMIT': limit, 'APPLY': apply}, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+        commands = '\n'.join(s.get('run', '') for s in workflow['jobs']['media']['steps'])
+        self.assertIn('--apply --strict', commands)
+        self.assertIn('^[1-3]$', commands)
+        self.assertNotIn('${{ inputs.limit', commands)
+        self.assertNotIn("!= 'cancelled'", workflow['jobs']['finalize']['if'])
+
+
+    def test_automatic_low_volume_batches_allow_larger_limits_without_opening_manual_limits(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[1] / '.github/workflows'
+        cases = (
+            ('text', 'reader-text-stream.yml', 'plan', 'text-stream', 4000, 10, 'markdown'),
+            ('office-chapters', 'reader-office-chapters.yml', 'plan', 'build', 400, 5, 'docx'),
+            ('web', 'reader-web-stream.yml', 'plan', 'web-stream', 200, 10, 'html'),
+            ('spreadsheet', 'reader-spreadsheet-stream.yml', 'plan', 'spreadsheet-stream', 50, 10, 'xlsx'),
+            ('static-pdf', 'reader-static-pdf-stream.yml', 'plan', 'stream', 500, 10, 'pptx'),
+            ('ebook', 'reader-ebook-stream.yml', 'plan', 'ebook-stream', 150, 3, 'epub'),
+        )
+        for family, filename, plan_job, build_job, auto_max, manual_max, extension in cases:
+            workflow = yaml.safe_load((root / filename).read_text())
+            plan_run = next(step['run'] for step in workflow['jobs'][plan_job]['steps']
+                            if ('plan_reader_stream_matrix.py' in step.get('run', '')
+                                or 'pilot_text_stream.py' in step.get('run', '')))
+            build_run = next(step['run'] for step in workflow['jobs'][build_job]['steps']
+                             if ('pilot_' in step.get('run', '') and '--apply' in step.get('run', '')))
+            if family == 'office-chapters':
+                plan_guard = plan_run.split('retry_args=()', 1)[0]
+                build_guard = build_run.split('retry_args=()', 1)[0]
+            elif family == 'ebook':
+                plan_guard = plan_run.split('args=(', 1)[0]
+                build_guard = build_run.split('SHARD_COUNT=8', 1)[0]
+            else:
+                plan_guard = plan_run.split('args=(', 1)[0]
+                build_guard = build_run.split('args=(', 1)[0]
+            base = {'APPLY': 'true', 'RETRY_FAILURES': 'false', 'EXTENSION': extension,
+                    'MAX_SOURCE_BYTES': '0', 'WORKERS': '1', 'SHARD': '0'}
+            for job, guard in (('plan', plan_guard), ('build', build_guard)):
+                checks = (
+                    ('auto-max', {'LIMIT': str(auto_max), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'true'}, True),
+                    ('auto-over', {'LIMIT': str(auto_max + 1), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'true'}, False),
+                    ('auto-no-id', {'LIMIT': str(auto_max), 'DEFER_UNIFY': 'true'}, False),
+                    ('auto-no-defer', {'LIMIT': str(auto_max), 'AUTOMATION_ID': 'f' * 32, 'DEFER_UNIFY': 'false'}, False),
+                    ('manual-max', {'LIMIT': str(manual_max)}, True),
+                    ('manual-over', {'LIMIT': str(manual_max + 1)}, False),
+                )
+                for name, changes, valid in checks:
+                    with self.subTest(family=family, job=job, case=name):
+                        result = subprocess.run(['bash', '-e', '-c', guard], env={**base, **changes},
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+
+class ReaderRelocationTests(unittest.TestCase):
+    def test_relocation_requires_matching_bytes_profile_and_path_policy(self):
+        old_key = "repo\0old/film.mp4"
+        retired = {old_key}
+        old = {"key": old_key, "repo": "repo", "path": "old/film.mp4",
+               "extension": "mp4", "source_revision": "old", "source_sha256": "a" * 64,
+               "object": "media/video/mp4/hash/video.mp4", "profile": "modern",
+               "checkpointed_at": "2025-01-01T00:00:00+00:00", "processing_roots": ["x"]}
+        previous = {"files": [old]}
+        item = {"repo": "repo", "path": "new/film.mp4", "extension": "mp4", "revision": "new"}
+        match = index.matching_relocation(previous, item, digest="a" * 64,
+                                           retired_keys=retired, accept=lambda e: e["profile"] == "modern")
+        self.assertEqual(match["key"], old_key)
+        self.assertIsNone(index.matching_relocation(previous, item, digest="b" * 64,
+                                                     retired_keys=retired))
+        self.assertIsNone(index.matching_relocation(previous, item, digest="a" * 64,
+                                                     retired_keys=retired, accept=lambda e: False))
+        relocated = index.relocated_entry(match, item)
+        self.assertEqual(relocated["key"], "repo\0new/film.mp4")
+        self.assertEqual(relocated["path"], "new/film.mp4")
+        self.assertEqual(relocated["source_revision"], "new")
+        self.assertNotIn("checkpointed_at", relocated)
+        self.assertNotIn("processing_roots", relocated)
+        self.assertEqual(old["path"], "old/film.mp4")
+        # Path-sensitive formats only reuse within one directory.
+        html_old = {"key": "repo\0docs/old.html", "repo": "repo", "source_revision": "old",
+                    "source_sha256": "c" * 64, "object": "obj", "manifest": "manifest"}
+        html_previous = {"files": [html_old]}
+        def same_dir(old_key, new_key, _entry):
+            return old_key.split("\0", 1)[1].rsplit("/", 1)[0] == new_key.split("\0", 1)[1].rsplit("/", 1)[0]
+        same = {"repo": "repo", "path": "docs/new.html", "extension": "html", "revision": "new"}
+        moved = {"repo": "repo", "path": "other/new.html", "extension": "html", "revision": "new"}
+        self.assertIsNotNone(index.matching_relocation(html_previous, same, digest="c" * 64,
+                                                       path_policy=same_dir))
+        self.assertIsNone(index.matching_relocation(html_previous, moved, digest="c" * 64,
+                                                    path_policy=same_dir))
+
+    def test_source_change_metadata_validates_and_missing_is_empty(self):
+        self.assertEqual(index.source_change_metadata("/definitely/missing/search.json"), (set(), {}))
         with tempfile.TemporaryDirectory() as directory:
-            output, details = Path(directory)/'summary.json', Path(directory)/'details.json'
-            with patch.object(subject, 'inspect', return_value=({}, {})) as inspect, \
-                    patch.object(subject, 'HubBucketStore'), patch.object(subject, 'HfApi'), \
-                    patch.object(subject, 'HfFileSystem'), patch.object(subject.httpx, 'Client'), \
-                    patch('builtins.print'):
-                self.assertEqual(subject.main(['--output', str(output), '--epub-details', str(details)]), 0)
-            self.assertEqual(inspect.call_args.kwargs['threshold'], 10)
+            path = Path(directory) / "search.json"
+            path.write_text(json.dumps({"reader_retired_keys": ["repo\0old.txt"],
+                                        "reader_relocations": {
+                                            "repo\0new.txt": {
+                                                "source": "repo\0old.txt",
+                                                "source_sha256": "a" * 64}}}))
+            retired, relocations = index.source_change_metadata(path)
+            self.assertEqual(retired, {"repo\0old.txt"})
+            self.assertEqual(relocations["repo\0new.txt"]["source"], "repo\0old.txt")
+            path.write_text(json.dumps({"reader_relocations": {"bad": {}}}))
+            with self.assertRaises(ValueError):
+                index.source_change_metadata(path)
 
-    def test_unknown_source_blocks_identity_completeness(self):
-        source = item('book'); records = {source['key']: source}
-        report = {r['extension']: r for r in subject.summarize(records, {},
-                 {source['key']: {'state': 'source_identity_unknown'}})}['epub']
-        self.assertFalse(report['all_source_identities_checked'])
-        self.assertEqual(report['source_identity_unknown'], 1)
-        self.assertFalse(report['trigger_ready'])
+    def test_tombstones_clean_previous_and_persist_only_for_shards(self):
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.epub"
+        previous = {"files": [{"key": old_key, "source_revision": "old"},
+                              {"key": keep_key, "source_revision": "keep"}],
+                    "failures": [{"key": old_key, "source_revision": "old"}]}
+        entry = {"key": new_key, "source_revision": "new", "source_sha256": "a" * 64,
+                 "root": "chapters/ebook/epub/hash/v1",
+                 "manifest": "chapters/ebook/epub/hash/v1/chapter-manifest.json"}
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            shard = index.publish_checkpoint(BUCKET, "chapters/ebook/epub/index-00.json", previous,
+                                             [entry], [], {}, work, None, apply=False,
+                                             kind="ebook-chapter-stream-index",
+                                             retired_keys={old_key}, persist_tombstones=True)
+            self.assertEqual({e["key"] for e in shard["files"]}, {new_key, keep_key})
+            self.assertEqual(shard["failures"], [])
+            self.assertEqual(shard["retired_keys"], [old_key])
+            direct = index.publish_checkpoint(BUCKET, "documents/web/html/index.json", previous,
+                                              [entry], [], {}, work, None, apply=False,
+                                              kind="web-document-stream-index",
+                                              retired_keys={old_key})
+            self.assertEqual({e["key"] for e in direct["files"]}, {new_key, keep_key})
+            self.assertNotIn("retired_keys", direct)
+
+    def test_merge_shards_collects_tombstones_and_removes_from_canonical(self):
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.epub"
+        shard = index.shard_for(new_key, 8)
+        canonical = {"version": 1, "kind": "ebook-chapter-stream-index",
+                     "files": [{"key": old_key}, {"key": keep_key}], "failures": []}
+        payload = {"version": 1, "kind": "ebook-chapter-stream-index",
+                   "files": [{"key": old_key}, {"key": new_key}], "failures": [],
+                   "retired_keys": [old_key]}
+        merged = index.merge_shards(canonical, [(shard, payload)],
+                                    "ebook-chapter-stream-index", {"epub"})
+        self.assertEqual({e["key"] for e in merged["files"]}, {new_key, keep_key})
+        self.assertNotIn("retired_keys", merged)
+        from scripts import finalize_image_index
+        image_old = "repo\0old.jpg"
+        image_new = "repo\0new.jpg"
+        image_keep = "repo\0keep.jpg"
+        image_shard = index.shard_for(image_new, 8)
+        result = finalize_image_index.merge(
+            {"version": 1, "kind": "image-stream-index",
+             "files": [{"key": image_old}, {"key": image_keep}]},
+            [(image_shard, {"version": 1, "kind": "image-stream-index",
+                            "files": [{"key": image_old, "source_revision": "old"},
+                                      {"key": image_new, "source_revision": "new"}],
+                            "retired_keys": [image_old]})],
+            tombstones={image_old})
+        self.assertEqual({e["key"] for e in result["files"]}, {image_new, image_keep})
+        only_new = finalize_image_index.merge(
+            {"version": 1, "kind": "image-stream-index",
+             "files": [{"key": image_old}, {"key": "repo\0tombstoned.jpg"}],
+             "retired_keys": [image_old, "repo\0tombstoned.jpg"]},
+            [(image_shard, {"version": 1, "kind": "image-stream-index",
+                            "files": [{"key": image_new, "source_revision": "new"}]})])
+        self.assertEqual([e["key"] for e in only_new["files"]], [image_new])
+
+    def test_finalizer_rewrites_shards_without_tombstoned_paths(self):
+        from scripts import finalize_ebook_indexes as finalizer
+        old_key, new_key, keep_key = "repo\0old.epub", "repo\0new.epub", "repo\0keep.docx"
+        shard = index.shard_for(new_key, 8)
+        canonical_path = "chapters/ebook/epub/index.json"
+        shard_path = f"chapters/ebook/epub/index-{shard:02d}.json"
+        old = {"key": old_key, "source_revision": "old", "source_extension": "epub"}
+        new = {"key": new_key, "source_revision": "new", "source_extension": "epub"}
+        keep = {"key": keep_key, "source_revision": "office"}
+        values = {canonical_path: {"version": 1, "kind": "ebook-chapter-stream-index",
+                                   "files": [old, keep], "failures": []},
+                  shard_path: {"version": 1, "kind": "ebook-chapter-stream-index",
+                               "files": [old, new], "failures": [],
+                               "retired_keys": [old_key]}}
+        client = Mock()
+        client.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": shard_path}]}]
+        def get(**kwargs):
+            return {"Body": io.BytesIO(json.dumps(values[kwargs["Key"]]).encode())}
+        def put(**kwargs):
+            values[kwargs["Key"]] = json.loads(kwargs["Body"])
+        client.get_object.side_effect = get
+        client.put_object.side_effect = put
+        with patch.dict("os.environ", {"HF_S3_ACCESS_KEY_ID": "fixture", "HF_S3_SECRET_ACCESS_KEY": "fixture"}), \
+                patch("sys.argv", ["finalize", "--extension", "epub"]), \
+                patch.object(finalizer.boto3, "client", return_value=client):
+            self.assertEqual(finalizer.main(), 0)
+        self.assertEqual({e["key"] for e in values[canonical_path]["files"]}, {new_key, keep_key})
+        self.assertEqual({e["key"] for e in values[shard_path]["files"]}, {new_key})
+        self.assertNotIn("retired_keys", values[canonical_path])
+        self.assertNotIn("retired_keys", values[shard_path])
+
+    def test_media_relocates_moved_source_without_conversion(self):
+        old_key = "repo\0old/a.mp3"
+        new_key = "repo\0new/a.mp3"
+        old = {"key": old_key, "repo": "repo", "path": "old/a.mp3", "extension": "mp3",
+               "source_revision": "old", "source_sha256": "a" * 64,
+               "mode": "audio", "bucket": media.TARGET_BUCKET,
+               "object": "media/audio/mp3/hash/audio.mp3", "profile": None}
+        item = {"repo": "repo", "path": "new/a.mp3", "extension": "mp3",
+                "revision": "new", "source_bytes": 10}
+        args = SimpleNamespace(kind="audio", bucket=media.TARGET_BUCKET, apply=False, strict=True,
+                               workers=1, checkpoint_every=10, upgrade_profiles=False,
+                               boost_canary=False, shard_count=8)
+        seen = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            seen.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "media-stream-index",
+                    "files": [{"key": new_key, "repo": "repo", "extension": "mp3",
+                               "source_sha256": "a" * 64, "source_revision": "new"}],
+                    "retired_keys": sorted(call_kwargs.get("retired_keys", []))}
+        with patch.object(media, "build_one", side_effect=AssertionError("must not convert")), \
+                patch.object(media, "publish_checkpoint", side_effect=fake_checkpoint):
+            self.assertEqual(media._publish_selected(
+                args, [item], {"files": [old]}, "media/audio", "index-00.json", None,
+                lookup={"files": [old]}, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "a" * 64}}), 0)
+        self.assertEqual(len(seen), 1)
+        c_args, c_kwargs = seen[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["path"], "new/a.mp3")
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_web_relocation_reuses_same_directory_but_converts_moved_directory(self):
+        old_key = "repo\0docs/old.html"
+        new_key = "repo\0docs/new.html"
+        moved_key = "repo\0other/new.html"
+        old = {"key": old_key, "repo": "repo", "path": "docs/old.html", "extension": "html",
+               "source_revision": "old", "source_sha256": "b" * 64,
+               "mode": "document-stream", "bucket": web.TARGET_BUCKET,
+               "object": "documents/web/html/hash/document.html",
+               "manifest": "documents/web/html/hash/document-manifest.json",
+               "profile": web.STANDALONE_WEB_PROFILE}
+        def build_case(item, previous, build):
+            outcomes = []
+            def checkpoint(_bucket, _path, previous_index, entries, failures, uploads, _work,
+                           _token, *, apply, kind, **kwargs):
+                from scripts.reader_stream_index import merge_indexes
+                result = merge_indexes(previous_index, entries, failures, kind,
+                                       retired_keys=kwargs.get("retired_keys"))
+                outcomes.append(result)
+                return result
+            with patch.object(index, "read_index", return_value=previous), \
+                    patch.object(index, "publish_checkpoint", side_effect=checkpoint):
+                status = index.run_documents(
+                    [item], bucket=web.TARGET_BUCKET, token=None, limit=10,
+                    retry_failures=False, strict=True, apply=True,
+                    prefix="documents/web", kind="web-document-stream-index",
+                    build=build, work=Path(tempfile.mkdtemp()),
+                    retired_keys={old_key},
+                    relocations={new_key: {"source": old_key, "source_sha256": "b" * 64}})
+            return status, outcomes
+        reuse_item = {"repo": "repo", "path": "docs/new.html", "extension": "html", "revision": "new"}
+        build = Mock(side_effect=AssertionError("must not convert"))
+        status, outcomes = build_case(reuse_item, {"files": [old], "failures": []}, build)
+        self.assertEqual(status, 0)
+        build.assert_not_called()
+        self.assertEqual([e["key"] for e in outcomes[0]["files"]], [new_key])
+        moved_item = {"repo": "repo", "path": "other/new.html", "extension": "html", "revision": "new"}
+        def moved_build(item, work, token, bucket, relocate=None):
+            return {"key": moved_key, "repo": "repo", "path": "other/new.html",
+                    "extension": "html", "source_revision": "new", "source_sha256": "9" * 64,
+                    "mode": "document-stream", "bucket": web.TARGET_BUCKET,
+                    "object": "documents/web/html/other/document.html",
+                    "manifest": "documents/web/html/other/document-manifest.json"}, {}
+        status, outcomes = build_case(moved_item, {"files": [old], "failures": []}, moved_build)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["key"] for e in outcomes[0]["files"]], [moved_key])
+        self.assertNotIn(old_key, {e["key"] for e in outcomes[0]["files"]})
+
+    def test_ebook_relocates_moved_source_across_shards_without_download(self):
+        from scripts import pilot_epub_chapters as chapters
+        old_key, new_key = "repo\0old.epub", "repo\0new.epub"
+        profile = chapters.chapter_profile("epub")
+        old = {"key": old_key, "repo": "repo", "path": "old.epub", "extension": "epub",
+               "source_extension": "epub", "source_revision": "old",
+               "source_sha256": "c" * 64, "profile": profile,
+               "bucket": ebook.TARGET_BUCKET,
+               "root": "chapters/ebook/epub/hash/v1",
+               "manifest": "chapters/ebook/epub/hash/v1/chapter-manifest.json"}
+        item = {"repo": "repo", "path": "new.epub", "revision": "new", "source_bytes": 10}
+        args = SimpleNamespace(workers=1, profile_upgrade=False, kindle_unpacker=None,
+                               bucket=ebook.TARGET_BUCKET, apply=False, shard_count=8)
+        calls = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            calls.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "ebook-chapter-stream-index",
+                    "files": [{"key": new_key}], "failures": []}
+        with patch.object(ebook, "build_one", side_effect=AssertionError("must not download")), \
+                patch.object(ebook, "publish_checkpoint", side_effect=fake_checkpoint):
+            failed, hard = ebook._publish_selected(
+                args, [item], {"files": []}, "epub", profile, {}, None,
+                "chapters/ebook/epub/index-00.json", lookup={"files": [old]},
+                retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "c" * 64}})
+        self.assertEqual((failed, hard), (0, 0))
+        c_args, c_kwargs = calls[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["path"], "new.epub")
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_image_relocates_moved_source_without_decode(self):
+        from scripts import pilot_image_page_stream as image
+        old_key, new_key = "repo\0old.png", "repo\0new.png"
+        old = {"key": old_key, "repo": "repo", "source_path": "old.png", "extension": "png",
+               "source_revision": "old", "source_sha256": "d" * 64, "source_bytes": 10,
+               "mode": "image", "bucket": image.TARGET_BUCKET,
+               "root": "pages/image/png/" + "d" * 64 + "/bundle",
+               "path": "pages/image/png/" + "d" * 64 + "/bundle/document.avif"}
+        item = {"repo": "repo", "path": "new.png", "extension": "png",
+                "revision": "new", "bytes": 10}
+        args = SimpleNamespace(codec="avif", workers=1, checkpoint_every=10, apply=False,
+                               bucket=image.TARGET_BUCKET, boost_canary=False,
+                               upgrade_profiles=False, shard_count=8)
+        calls = []
+        def fake_checkpoint(*call_args, **call_kwargs):
+            calls.append((call_args, call_kwargs))
+            return {"version": 1, "kind": "image-stream-index",
+                    "files": [{"key": new_key}], "failures": []}
+        with patch.object(image, "build_one", side_effect=AssertionError("must not decode")), \
+                patch.object(image, "publish_checkpoint", side_effect=fake_checkpoint):
+            failed = image._convert_selected(
+                [item], args, None, "index-v2-00.json", {"files": []},
+                lookup={"files": [old]}, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "d" * 64}})
+        self.assertEqual(failed, 0)
+        c_args, c_kwargs = calls[0]
+        entry = c_args[3][0]
+        self.assertEqual(entry["key"], new_key)
+        self.assertEqual(entry["source_path"], "new.png")
+        self.assertEqual(entry["path"], old["path"])
+        self.assertEqual(entry["source_revision"], "new")
+        self.assertEqual(c_kwargs["retired_keys"], [old_key])
+        self.assertTrue(c_kwargs["persist_tombstones"])
+
+    def test_static_pdf_relocates_existing_object_without_conversion_or_upload(self):
+        from scripts import pilot_static_pdf_stream as pdf
+        old_key, new_key = "repo\0old.ps", "repo\0new.ps"
+        root_path = "documents/pdf/ps/" + "a" * 64
+        old = {"key": old_key, "repo": "repo", "path": "old.ps", "extension": "ps",
+               "source_revision": "old", "source_sha256": "f" * 64,
+               "mode": "pdf", "bucket": pdf.BUCKET,
+               "object": root_path + "/document.pdf",
+               "manifest": root_path + "/document-manifest.json",
+               "bytes": 10, "sha256": "1" * 64}
+        item = {"repo": "repo", "path": "new.ps", "extension": "ps", "revision": "new"}
+        category = "documents/pdf/ps"
+        planned = {category: {"files": [old], "failures": []}}
+        args = SimpleNamespace(limit=0, bucket=pdf.BUCKET, apply=False,
+                               retry_failures=False, strict=True)
+        entries, failures, by_category, uploads = [], {}, {}, {}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pdf, "build", side_effect=AssertionError("must not convert")):
+            attempted, tombstones = pdf.build_pending(
+                [item], {new_key}, args, Path(directory), None, entries, failures,
+                by_category, uploads, planned=planned, retired_keys={old_key},
+                relocations={new_key: {"source": old_key, "source_sha256": "f" * 64}})
+            self.assertEqual(attempted, 1)
+            self.assertEqual([e["key"] for e in entries], [new_key])
+            self.assertEqual(entries[0]["path"], "new.ps")
+            self.assertEqual(entries[0]["source_revision"], "new")
+            self.assertEqual(tombstones[category], {old_key})
+            published = []
+            def checkpoint(*call_args, **call_kwargs):
+                result = index.publish_checkpoint(*call_args, **call_kwargs)
+                published.append(result)
+                return result
+            with patch.object(pdf, "existing_index", return_value=planned[category]), \
+                    patch.object(pdf, "publish_checkpoint", side_effect=checkpoint):
+                pdf.publish_category(args, None, Path(directory), category, entries, failures, {},
+                                     retired_keys=tombstones[category])
+            result = published[0]
+            self.assertEqual({e["key"] for e in result["files"]}, {new_key})
+            self.assertNotIn("retired_keys", result)
+
+    def test_text_relocation_skips_normalization_and_cleans_ledger(self):
+        from scripts import pilot_text_stream as text
+        old_key, new_key = "repo\0old.txt", "repo\0new.txt"
+        old = {"key": old_key, "repo": "repo", "path": "old.txt", "extension": "txt",
+               "source_revision": "old", "source_sha256": "c" * 64,
+               "source_encoding": "utf-8", "character_digest": "x",
+               "mode": "document-stream", "bucket": text.TARGET_BUCKET,
+               "object": "documents/text/txt/hash/document.txt",
+               "manifest": "documents/text/txt/hash/manifest.json",
+               "profile": text.PROFILE}
+        item = {"repo": "repo", "path": "new.txt", "extension": "txt", "revision": "new"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.txt"
+            def fake_download(_url, target, _token):
+                target.write_bytes(b"same text")
+            digest = hashlib.sha256(b"same text").hexdigest()
+            old["source_sha256"] = digest
+            relocated = index.relocated_entry(old, item)
+            relocated["mode"] = "document-stream"
+            with patch.object(text, "download", side_effect=fake_download), \
+                    patch.object(text, "normalize_utf8", side_effect=AssertionError("must not normalize")):
+                entry, files = text.build_one(item, path, None, text.TARGET_BUCKET,
+                                              relocate=lambda _item, sha: relocated if sha == digest else None)
+            self.assertEqual(entry["key"], new_key)
+            self.assertEqual(files, {})
+        previous = {"files": [old, {"key": "repo\0keep.txt"}],
+                    "failures": [{"key": old_key}],
+                    "verified_utf8": [{"key": old_key}, {"key": "repo\0keep.txt"}]}
+        merged = text._merge_checkpoint(previous, [relocated], [], [], retired_keys=[old_key])
+        self.assertEqual({e["key"] for e in merged["files"]}, {new_key, "repo\0keep.txt"})
+        self.assertEqual(merged["failures"], [])
+        self.assertEqual({e["key"] for e in merged["verified_utf8"]}, {"repo\0keep.txt"})
 
 
-if __name__ == '__main__': unittest.main()
+if __name__ == "__main__":
+    unittest.main()
