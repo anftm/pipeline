@@ -42,4 +42,4 @@ jobs:
           APPLY: ${{ inputs.apply }}
         run: |
           set -euo pipefail
-          python -B scripts/tmp_reconcile_htm_hold_notice.py --apply "$APPLY"
+          python -B -m scripts.tmp_reconcile_htm_hold_notice --apply "$APPLY"
