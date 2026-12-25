@@ -646,12 +646,27 @@ def write_search_index(output: Path, chapters: list[dict]) -> dict:
             "sha256": hashlib.sha256(search_bytes).hexdigest(), "text_profile": SEARCH_TEXT_PROFILE}
 
 
+def _zip_member(archive, path):
+    """Resolve a package path without rejecting case-only directory mismatches."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("invalid EPUB package path")
+    names = archive.namelist()
+    if path in names:
+        return path
+    matches = [name for name in names if name.casefold() == path.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError("ambiguous EPUB package path case")
+    raise KeyError(path)
+
+
 def _read_package(archive):
-    container = _parse_package_xml(archive.read("META-INF/container.xml"))
+    container = _parse_package_xml(archive.read(_zip_member(archive, "META-INF/container.xml")))
     rootfile = _first_element(container.iter(), "rootfile")
     if rootfile is None:
         raise ValueError("EPUB package is missing")
-    opf_path = rootfile.attrib.get("full-path", "")
+    opf_path = _zip_member(archive, rootfile.attrib.get("full-path", ""))
     opf = _parse_package_xml(archive.read(opf_path))
     manifest = {node.attrib.get("id", ""): node.attrib for node in opf.iter() if _local_name(node) == "item"}
     return opf_path, opf, manifest

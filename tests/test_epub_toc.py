@@ -49,6 +49,25 @@ class EpubTocTests(unittest.TestCase):
             self.assertNotIn(str(escaped), chapter)
             self.assertEqual(len(result['chapters']), 1)
 
+    def test_package_lookup_tolerates_case_only_directory_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'case.epub'
+            output = root / 'bundle'
+            with zipfile.ZipFile(source, 'w') as archive:
+                archive.writestr('META-INF/container.xml',
+                    '<container><rootfiles><rootfile full-path="ops/book.opf"/></rootfiles></container>')
+                archive.writestr('OPS/book.opf',
+                    '<package><manifest><item id="a" href="chapter.xhtml" '
+                    'media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="a"/></spine></package>')
+                archive.writestr('OPS/chapter.xhtml',
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>正文</p></body></html>')
+            manifest = epub_chapters.build_bundle(source, output)
+            self.assertEqual(len(manifest['chapters']), 1)
+            chapter = (output / manifest['chapters'][0]['path']).read_text(encoding='utf-8')
+            self.assertIn('正文', chapter)
+
     def test_search_indexes_visible_literal_references_without_second_decode(self):
         document = ('<html:html xmlns:html="http://www.w3.org/1999/xhtml">'
                     '<html:head><html:title>标题</html:title></html:head><html:body>'
