@@ -19,7 +19,7 @@ except ImportError:
     import shared
 
 ASSETS = shared.READER_ASSETS_BUCKET
-LEGACY_RETIREMENT_BUCKETS = {"vomebook/pdf-pages-v2"}
+LEGACY_RETIREMENT_BUCKETS = set(shared.LEGACY_RETIRED_READER_BUCKETS)
 BUCKETS = {ASSETS, shared.PDF_OCR_INPUT_BUCKET, *LEGACY_RETIREMENT_BUCKETS}
 PREFIX = 'reader-index/gc/retirements/'
 CURSOR = 'reader-index/gc/automatic/current.json'

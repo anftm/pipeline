@@ -620,6 +620,30 @@ class ReaderGcGraphTests(unittest.TestCase):
         self.assertIn("media/swf/index-00.json", candidates)
         self.assertIn(root + "/document.swf", candidates)
 
+    def test_legacy_pdf_bucket_provenance_does_not_block_or_pin_current_objects(self):
+        store = MemoryStore()
+        legacy = 'vomebook/pdf-pages-v2'
+        old = 'objects/aa/' + 'a' * 64 + '/' + 'b' * 16 + '/document.pdf'
+        current = 'objects/cc/' + 'c' * 64 + '/' + 'd' * 16 + '/document.pdf'
+        manifest = 'objects/cc/' + 'c' * 64 + '/' + 'd' * 16 + '/derived-manifest.json'
+        store.put(ASSETS, manifest, {
+            'kind': 'pdf-derived-source', 'bucket': ASSETS, 'path': current,
+            'previous_pdf': {'bucket': legacy, 'path': old, 'role': 'provenance'}})
+        store.put(ASSETS, current, b'pdf')
+        store.put(ASSETS, 'reader-index/derived_pdf_manifest.json', {
+            'version': 1, 'kind': 'pdf-derived-source-index',
+            'files': [{'new_path': current, 'bucket': ASSETS, 'previous_pdf': {
+                'bucket': legacy, 'path': old, 'role': 'provenance'}}]})
+        store.put(ASSETS, 'reader-index/reader_gc_consumers.json', {
+            'version': 1, 'kind': 'reader-gc-consumers', 'receipts': {},
+            'resources': [{'bucket': legacy, 'path': old}, {'bucket': ASSETS, 'path': current}]})
+        graph = gc.ReferenceGraph(store)
+        report = graph.build()
+        self.assertTrue(report['graph_complete'], report['blockers'])
+        self.assertNotIn((ASSETS, old), graph.references)
+        self.assertIn((ASSETS, current), graph.references)
+        self.assertTrue(all(not data['candidates'] for data in report['buckets'].values()))
+
     def test_static_pdf_web_office_text_spreadsheet_and_media_bundles(self):
         store = MemoryStore()
         for category, name in (("documents/pdf/pptx", "document.pdf"),

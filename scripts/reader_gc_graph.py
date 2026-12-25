@@ -21,13 +21,13 @@ from pathlib import Path
 
 try:
     from .reader_bucket_store import HubBucketStore, S3BucketStore
-    from .shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
+    from .shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET, LEGACY_RETIRED_READER_BUCKETS
     from . import reader_lifecycle, ccrd_lifecycle, ccrd_bootstrap_retention, ccrd_raw_staging_pin
     from .reader_gc_stream import catalog_json
     from .reader_image_avif import avif_pages
 except ImportError:
     from reader_bucket_store import HubBucketStore, S3BucketStore
-    from shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
+    from shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET, LEGACY_RETIRED_READER_BUCKETS
     import reader_lifecycle
     import ccrd_lifecycle
     import ccrd_bootstrap_retention
@@ -41,6 +41,9 @@ except ImportError:
 READER_BUCKETS = (READER_ASSETS_BUCKET,)
 EXTERNAL_REFERENCE_BUCKETS = (PDF_OCR_INPUT_BUCKET, ccrd_lifecycle.BUCKET)
 BUCKETS = (*READER_BUCKETS, *EXTERNAL_REFERENCE_BUCKETS)
+# Retired Reader buckets keep historical provenance metadata; they are never
+# inventoried or deleted and references to them do not pin live objects.
+LEGACY_RETIRED_BUCKETS = frozenset(LEGACY_RETIRED_READER_BUCKETS)
 CATALOG_REF = (READER_ASSETS_BUCKET, "reader-index/reader_catalog.json")
 RETIREMENT_REF = (READER_ASSETS_BUCKET, "reader-index/v3/retirement.json")
 ACKED = {"hf": True, "pages": True}
@@ -777,6 +780,8 @@ class ReferenceGraph:
 
     def _project_fields(self, value, bucket, origin, explicit):
         context = value.get("bucket")
+        if context in LEGACY_RETIRED_BUCKETS:
+            return
         if context is not None:
             if not isinstance(context, str) or context not in BUCKETS:
                 self.blockers.add(f"invalid bucket in {bucket}:{origin}")
@@ -789,6 +794,8 @@ class ReferenceGraph:
                 target = self._field_bucket(value, key, item, origin)
                 if not isinstance(target, str):
                     yield item, bucket, explicit, key
+                elif target in LEGACY_RETIRED_BUCKETS:
+                    continue
                 elif target in BUCKETS:
                     yield item, target, True, key
                 else:

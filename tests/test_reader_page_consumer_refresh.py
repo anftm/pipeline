@@ -124,6 +124,7 @@ class ConsumerRefreshTests(unittest.TestCase):
         self.current_ref = {'bucket': PDF, 'path': 'objects/current/document.pdf'}
         self.other_reader = {'bucket': ASSETS, 'path': 'objects/current/book.epub'}
         self.old_reader = {'bucket': PDF, 'path': 'derived/old/document.pdf'}
+        self.legacy_reader = {'bucket': 'vomebook/pdf-pages-v2', 'path': 'objects/old/document.pdf'}
         self.base = {'v': 1, 'f': {
             'repo\0book.pdf': {'s': 2, 'm': 'p', 'b': PDF, 'p': self.current_ref['path']},
             'repo\0book.epub': {'s': 2, 'm': 'e', 'b': ASSETS, 'p': self.other_reader['path']},
@@ -158,7 +159,8 @@ class ConsumerRefreshTests(unittest.TestCase):
                                  'future-domain': {'anything': 'retained'}},
                     'resources': [self.old_reader, self.old_ccrd,
                         {'bucket': INPUT, 'root': 'objects/old-input', 'extension': 1},
-                        {'bucket': 'future/domain', 'path': 'opaque', 'extra': ['keep']} ]}
+                        {'bucket': 'future/domain', 'path': 'opaque', 'extra': ['keep']},
+                        self.legacy_reader ]}
         self.store.objects[ROOT] = json.dumps(self.old, indent=2).encode()
         responses = {HF: publication.encode(self.base), PAGES: packed,
                      CCRD_URL: publication.encode({'ready': True, 'loaded_sources': ['CCRD', 'CW'],
@@ -183,7 +185,7 @@ class ConsumerRefreshTests(unittest.TestCase):
         before = copy.deepcopy(self.store.objects)
         plan = self.prepare()
         after = json.loads(plan['after'])
-        self.assertEqual(after['resources'][:3], self.old['resources'][1:])
+        self.assertEqual(after['resources'][:3], self.old['resources'][1:4])
         self.assertCountEqual(after['resources'][3:], [self.current_ref, self.other_reader])
         self.assertEqual(after['extension'], self.old['extension'])
         for surface in ('ccrd', 'future-domain'):

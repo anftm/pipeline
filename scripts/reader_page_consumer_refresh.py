@@ -27,6 +27,7 @@ ASSETS = collector.ASSETS
 CONSUMERS = collector.CONSUMERS
 INTENTS = 'reader-index/gc/consumer-refresh/'
 READER_BUCKETS = collector.graph.READER_BUCKETS
+LEGACY_RETIRED_BUCKETS = collector.graph.LEGACY_RETIRED_BUCKETS
 SHA = re.compile(r'[0-9a-f]{64}')
 
 
@@ -120,7 +121,8 @@ def _verify_receipts(store, observed, current_generation):
 def _merge_consumer_root(old, observed):
     after = copy.deepcopy(old)
     after['resources'] = [copy.deepcopy(ref) for ref in old['resources']
-                          if ref['bucket'] not in READER_BUCKETS]
+                          if ref['bucket'] not in READER_BUCKETS
+                          and ref['bucket'] not in LEGACY_RETIRED_BUCKETS]
     after['resources'].extend(copy.deepcopy(ref) for ref in observed['resources']
                               if ref['bucket'] in READER_BUCKETS)
     for surface in ('hf', 'pages'):
