@@ -340,6 +340,7 @@ gh() {
                 expected_env['READER_CHM_PROFILE_REBUILD_ENABLED'] = '${{ vars.READER_CHM_PROFILE_REBUILD_ENABLED }}'
             if name == 'ebook-stream':
                 expected_env.update(PROFILE_UPGRADE='${{ inputs.profile_upgrade }}',
+                                    FAILED_ONLY='${{ inputs.failed_only }}',
                                     READER_EBOOK_PROFILE_REBUILD_ENABLED='${{ vars.READER_EBOOK_PROFILE_REBUILD_ENABLED }}')
             if name in {'image-stream', 'media-stream'}:
                 expected_env.update(BOOST_CANARY='${{ inputs.boost_canary }}', LIMIT="${{ inputs.limit || '1' }}")
@@ -415,6 +416,8 @@ gh() {
                             expected += ['--profile-proof', 'output/chm-profile-proof.json']
                         if canary:
                             expected += ['--boost-limit', '4']
+                        if name == 'ebook-stream' and values.get('failed_only') == 'true':
+                            expected += ['--failed-only']
                         self.assertEqual((root / 'helper-args').read_text().splitlines(), expected)
                     if allowed:
                         restored = root / 'restored'
