@@ -43,7 +43,7 @@ def _validate_source_identity(value):
 
 def _validate_previous_pdf(previous):
     publication.v3.resource(previous)
-    if (previous["bucket"] != shared.PDF_PAGES_BUCKET or previous["role"] != "runtime"
+    if (previous["bucket"] != shared.READER_ASSETS_BUCKET or previous["role"] != "runtime"
             or not re.fullmatch(r"derived/[A-Za-z0-9._-]+/[a-z0-9]{32}/document\.pdf", previous["path"])
             or previous["bytes"] > 512 * 1024 * 1024):
         raise ValueError("repair requires an exact existing derived PDF")
@@ -70,7 +70,7 @@ def object_root(spec):
 
 
 def mapping(path):
-    return {"s": 2, "m": "p", "p": path, "b": shared.PDF_PAGES_BUCKET}
+    return {"s": 2, "m": "p", "p": path, "b": shared.READER_ASSETS_BUCKET}
 
 
 def download_source(spec, workspace):
@@ -142,7 +142,7 @@ def _load_inputs(store):
     pointer, catalog = publication.current(store)
     if catalog.get('derived_pdf_redirects'):
         raise ValueError('PDF repair requires an audited base refresh while derived PDF redirects are active')
-    derived_raw = store.read_bytes(shared.PDF_PAGES_BUCKET, DERIVED)
+    derived_raw = store.read_bytes(shared.READER_ASSETS_BUCKET, DERIVED)
     derived = json.loads(derived_raw)
     if (derived.get("version") != 1 or derived.get("kind") != "pdf-derived-source-index"
             or not isinstance(derived.get("files"), list)):
@@ -198,7 +198,7 @@ def _prepare_book(store,spec,number,entry,catalog,sidecar,pinned,workspace,downl
     else:
         key,previous,root,path,manifest_path=_verify_new_inputs(spec,entry,catalog,sidecar,pinned)
     repaired,verification=build(spec,(download or download_source)(spec,workspace/str(number)),workspace/str(number))
-    resource=publication.metadata(shared.PDF_PAGES_BUCKET,path,repaired)
+    resource=publication.metadata(shared.READER_ASSETS_BUCKET,path,repaired)
     if previous is not None:
         old_pdf=publication.v3.verified_read(previous,lambda ref:store.read_bytes(ref["bucket"],ref["path"]))
         if len(PdfReader(io.BytesIO(old_pdf)).pages)!=spec["page_count"]:
@@ -210,7 +210,7 @@ def _prepare_book(store,spec,number,entry,catalog,sidecar,pinned,workspace,downl
     updated={**entry,**identity,"key":key,"profile":reader_assets.GBK_PDF_CONTRACT[0],
         "derived_sha256":resource["sha256"],"derived_bytes":resource["bytes"],"path":path,
         "new_path":path,"manifest_path":manifest_path,"generation":reader_assets.GBK_PDF_CONTRACT[0],
-        "bucket":shared.PDF_PAGES_BUCKET,"verification":verification}
+        "bucket":shared.READER_ASSETS_BUCKET,"verification":verification}
     if previous is not None:
         updated["previous_pdf"]={**previous,"role":"provenance"}
     manifest=publication.encode({**updated,"version":1,"kind":"pdf-derived-source"})
@@ -224,7 +224,7 @@ def _report(apply,prepared):
 
 
 def _assert_inputs_unchanged(store,derived_raw,sidecar_raw,pointer):
-    if (store.read_bytes(shared.PDF_PAGES_BUCKET,DERIVED)!=derived_raw
+    if (store.read_bytes(shared.READER_ASSETS_BUCKET,DERIVED)!=derived_raw
             or store.read_bytes(publication.ASSETS,SIDECAR)!=sidecar_raw or publication.current(store)[0]!=pointer):
         raise ValueError("repair publication inputs changed during verification")
 
@@ -232,7 +232,7 @@ def _assert_inputs_unchanged(store,derived_raw,sidecar_raw,pointer):
 def _ensure_protection(store,specs,prepared):
     identity=digest(publication.encode(specs))[:32]
     path=f"reader-index/processing/gbk-{identity}.json"
-    resources=[{"bucket":shared.PDF_PAGES_BUCKET,"root":book["root"]} for book in prepared]
+    resources=[{"bucket":shared.READER_ASSETS_BUCKET,"root":book["root"]} for book in prepared]
     try:
         record=json.loads(store.read_bytes(publication.ASSETS,path))
         if record.get("resources")!=resources or record.get("operation")!="gbk-font-repair":
@@ -246,8 +246,8 @@ def _ensure_protection(store,specs,prepared):
 
 def _write_prepared_objects(store,prepared):
     for book in prepared:
-        publication.immutable_put(store,shared.PDF_PAGES_BUCKET,book["resource"]["path"],book["bytes"])
-        publication.immutable_put(store,shared.PDF_PAGES_BUCKET,book["manifest_path"],book["manifest_bytes"])
+        publication.immutable_put(store,shared.READER_ASSETS_BUCKET,book["resource"]["path"],book["bytes"])
+        publication.immutable_put(store,shared.READER_ASSETS_BUCKET,book["manifest_path"],book["manifest_bytes"])
 
 
 def _updated_indexes(derived,sidecar,prepared):
@@ -264,7 +264,7 @@ def _updated_indexes(derived,sidecar,prepared):
 def _write_indexes(store,derived,sidecar,derived_raw,sidecar_raw):
     new_derived=publication.encode(derived)
     new_sidecar=gzip.compress(publication.encode(sidecar),mtime=0)
-    for bucket,path,raw,prior in ((shared.PDF_PAGES_BUCKET,DERIVED,new_derived,derived_raw),
+    for bucket,path,raw,prior in ((shared.READER_ASSETS_BUCKET,DERIVED,new_derived,derived_raw),
             (publication.ASSETS,SIDECAR,new_sidecar,sidecar_raw)):
         if raw!=prior:store.put_bytes(bucket,path,raw)
         if store.read_bytes(bucket,path)!=raw:

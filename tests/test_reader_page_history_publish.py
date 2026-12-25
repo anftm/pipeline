@@ -310,13 +310,13 @@ class HistoryPublishTests(unittest.TestCase):
                 elif mode == 'coverage':
                     entry['references'] = []
                 elif mode == 'wrong-bucket':
-                    entry['references'] = [{'bucket': audit.ASSETS, 'path': NEW}]
+                    entry['references'] = [{'bucket': 'melsm/pdf-archive-v2', 'path': NEW}]
                 elif mode == 'pending':
                     legacy['redirect_sidecar_pending'] = {}
                 elif mode == 'snapshot-path':
                     ref['path'] = 'reader-index/generations/wrong/reader_assets.json.gz'
                 elif mode == 'snapshot-bucket':
-                    ref['bucket'] = audit.BUCKET
+                    ref['bucket'] = 'melsm/pdf-archive-v2'
                 elif mode == 'snapshot-sha':
                     ref['sha256'] = 'b' * 64
                 elif mode == 'snapshot-size':

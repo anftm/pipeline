@@ -27,7 +27,7 @@ class GbkRepairPublicationTests(unittest.TestCase):
         old_path = "derived/old/" + "a" * 32 + "/document.pdf"
         self.spec = {"source_key": self.key, "source_revision": "b" * 40,
             "source_sha256": repair.digest(self.source), "repaired_sha256": repair.digest(fixed_path.read_bytes()),
-            "page_count": 2, "previous_pdf": publication.metadata(repair.shared.PDF_PAGES_BUCKET, old_path, self.source),
+            "page_count": 2, "previous_pdf": publication.metadata(repair.shared.READER_ASSETS_BUCKET, old_path, self.source),
             "text_probes": [{"page": 1, "text": "建国以来毛泽东文稿"}]}
         self.old_entry = {"key": self.key, "repo": "VoiceOfML/Teachers", "source_path": path,
             "source_extension": "pdf", "source_revision": "b" * 40, "source_sha256": self.spec["source_sha256"],
@@ -37,8 +37,8 @@ class GbkRepairPublicationTests(unittest.TestCase):
             {"key": "other", "new_path": "derived/other/document.pdf", "source_extension": "djvu"}]}
         self.sidecar = {"v": 1, "f": {self.key: repair.mapping(old_path),
             "other": {"s": 2, "m": "a", "p": "media/audio/book/audio.mp3"}}}
-        self.store.objects[(repair.shared.PDF_PAGES_BUCKET, old_path)] = self.source
-        self.store.objects[(repair.shared.PDF_PAGES_BUCKET, repair.DERIVED)] = publication.encode(self.derived)
+        self.store.objects[(repair.shared.READER_ASSETS_BUCKET, old_path)] = self.source
+        self.store.objects[(repair.shared.READER_ASSETS_BUCKET, repair.DERIVED)] = publication.encode(self.derived)
         self.store.objects[(publication.ASSETS, repair.SIDECAR)] = gzip.compress(publication.encode(self.sidecar), mtime=0)
         publication.unify(self.store, apply=True)
         self.store.writes.clear()
@@ -75,7 +75,7 @@ class GbkRepairPublicationTests(unittest.TestCase):
         self.assertEqual(projected["f"]["other"], self.sidecar["f"]["other"])
         self.assertEqual(projected["f"][self.key], repair.mapping(result["books"][0]["pdf"]["path"]))
         self.assertIn((self.spec["previous_pdf"]["bucket"], self.spec["previous_pdf"]["path"]), self.store.objects)
-        derived = json.loads(self.store.read_bytes(repair.shared.PDF_PAGES_BUCKET, repair.DERIVED))
+        derived = json.loads(self.store.read_bytes(repair.shared.READER_ASSETS_BUCKET, repair.DERIVED))
         self.assertEqual(derived["files"][1], self.derived["files"][1])
         ref = result["books"][0]["pdf"]
         self.assertEqual(repair.digest(self.store.read_bytes(ref["bucket"], ref["path"])), ref["sha256"])
@@ -113,7 +113,7 @@ class GbkRepairPublicationTests(unittest.TestCase):
         catalog.pop("generation")
         catalog["parent_generation"] = pointer["generation"]
         source = "f" * 64
-        ref = publication.metadata(repair.shared.PDF_PAGES_BUCKET,
+        ref = publication.metadata(repair.shared.READER_ASSETS_BUCKET,
             "objects/ff/" + source + "/" + "a" * 16 + "/reading-manifest.json", b"manifest")
         catalog["files"][self.key] = {"resource": ref, "source_sha256": source, "reading_generation": "e" * 64}
         publication.commit_catalog(self.store, catalog, pointer, apply=True)
@@ -133,7 +133,7 @@ class GbkRepairPublicationTests(unittest.TestCase):
         projected = publication.pinned_base(self.store, catalog, {})
         self.assertEqual(projected["f"][self.key], self.sidecar["f"][self.key])
         self.assertEqual(projected["f"][key], repair.mapping(result["books"][0]["pdf"]["path"]))
-        derived = json.loads(self.store.read_bytes(repair.shared.PDF_PAGES_BUCKET, repair.DERIVED))
+        derived = json.loads(self.store.read_bytes(repair.shared.READER_ASSETS_BUCKET, repair.DERIVED))
         entries = {entry["key"]: entry for entry in derived["files"]}
         self.assertEqual(entries[self.key], self.old_entry)
         self.assertEqual(entries[key]["profile"], reader_assets.GBK_PDF_CONTRACT[0])
@@ -157,7 +157,7 @@ class GbkRepairPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from candidate"):
                 self.run_repair(apply=True)
         self.assertEqual(publication.current(self.store)[0], previous)
-        self.assertEqual(json.loads(self.store.read_bytes(repair.shared.PDF_PAGES_BUCKET, repair.DERIVED)), self.derived)
+        self.assertEqual(json.loads(self.store.read_bytes(repair.shared.READER_ASSETS_BUCKET, repair.DERIVED)), self.derived)
         markers = [json.loads(raw) for (bucket, path), raw in self.store.objects.items()
                    if path.startswith("reader-index/processing/gbk-")]
         self.assertEqual(len(markers), 1)

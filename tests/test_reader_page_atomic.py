@@ -101,7 +101,7 @@ print(merged['f'][key]['p'])
         self.assertEqual(result.stdout.strip(), NEW)
         script = ('const fs=require("fs"),vm=require("vm");const c={URL,console,self:{}};'
                   'vm.createContext(c);vm.runInContext(fs.readFileSync(process.argv[1],"utf8"),c);'
-                  'if(!c.self.VoiceOfMLReader.isBucketPath(process.argv[2],true,"vomebook/pdf-pages-v2"))process.exit(1)')
+                  'if(!c.self.VoiceOfMLReader.isBucketPath(process.argv[2],true,"vomebook/reader-assets-v2"))process.exit(1)')
         pages = subprocess.run(['node', '-e', script, str(contract), NEW], capture_output=True, text=True)
         self.assertEqual(pages.returncode, 0, pages.stderr)
 
@@ -112,7 +112,7 @@ print(merged['f'][key]['p'])
         self.assertEqual(count, 2)
         self.assertEqual(changed['f']['one']['p'], NEW)
         self.assertEqual(changed['f']['alias']['pd'], NEW)
-        base['f']['other'] = {'b': audit.ASSETS, 'p': OLD}
+        base['f']['other'] = {'b': audit.shared.PDF_OCR_INPUT_BUCKET, 'p': OLD}
         with self.assertRaisesRegex(ValueError, 'unsupported'):
             redirects.rewrite(base, {OLD: NEW})
 

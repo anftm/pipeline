@@ -38,7 +38,7 @@ class AdditionTests(unittest.TestCase):
         builder.add_index(self.after['f'], self.index, {'chm': 'e'}, B, chapters=True)
         self.parent, self.old = life.catalog_generation(self.before, now=NOW)
         self.prior = self.parent['generations'][self.old]
-        self.prior['references'].append({'bucket': life.PDF_PAGES_BUCKET, 'path': MANIFEST})
+        self.prior['references'].append({'bucket': life.PDF_OCR_INPUT_BUCKET, 'path': MANIFEST})
         self.old_snapshot = f'reader-index/generations/{self.old}/reader_assets.json.gz'
         self.prior['snapshot'] = {'bucket': B, 'path': self.old_snapshot, 'sha256': sha(pack(self.before)),
                                   'bytes': len(pack(self.before))}
@@ -89,11 +89,11 @@ class AdditionTests(unittest.TestCase):
         # Exercise the GC's default deduplicating read and reference walk, not just json.loads.
         graph = gc.ReferenceGraph(None)
         graph.files = {B: {EXTRA, MANIFEST, self.historical, self.old_snapshot, current['snapshot']['path']},
-                       life.PDF_PAGES_BUCKET: {MANIFEST}}
+                       life.PDF_OCR_INPUT_BUCKET: {MANIFEST}}
         graph.ordered = {b: sorted(paths) for b, paths in graph.files.items()}
         graph.process(gc.CATALOG_REF, stream.catalog_json([raw])[0])
         self.assertFalse(graph.blockers or graph.deferred)
-        self.assertTrue({(B, MANIFEST), (life.PDF_PAGES_BUCKET, MANIFEST), (B, EXTRA),
+        self.assertTrue({(B, MANIFEST), (life.PDF_OCR_INPUT_BUCKET, MANIFEST), (B, EXTRA),
                          (B, self.historical), (B, self.old_snapshot), (B, current['snapshot']['path'])} <= graph.references)
         v3 = {'version': 3, 'kind': 'reader-reading-catalog', 'files': {}}
         v3['generation'] = reader.text.digest(v3)
@@ -109,7 +109,7 @@ class AdditionTests(unittest.TestCase):
         self.reject('duplicate sidecar', after_sidecar=gzip.compress(b'{"v":1,"f":{},"f":{}}'))
         for change in (lambda a: a.update(opaque=[1]), lambda a: a['f'].pop('other'),
                        lambda a: a['f'].update(other2=a['f'][KEY]), lambda a: a['f']['other'].update(m='p'),
-                       lambda a: a['f'][KEY].update(c=EXTRA), lambda a: a['f'][KEY].update(cb=life.PDF_PAGES_BUCKET),
+                       lambda a: a['f'][KEY].update(c=EXTRA), lambda a: a['f'][KEY].update(cb=life.PDF_OCR_INPUT_BUCKET),
                        lambda a: a['f'][KEY].update(f=EXTRA), lambda a: a['f'][KEY].update(s=2.0)):
             other = copy.deepcopy(self.after)
             change(other)
@@ -141,7 +141,7 @@ class AdditionTests(unittest.TestCase):
         self.reject('add exactly')
 
     def test_original_replacement_rejects_no_removed_or_foreign_removed(self):
-        for removed in (frozenset(), (life.PDF_PAGES_BUCKET, EXTRA)):
+        for removed in (frozenset(), (life.PDF_OCR_INPUT_BUCKET, EXTRA)):
             target = io.BytesIO()
             with self.assertRaisesRegex(ValueError, 'removed route reference'):
                 catalog.plan_route_transition(io.BytesIO(b''), target, now=NOW, removed=removed,

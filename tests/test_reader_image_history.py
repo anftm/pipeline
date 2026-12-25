@@ -142,7 +142,7 @@ class ImageHistoryTests(unittest.TestCase):
     @staticmethod
     def project(index):
         files = {row['key']: {'s': 2, 'm': 'i', 'b': history.BUCKET, 'p': row['path']} for row in index['files']}
-        files['not in image index'] = {'s': 2, 'm': 'p', 'b': 'vomebook/pdf-pages-v2', 'p': 'elsewhere'}
+        files['not in image index'] = {'s': 2, 'm': 'p', 'b': 'vomebook/reader-assets-v2', 'p': 'elsewhere'}
         return {'v': 1, 'f': files, 'v3': {'generation': 'fixture'}}
 
     def seal(self, *, operation=OP, **kwargs):

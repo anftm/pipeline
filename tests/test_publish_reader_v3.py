@@ -54,13 +54,13 @@ class V3PublicationTests(unittest.TestCase):
         primary_path = self.bundle / root / "document.pdf"
         primary_path.parent.mkdir(parents=True, exist_ok=True)
         primary_path.write_bytes(pdf)
-        primary = publish.metadata(v3.shared.PDF_PAGES_BUCKET, primary_path.relative_to(self.bundle).as_posix(), pdf)
+        primary = publish.metadata(v3.shared.READER_ASSETS_BUCKET, primary_path.relative_to(self.bundle).as_posix(), pdf)
         mapping = v3.page_map(pdf, source)
         image = Image.new("RGB", (100, 200), "white")
         stream = io.BytesIO(); image.save(stream, "PNG")
         preview_path = self.bundle / root / "preview" / "page-000001.png"
         preview_path.parent.mkdir(parents=True, exist_ok=True); preview_path.write_bytes(stream.getvalue())
-        preview = publish.metadata(v3.shared.PDF_PAGES_BUCKET, preview_path.relative_to(self.bundle).as_posix(), stream.getvalue())
+        preview = publish.metadata(v3.shared.READER_ASSETS_BUCKET, preview_path.relative_to(self.bundle).as_posix(), stream.getvalue())
         layer = text.from_page(raw_page(label), source, "en")
         layer_ref = v3.build_text_bundle([layer], [{"p": 1}], root, self.bundle)
         spec = {"source_key": key, "source_sha256": source, "primary": primary, "text_layer": layer_ref,
@@ -149,7 +149,7 @@ class V3PublicationTests(unittest.TestCase):
         png = {"bucket": shared.PDF_OCR_INPUT_BUCKET, "role": "review", "sha256": "b" * 64, "bytes": 1234,
                "path": f"objects/aa/{source}/0123456789abcdef/ocr-input/page-000001.png"}
         raw = json.dumps({"tasks": [{"page": 1, "evidence": [png]}]}).encode()
-        review = {"bucket": shared.PDF_PAGES_BUCKET, "role": "provenance", "bytes": len(raw),
+        review = {"bucket": shared.READER_ASSETS_BUCKET, "role": "provenance", "bytes": len(raw),
                   "sha256": hashlib.sha256(raw).hexdigest(),
                   "path": f"objects/aa/{source}/0123456789abcdef/text/review.json"}
         store = Store()
@@ -273,7 +273,7 @@ class V3PublicationTests(unittest.TestCase):
 
     def test_candidate_read_cache_is_bounded_and_fresh_readback_detects_mutation(self):
         raw = b"12345"
-        ref = publish.metadata(v3.shared.PDF_PAGES_BUCKET,
+        ref = publish.metadata(v3.shared.READER_ASSETS_BUCKET,
                                "objects/aa/" + "a" * 64 + "/" + "b" * 16 + "/preview/page-000001.png", raw)
         self.store.put_bytes(ref["bucket"], ref["path"], raw)
         reader = publish.CandidateReader(self.store, cache_bytes=5)
@@ -299,7 +299,7 @@ class V3PublicationTests(unittest.TestCase):
                    "revision": "b" * 40, "sha256": hashlib.sha256(raw).hexdigest(),
                    "bytes": len(raw), "role": "runtime"}
         dataset_key = (primary["repo"], primary["path"], primary["revision"])
-        preview = publish.metadata(v3.shared.PDF_PAGES_BUCKET,
+        preview = publish.metadata(v3.shared.READER_ASSETS_BUCKET,
                                    f"objects/aa/{'a' * 64}/{'b' * 16}/preview/page-000001.png", b"67890")
         bucket_key = (preview["bucket"], preview["path"])
         self.store.objects[bucket_key] = b"67890"

@@ -19,7 +19,7 @@ except ImportError:
     import shared
 
 ASSETS = shared.READER_ASSETS_BUCKET
-BUCKETS = {ASSETS, shared.PDF_PAGES_BUCKET, shared.PDF_OCR_INPUT_BUCKET}
+BUCKETS = {ASSETS, shared.READER_ASSETS_BUCKET, shared.PDF_OCR_INPUT_BUCKET}
 PREFIX = 'reader-index/gc/retirements/'
 CURSOR = 'reader-index/gc/automatic/current.json'
 KINDS = {'catalog-replacement', 'v3-replacement', 'processing-handoff'}

@@ -257,7 +257,7 @@ class HubBucketStore:
         return retry_read(head)
 
     def delete(self, bucket: str, paths: list[str]) -> None:
-        if bucket not in {"vomebook/reader-assets-v2", "vomebook/pdf-pages-v2", "melsm/pdf-archive-v2",
+        if bucket not in {"vomebook/reader-assets-v2", "melsm/pdf-archive-v2",
                           "vomebook/ccrd-index"}:
             raise ValueError("GC deletion must target a current Reader bucket")
         if any(not path or path.startswith("/") or "\\" in path or "\0" in path

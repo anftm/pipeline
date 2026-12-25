@@ -19,7 +19,7 @@ MAX_PAGES_RECEIPT = 16 * 1024
 MAX_HF_STATUS = 1024**2
 _PRIMARY_FIELDS = ('m', 'p', 'b')
 _ROUTE_FIELDS = (*_PRIMARY_FIELDS, 'pd', 'pdb', 'c', 'cb', 'f', 'fb', 'o', 'ob', 'om')
-_PDF = reader.shared.PDF_PAGES_BUCKET
+_PDF = reader.shared.READER_ASSETS_BUCKET
 _SPACE_BUCKETS = {reader.ASSETS, _PDF}
 # Offline model of Space backend/reader/catalog/domain/assets.py, for the
 # reviewed consumer revisions. No imports or execution from the Space checkout.

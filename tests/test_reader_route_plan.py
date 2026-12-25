@@ -11,7 +11,7 @@ from tests.test_publish_reader_v3 import Store
 
 
 ASSETS = publication.ASSETS
-PDF = shared.PDF_PAGES_BUCKET
+PDF = shared.READER_ASSETS_BUCKET
 KEY = 'VoiceOfML/Test\0目录/一.pdf'
 OTHER = 'VoiceOfML/Test\0目录/二.pdf'
 ROOT = 'objects/aa/' + 'a' * 64 + '/' + 'b' * 16
@@ -142,7 +142,7 @@ class RoutePreviewTests(unittest.TestCase):
             except FileNotFoundError:
                 raise
         with patch.object(plan.source_indexes, 'read_json', side_effect=observe_build):
-            plan.source_indexes.build(None, ASSETS, PDF, 'reader-index/derived_pdf_manifest.json',
+            plan.source_indexes.build(None, ASSETS, ASSETS, 'reader-index/derived_pdf_manifest.json',
                                       'unused-render', 'unused-ocr')
         self.assertEqual(observed, {(bucket, path) for bucket, path, _ in expected})
         # A missing mandatory index or an invalid optional index is unknown,

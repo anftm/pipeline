@@ -444,7 +444,7 @@ class RunChmRetirementTests(unittest.TestCase):
         row={'bucket':'vomebook/reader-assets-v2','path':'native/ebook/chm/reviewed/document.epub'}
         store=runner.ExactStore.__new__(runner.ExactStore);store.allowed={(row['bucket'],row['path'])}
         with patch.object(runner.S3BucketStore,'delete') as deleted:
-            for bucket,paths in [('vomebook/pdf-pages-v2',[row['path']]),
+            for bucket,paths in [('vomebook/reader-assets-v2',[row['path']]),
                                  (row['bucket'],['documents/pdf/ps/book.pdf']),
                                  (row['bucket'],[row['path'],row['path']])]:
                 with self.assertRaisesRegex(ValueError,'exceeds'):

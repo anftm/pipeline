@@ -82,7 +82,7 @@ class PageMigrationTests(unittest.TestCase):
         script = ('const fs=require("fs"),vm=require("vm");'
                   'const c={URL,console,self:{}};vm.createContext(c);'
                   'vm.runInContext(fs.readFileSync(process.argv[1],"utf8"),c);'
-                  'if(!c.self.VoiceOfMLReader.isBucketPath(process.argv[2],true,"vomebook/pdf-pages-v2"))process.exit(1)')
+                  'if(!c.self.VoiceOfMLReader.isBucketPath(process.argv[2],true,"vomebook/reader-assets-v2"))process.exit(1)')
         result = subprocess.run(['node', '-e', script, str(page), NEW], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.store.writes, [])

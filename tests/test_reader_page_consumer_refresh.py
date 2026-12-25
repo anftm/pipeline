@@ -13,7 +13,7 @@ from scripts import reader_lifecycle as lifecycle
 from tests.test_reader_gc_ccrd import build_store
 
 ASSETS = refresh.ASSETS
-PDF = publication.shared.PDF_PAGES_BUCKET
+PDF = publication.shared.READER_ASSETS_BUCKET
 INPUT = publication.shared.PDF_OCR_INPUT_BUCKET
 CCRD = collector.graph.ccrd_lifecycle.BUCKET
 ROOT = (ASSETS, refresh.CONSUMERS)

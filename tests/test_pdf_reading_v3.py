@@ -15,7 +15,7 @@ from tests.test_pdf_text_layer import raw_page
 
 
 SOURCE = 'a' * 64
-BUCKET = shared.PDF_PAGES_BUCKET
+BUCKET = shared.READER_ASSETS_BUCKET
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="100pt" height="200">{}</svg>'
 
 

@@ -191,7 +191,7 @@ class ProcessingRetirementTests(unittest.TestCase):
         self.pdf = "reader-index/processing/pdf-derived-" + "e" * 64 + ".json"
         self.record(self.ccrd, "withdrawn", resources=[])
         self.record(self.pdf, "processing", resources=[
-            {"bucket": processing.lifecycle.PDF_PAGES_BUCKET,
+            {"bucket": processing.lifecycle.READER_ASSETS_BUCKET,
              "root": "objects/aa/" + "a" * 64 + "/" + "b" * 16}])
         self.targets = sorted([self.orphan, self.ccrd, self.pdf])
         self.retire_options = {
@@ -341,7 +341,7 @@ class ProcessingRetirementTests(unittest.TestCase):
                 checkpoint_store=FakeCheckpoints(self.store), now=NOW)
         self.store.put(self.index, self.payload)
         self.record(self.pdf, "processing", resources=[
-            {"bucket": processing.lifecycle.PDF_PAGES_BUCKET,
+            {"bucket": processing.lifecycle.READER_ASSETS_BUCKET,
              "root": "objects/aa/" + "a" * 64 + "/" + "b" * 16}],
             created_at=(NOW - timedelta(hours=12)).isoformat())
         with self.assertRaisesRegex(ValueError, "retention has not elapsed"):
@@ -386,7 +386,7 @@ class ProcessingRetirementTests(unittest.TestCase):
         store = MemoryStore()
         store.put(self.pdf, {
             "version": 1, "kind": "reader-processing-roots", "status": "processing",
-            "resources": [{"bucket": processing.lifecycle.PDF_PAGES_BUCKET,
+            "resources": [{"bucket": processing.lifecycle.READER_ASSETS_BUCKET,
                            "root": "objects/aa/" + "a" * 64 + "/" + "b" * 16}],
         })
         store.put("chapters/ebook/epub/index.json", {

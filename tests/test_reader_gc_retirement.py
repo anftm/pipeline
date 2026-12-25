@@ -11,7 +11,8 @@ from scripts import reader_gc_retirement as retirement, reader_gc_maintenance as
 from scripts import reader_lifecycle as lifecycle
 from tests.test_reader_gc_collect import Store
 
-ASSETS, PDF = graph.READER_BUCKETS
+(ASSETS,) = graph.READER_BUCKETS
+PDF = ASSETS
 INPUT = graph.PDF_OCR_INPUT_BUCKET
 SOURCE = 'a' * 64
 

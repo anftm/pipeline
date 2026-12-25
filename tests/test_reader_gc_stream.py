@@ -25,18 +25,18 @@ def catalog():
             NEW: {"generation": NEW, "status": "current", "sidecar_sha256": "a" * 64,
                   "published_at": "2026-10-19T00:00:00+00:00",
                   "snapshot": snapshot(NEW, "c" * 64),
-                  "references": [{"bucket": "vomebook/pdf-pages-v2",
+                  "references": [{"bucket": "vomebook/reader-assets-v2",
                                   "path": "objects/live/document.pdf"}]},
             OLD: {"generation": OLD, "status": "superseded",
                   "superseded_at": "2026-10-10T00:00:00+00:00", "sidecar_sha256": "b" * 64,
                   "snapshot": snapshot(OLD, "d" * 64),
-                  "references": [{"bucket": "vomebook/pdf-pages-v2",
+                  "references": [{"bucket": "vomebook/reader-assets-v2",
                                   "path": "objects/dead/one.pdf"},
-                                 {"bucket": "vomebook/pdf-pages-v2",
+                                 {"bucket": "vomebook/reader-assets-v2",
                                   "path": "objects/dead/two.pdf"}]},
             RECENT: {"generation": RECENT, "status": "superseded",
                      "superseded_at": "2026-10-18T23:00:00+00:00", "sidecar_sha256": "f" * 64,
-                     "references": [{"bucket": "vomebook/pdf-pages-v2",
+                     "references": [{"bucket": "vomebook/reader-assets-v2",
                                      "path": "objects/keep/three.pdf"}]},
         },
         "retired_generations": {
@@ -57,7 +57,7 @@ class CatalogCompactionStreamTests(unittest.TestCase):
         import hashlib
         value = {'kind': 'pdf-render', 'source_format': 'djvu', 'pages': [
             {'p': 1, 'r': 'objects/aa/book/pages/page-000001.png', 'rs': 'a' * 64,
-             'rb': 40, 'rbucket': 'vomebook/pdf-pages-v2', 'text': 'large recognized text'}],
+             'rb': 40, 'rbucket': 'vomebook/reader-assets-v2', 'text': 'large recognized text'}],
             'codec': 'mixed', 'images': [{'codec': 'png', 'sha256': 'a' * 64, 'bytes': 40}]}
         raw = json.dumps(value).encode()
         for compressed in (False, True):
@@ -65,7 +65,7 @@ class CatalogCompactionStreamTests(unittest.TestCase):
             result, sha = graph_json(chunks(wire), compressed)
             self.assertEqual(sha, hashlib.sha256(wire).hexdigest())
             self.assertNotIn('text', result['pages'][0])
-            self.assertEqual(result['pages'][0]['rbucket'], 'vomebook/pdf-pages-v2')
+            self.assertEqual(result['pages'][0]['rbucket'], 'vomebook/reader-assets-v2')
             self.assertEqual(result['pages'][0]['r'], value['pages'][0]['r'])
             self.assertEqual(result['images'], value['images'])
 
@@ -109,7 +109,7 @@ class CatalogCompactionStreamTests(unittest.TestCase):
                 self.assertEqual(set(result["generations"]), {NEW, RECENT})
                 # A dropped reference here would silently lose live objects.
                 self.assertEqual(result["generations"][NEW]["references"],
-                                 [{"bucket": "vomebook/pdf-pages-v2",
+                                 [{"bucket": "vomebook/reader-assets-v2",
                                    "path": "objects/live/document.pdf"}])
                 self.assertEqual(result["generations"][NEW]["sidecar_sha256"], "a" * 64)
                 tombstone = result["retired_generations"][OLD]

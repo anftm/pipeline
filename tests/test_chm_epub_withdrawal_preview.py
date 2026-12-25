@@ -91,7 +91,7 @@ class ChmWithdrawalPreviewTests(unittest.TestCase):
     def test_additional_live_base_histories_keep_other_routes_and_remove_only_targets(self):
         old=copy.deepcopy(self.sidecar)
         old['f']['historical-only.pdf']={'s':2,'m':'p','p':'derived/other/older.pdf',
-                                        'b':'vomebook/pdf-pages-v2'}
+                                        'b':'vomebook/reader-assets-v2'}
         raw=gzip.compress(publication.encode(old),mtime=0)
         ref={'bucket':preview.ASSETS,'path':'reader-index/generations/old/reader_assets.json.gz',
              'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
@@ -130,7 +130,7 @@ class ChmWithdrawalPreviewTests(unittest.TestCase):
         self.sidecar = {'v': 1, 'f': {
             self.key: {'s': 2, 'm': 'e', 'p': self.manifest, 'b': preview.ASSETS,
                        'c': self.manifest, 'cb': preview.ASSETS, 'f': self.fallback},
-            'other.pdf': {'s': 2, 'm': 'p', 'p': 'derived/other/document.pdf', 'b': 'vomebook/pdf-pages-v2'}}}
+            'other.pdf': {'s': 2, 'm': 'p', 'p': 'derived/other/document.pdf', 'b': 'vomebook/reader-assets-v2'}}}
         self.catalog, self.generation = reader_lifecycle.catalog_generation(self.sidecar)
         self.rows = [{'path': self.fallback}]
 
@@ -249,7 +249,7 @@ class ChmWithdrawalPreviewTests(unittest.TestCase):
         store.put(preview.ASSETS, self.fallback, b'legacy')
         store.put(preview.ASSETS, self.manifest, {'kind': 'epub-chapters', 'chapters': []})
         store.put(preview.ASSETS, self.root + '/epub-search-index.json.gz', b'{}')
-        store.put('vomebook/pdf-pages-v2', 'derived/other/document.pdf', b'pdf')
+        store.put('vomebook/reader-assets-v2', 'derived/other/document.pdf', b'pdf')
         store.put(preview.ASSETS, 'reader-index/reader_gc_consumers.json', {
             'resources': [{'bucket': preview.ASSETS, 'path': self.fallback}]})
         before = copy.deepcopy(store.objects)

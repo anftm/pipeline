@@ -38,7 +38,7 @@ except ImportError:
     from reader_gc_fence import GitHubProducerFence, assert_workflow_context
 
 
-BUCKET = shared.PDF_PAGES_BUCKET
+BUCKET = shared.READER_ASSETS_BUCKET
 WORKFLOW = '.github/workflows/reader-gc-collect.yml'
 MAX_TARGETS = 1000
 # Review identity may remain valid while a full graph is rebuilt. A fresh graph,

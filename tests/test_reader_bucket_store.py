@@ -296,7 +296,7 @@ class ReaderBucketStoreTests(unittest.TestCase):
             store = HubBucketStore()
             self.assertEqual(store.list_files("melsm/pdf-archive-v2", ("",)), {"objects/page.png"})
             self.assertEqual(api.return_value.list_bucket_tree.call_args.kwargs["token"], "input-token")
-            store.list_files("vomebook/pdf-pages-v2", ("",))
+            store.list_files("vomebook/reader-assets-v2", ("",))
             self.assertEqual(api.return_value.list_bucket_tree.call_args.kwargs["token"], "reader-token")
 
     def store(self, client):

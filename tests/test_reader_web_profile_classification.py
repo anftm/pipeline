@@ -79,7 +79,7 @@ class WebProfileClassificationTests(unittest.TestCase):
                 self.assertEqual(self.classify(source, {**entry, **bad}, route)['state'],
                                  'route_or_index_mismatch')
         for bad in ({'s': 1}, {'m': 'p'}, {'p': entry['manifest']},
-                    {'p': 'other', 'o': entry['object']}, {'b': backlog.reader_lifecycle.PDF_PAGES_BUCKET},
+                    {'p': 'other', 'o': entry['object']}, {'b': backlog.reader_lifecycle.PDF_OCR_INPUT_BUCKET},
                     {'f': 'fallback'}):
             with self.subTest(route=bad):
                 self.assertEqual(self.classify(source, entry, {**route, **bad})['state'],

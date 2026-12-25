@@ -23,7 +23,7 @@ except ImportError:
     import djvu_pages
     import reader_page_codec
 
-BUCKETS = {shared.READER_ASSETS_BUCKET, shared.PDF_PAGES_BUCKET, shared.PDF_OCR_INPUT_BUCKET}
+BUCKETS = {shared.READER_ASSETS_BUCKET, shared.READER_ASSETS_BUCKET, shared.PDF_OCR_INPUT_BUCKET}
 PARTITION_SIZE = 128
 SEARCH_PARTITION_PAGES = 32
 SEARCH_PARTITION_BYTES = 512 * 1024
@@ -156,7 +156,7 @@ def decode(raw):
 
 def stored(path, bundle, payload, *, compressed=False, role="runtime"):
     digest, size = native.write_json(path, payload, compressed=compressed)
-    return {"bucket": shared.PDF_PAGES_BUCKET, "path": path.relative_to(bundle).as_posix(),
+    return {"bucket": shared.READER_ASSETS_BUCKET, "path": path.relative_to(bundle).as_posix(),
             "sha256": digest, "bytes": size, "role": role}
 
 
@@ -510,7 +510,7 @@ def generate_previews(spec, read, bundle, *, start=1, end=None, dpi=150, max_pix
 def _validate_djvu_source_identity(primary, source_sha256, *, page_count=0):
     # For bucket manifests, the page ceiling is part of the source identity check.
     if primary.get('kind') != 'dataset-source' and (
-            primary["bucket"] != shared.PDF_PAGES_BUCKET
+            primary["bucket"] != shared.READER_ASSETS_BUCKET
             or primary["sha256"] != source_sha256
             or primary["bytes"] > 512 * 1024 * 1024 or page_count > 10000
             or not primary["path"].startswith(f"objects/{source_sha256[:2]}/{source_sha256}/")):

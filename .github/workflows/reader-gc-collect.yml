@@ -35,7 +35,7 @@ on:
         options: [unreferenced, retired-assets, scheduled-retired-assets, retired-catalog-snapshots, orphan-catalog-snapshots, page-plan, page-apply]
         default: unreferenced
       reader_only:
-        description: General collection deletes only reader-assets-v2 and pdf-pages-v2; Archive/BHA and CCRD are reference-only
+        description: General collection deletes only reader-assets-v2; Archive/BHA and CCRD are reference-only
         type: boolean
         default: true
       limit:

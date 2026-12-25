@@ -23,7 +23,7 @@ except ImportError:
 
 
 ASSETS = shared.READER_ASSETS_BUCKET
-PAGES = shared.PDF_PAGES_BUCKET
+PAGES = shared.READER_ASSETS_BUCKET
 INPUTS = shared.PDF_OCR_INPUT_BUCKET
 SIDECAR = 'reader-index/reader_assets.json.gz'
 DERIVED = 'reader-index/derived_pdf_manifest.json'
@@ -144,7 +144,7 @@ def _fallback_routes(derived,static_indexes):
 
 
 def _clean_sidecar_route(entry,key,bucket,path,fallback):
-    stream=bucket==PAGES and path.endswith(('/page-manifest.json','/reading-manifest.json'))
+    stream=bucket==PAGES and path.startswith('objects/') and path.endswith(('/page-manifest.json','/reading-manifest.json'))
     djvu=extension(key)=='djvu';ocr=entry.get('o') and entry.get('ob',bucket)==PAGES
     if stream or (djvu and bucket==PAGES and path):
         return dict(fallback.get(key,{}))

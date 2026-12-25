@@ -18,7 +18,7 @@ PDF = 'fixture/books\0book.pdf'
 FAILED = 'fixture/books\0failed.pdf'
 LEGACY = 'fixture/books\0legacy.pdf'
 OCR = 'fixture/books\0ocr.pdf'
-PAGES = reader.shared.PDF_PAGES_BUCKET
+PAGES = reader.shared.READER_ASSETS_BUCKET
 BOOK_PATH = f'chapters/ebook/epub/{"a" * 64}/0123456789abcdef/chapter-manifest.json'
 EPUB_PATH = f'native/ebook/chm/{"b" * 64}/document.epub'
 DERIVED = 'derived/pdf/' + 'c' * 32
@@ -252,7 +252,7 @@ class ManagedProjectionTests(unittest.TestCase):
             self.reject('target catalog byte count mismatch')
         with patch.dict(self.pointer['catalog'], {'sha256': '0' * 64}):
             self.reject('target catalog SHA-256 mismatch')
-        for bad in ({'path': 'reader-index/v3/alias/catalog.json'}, {'bucket': PAGES}, {'role': 'review'}):
+        for bad in ({'path': 'reader-index/v3/alias/catalog.json'}, {'bucket': reader.shared.PDF_OCR_INPUT_BUCKET}, {'role': 'review'}):
             with self.subTest(bad=bad), patch.dict(self.pointer['catalog'], bad):
                 self.reject('invalid target catalog resource')
         for generation, raw, reason in (
@@ -292,7 +292,7 @@ class ManagedProjectionTests(unittest.TestCase):
         self.reject('target base snapshot byte count mismatch', base_packed=self.base_packed + b'\0')
         self.reject('target base snapshot SHA-256 mismatch', base_packed=b'x' + self.base_packed[1:])
         base_ref = self.catalog['base_sidecar']
-        for bad in ({'role': 'review'}, {'bucket': PAGES},
+        for bad in ({'role': 'review'}, {'bucket': reader.shared.PDF_OCR_INPUT_BUCKET},
                     {'path': 'reader-index/snapshots/' + 'a' * 64 + '/reader_assets.json.gz'},
                     {'bytes': float(len(self.base_packed))}):
             with self.subTest(bad=bad):

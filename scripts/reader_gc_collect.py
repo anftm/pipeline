@@ -1004,7 +1004,7 @@ def _parse_collect_args():
     parser.add_argument("--retired-snapshots-only", action="store_true")
     parser.add_argument("--orphan-snapshots-only", action="store_true")
     parser.add_argument("--reader-only", action="store_true", default=True,
-                        help="Always delete only reader-assets-v2 and pdf-pages-v2; retain all external references")
+                        help="Always delete only reader-assets-v2; retain all external references")
     parser.add_argument("--storage", choices=("hub", "s3"), default="hub")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument('--workers', type=int, default=4)

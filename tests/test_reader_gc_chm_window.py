@@ -220,7 +220,7 @@ class ChmGcWindowTests(unittest.TestCase):
         from tests.test_reader_gc_collect import Store
         from scripts import reader_gc_graph as graph
         store = Store()
-        store.put(graph.PDF_PAGES_BUCKET, 'objects/orphan/0/document.pdf', b'orphan')
+        store.put(graph.READER_ASSETS_BUCKET, 'objects/orphan/0/document.pdf', b'orphan')
         reference = graph.ReferenceGraph(store)
         report = reference.build()
         submitted = []

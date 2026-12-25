@@ -17,13 +17,12 @@ import sys
 
 try:
     from . import build_reader_assets_v2_sidecar as source_indexes
-    from . import publish_reader_v3 as publication, reader_lifecycle as lifecycle, shared
+    from . import publish_reader_v3 as publication, reader_lifecycle as lifecycle
     from .reader_bucket_store import HubBucketStore
 except ImportError:
     import build_reader_assets_v2_sidecar as source_indexes
     import publish_reader_v3 as publication
     import reader_lifecycle as lifecycle
-    import shared
     from reader_bucket_store import HubBucketStore
 
 
@@ -47,7 +46,7 @@ INDEXES = tuple(dict.fromkeys([
     (publication.ASSETS, 'pages/image/index.json', False),
     (publication.ASSETS, 'pages/image/index-v2.json', False),
     *((publication.ASSETS, f'media/{kind}/index.json', True) for kind in ('audio', 'video', 'swf')),
-    (shared.PDF_PAGES_BUCKET, 'reader-index/derived_pdf_manifest.json', True),
+    (publication.ASSETS, 'reader-index/derived_pdf_manifest.json', True),
 ]))
 
 

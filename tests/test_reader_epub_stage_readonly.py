@@ -22,7 +22,7 @@ from scripts import reader_epub_plan, reader_epub_protection, search_snapshot
 from scripts import reader_epub_shadow as shadow
 from scripts import reader_epub_stage_journal as journal
 from scripts import reader_epub_stage_readonly as subject
-from scripts.shared import PDF_PAGES_BUCKET
+from scripts.shared import READER_ASSETS_BUCKET
 from tests.test_reader_epub_shadow import epub, plan
 from tests.test_reader_epub_stage_journal import MemoryJournal, WHEN
 
@@ -349,7 +349,7 @@ class StageReadonlyTests(StageFixture):
     def test_corpus_and_cross_bucket_route_checked_before_metadata(self):
         with patch.dict(self.corpus, {'rc': [[0, 'other', 'epub', 0, 1, 0]]}):
             self.rejects('EPUB source no longer matches published search corpus', last='index')
-        self.route['b'] = PDF_PAGES_BUCKET  # A matching path in the wrong bucket is not the pinned route.
+        self.route['b'] = READER_ASSETS_BUCKET  # A matching path in the wrong bucket is not the pinned route.
         self.rejects('EPUB old route or source identity changed', last='index')
         self.api.get_paths_info.assert_not_called()
 

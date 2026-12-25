@@ -22,7 +22,7 @@ class ReaderLifecycleTests(unittest.TestCase):
 
     def test_catalog_generation_is_content_addressed_and_old_generation_waits_for_acks(self):
         sidecar = {"v": 1, "f": {"book": {
-            "p": "objects/a/page-manifest.json", "b": reader_lifecycle.PDF_PAGES_BUCKET,
+            "p": "objects/a/page-manifest.json", "b": reader_lifecycle.READER_ASSETS_BUCKET,
         }}}
         first, first_id = reader_lifecycle.catalog_generation(sidecar, now="2026-10-09T00:00:00+00:00")
         same, same_id = reader_lifecycle.catalog_generation(sidecar, first,
@@ -30,7 +30,7 @@ class ReaderLifecycleTests(unittest.TestCase):
         self.assertEqual(first_id, same_id)
         self.assertEqual(first, same)
         newer = {"v": 1, "f": {"book": {
-            "p": "objects/b/page-manifest.json", "b": reader_lifecycle.PDF_PAGES_BUCKET,
+            "p": "objects/b/page-manifest.json", "b": reader_lifecycle.READER_ASSETS_BUCKET,
         }}}
         second, second_id = reader_lifecycle.catalog_generation(newer, first,
                                                                  now="2026-10-10T00:00:00+00:00")
@@ -45,7 +45,7 @@ class ReaderLifecycleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reader_lifecycle.processing_record([{"root": "objects/a"}], "upload", {})
         record = reader_lifecycle.processing_record([{
-            "bucket": reader_lifecycle.PDF_PAGES_BUCKET, "root": "objects/a"}], "upload", {})
+            "bucket": reader_lifecycle.READER_ASSETS_BUCKET, "root": "objects/a"}], "upload", {})
         refreshed = reader_lifecycle.heartbeat_processing(record, "2026-10-09T00:01:00+00:00")
         self.assertEqual(refreshed["heartbeat_at"], "2026-10-09T00:01:00+00:00")
         released = reader_lifecycle.release_processing(record, "generation", "2026-10-09T00:00:00+00:00")
@@ -54,7 +54,7 @@ class ReaderLifecycleTests(unittest.TestCase):
 
     def test_conversion_processing_roots_cover_derived_and_chapter_bundles(self):
         self.assertTrue(reader_lifecycle.valid_processing_root(
-            reader_lifecycle.PDF_PAGES_BUCKET, "derived/weekly-djvu/abc"))
+            reader_lifecycle.READER_ASSETS_BUCKET, "derived/weekly-djvu/abc"))
         self.assertTrue(reader_lifecycle.valid_processing_root(
             reader_lifecycle.READER_ASSETS_BUCKET, "chapters/ebook/epub/abc/def"))
         record = reader_lifecycle.processing_record([{
@@ -65,7 +65,7 @@ class ReaderLifecycleTests(unittest.TestCase):
 
     def test_reading_png_is_a_processing_handoff_but_not_a_foreign_root(self):
         root = 'objects/aa/' + 'a' * 64 + '/' + 'b' * 16
-        record = reader_lifecycle.processing_record([{'bucket': reader_lifecycle.PDF_PAGES_BUCKET,
+        record = reader_lifecycle.processing_record([{'bucket': reader_lifecycle.READER_ASSETS_BUCKET,
             'root': root}], 'djvu-reading-upload', {})
         reader_lifecycle.validate_processing_handoff(record, {'pages': [{'r': root + '/pages/page-000001.png'}]})
         with self.assertRaisesRegex(ValueError, 'does not belong'):

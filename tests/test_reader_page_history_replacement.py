@@ -394,7 +394,7 @@ class HistoryReplacementTests(unittest.TestCase):
                 base = copy.deepcopy(self.base)
                 fields = {}
                 if mode == 'wrong-bucket':
-                    base['f'][KEY]['b'] = audit.ASSETS
+                    base['f'][KEY]['b'] = 'melsm/pdf-archive-v2'
                 elif mode == 'unknown-path':
                     base['f'][KEY]['unknown'] = OLD
                 elif mode == 'manifest':

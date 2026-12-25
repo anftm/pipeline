@@ -46,7 +46,7 @@ class StorageContractTests(unittest.TestCase):
     def test_incomplete_or_three_bucket_graph_cannot_authorize_collection(self):
         store = Store()
         path = 'objects/orphan/document.pdf'
-        store.put(graph.PDF_PAGES_BUCKET, path, b'not evidence for deletion')
+        store.put(graph.READER_ASSETS_BUCKET, path, b'not evidence for deletion')
         reference = graph.ReferenceGraph(store)
         report = reference.build()
         self.assertTrue(report['graph_complete'], report['blockers'])
@@ -60,4 +60,4 @@ class StorageContractTests(unittest.TestCase):
             collector.collect(store, fence, reference, report, {}, apply=True, reader_only=True)
         store.delete.assert_not_called()
         fence.check.assert_not_called()
-        self.assertIn(path, store.objects[graph.PDF_PAGES_BUCKET])
+        self.assertIn(path, store.objects[graph.READER_ASSETS_BUCKET])

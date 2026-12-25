@@ -11,7 +11,7 @@ class CollectionDomainTests(unittest.TestCase):
                 with self.subTest(bucket=bucket), self.assertRaises(ValueError):
                     store.delete(bucket, ['objects/example'])
             delete.assert_not_called()
-            for bucket in ['vomebook/reader-assets-v2', 'vomebook/pdf-pages-v2']:
+            for bucket in ['vomebook/reader-assets-v2', 'vomebook/reader-assets-v2']:
                 store.delete(bucket, ['objects/example'])
             self.assertEqual(delete.call_count, 2)
 

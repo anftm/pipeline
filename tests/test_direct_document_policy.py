@@ -22,7 +22,7 @@ class DirectDocumentPolicyTests(unittest.TestCase):
                 with self.subTest(kind=kind):
                     source = hashlib.sha256(raw).hexdigest()
                     path = f"objects/{source[:2]}/{source}/{'a'*16}/document.{kind}"
-                    ref = {'bucket': shared.PDF_PAGES_BUCKET, 'path': path, 'sha256': source,
+                    ref = {'bucket': shared.READER_ASSETS_BUCKET, 'path': path, 'sha256': source,
                            'bytes': len(raw), 'role': 'runtime'}
                     spec = {'source_key': 'repo\0book.'+kind, 'source_sha256': source,
                             'primary': ref, 'previews': [{'must_not': 'read'}],
@@ -56,7 +56,7 @@ class DirectDocumentPolicyTests(unittest.TestCase):
         self.assertNotIn('book', index['f'])
         self.assertEqual(index['f']['image']['p'], 'images/scan.png')
         files = {'image': {'s': 2, 'm': 'i', 'p': 'image-page-manifest.json'}}
-        build_reader_assets_v2_sidecar.add_pdf_streams(files, {'files': {'book': old}}, shared.PDF_PAGES_BUCKET)
+        build_reader_assets_v2_sidecar.add_pdf_streams(files, {'files': {'book': old}}, shared.READER_ASSETS_BUCKET)
         self.assertEqual(set(files), {'image'})
 
     def test_no_document_page_producer_entrypoint_remains(self):

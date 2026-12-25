@@ -20,7 +20,7 @@ from huggingface_hub.utils._hf_uris import parse_hf_uri
 
 PAGE_SOURCE_EXTENSIONS = {"pdf", "djvu", "caj", "kdh"}
 DEFAULT_ASSETS_REPO = "vomebook/Reader-Assets"
-DEFAULT_BUCKET = "vomebook/pdf-pages-v2"
+DEFAULT_BUCKET = "vomebook/reader-assets-v2"
 DEFAULT_GENERATION = "migration-20261007"
 
 

@@ -15,7 +15,8 @@ from scripts import reader_gc_graph as gc
 from scripts import reader_bucket
 
 
-ASSETS, PDF = gc.READER_BUCKETS
+(ASSETS,) = gc.READER_BUCKETS
+PDF = ASSETS
 INPUT = gc.PDF_OCR_INPUT_BUCKET
 CCRD = gc.ccrd_lifecycle.BUCKET
 SIDECAR = "reader-index/reader_assets.json.gz"
@@ -65,9 +66,9 @@ class ReaderGcGraphTests(unittest.TestCase):
         self.assertFalse(graph.validate(graph.load((CCRD, path)), CCRD, path))
 
     def test_reader_ownership_does_not_reduce_reference_closure(self):
-        self.assertEqual(gc.READER_BUCKETS, ('vomebook/reader-assets-v2', 'vomebook/pdf-pages-v2'))
+        self.assertEqual(gc.READER_BUCKETS, ('vomebook/reader-assets-v2',))
         self.assertEqual(gc.EXTERNAL_REFERENCE_BUCKETS, ('melsm/pdf-archive-v2', 'vomebook/ccrd-index'))
-        self.assertEqual(gc.BUCKETS, (ASSETS, PDF, INPUT, CCRD))
+        self.assertEqual(gc.BUCKETS, (ASSETS, INPUT, CCRD))
 
     def test_derived_pdf_redirect_catalog_pins_both_old_and_new_paths(self):
         old = 'derived/legacy/' + 'b' * 32 + '/document.pdf'
@@ -219,18 +220,18 @@ class ReaderGcGraphTests(unittest.TestCase):
         store=MemoryStore();graph=gc.ReferenceGraph(store)
         root='objects/aa/source/version'
         for bucket in gc.BUCKETS:
-            graph.set_inventory(bucket,{root+'/child'} if bucket in (ASSETS,PDF) else set())
+            graph.set_inventory(bucket,{root+'/child'} if bucket in (ASSETS,INPUT) else set())
         graph.path(root,ASSETS,'reader-index/test.json',False,'root')
         self.assertIn(root,graph.ambiguous)
         self.assertIn((ASSETS,root),graph.references)
-        self.assertIn((PDF,root),graph.references)
+        self.assertIn((INPUT,root),graph.references)
 
     def test_unqualified_tree_prefix_does_not_match_a_sibling_name(self):
         store=MemoryStore();graph=gc.ReferenceGraph(store)
         for bucket in gc.BUCKETS:
-            graph.set_inventory(bucket,{'objects/aa/source/version-sibling/child'} if bucket==PDF else set())
+            graph.set_inventory(bucket,{'objects/aa/source/version-sibling/child'} if bucket==INPUT else set())
         graph.path('objects/aa/source/version',ASSETS,'reader-index/test.json',False,'root')
-        self.assertNotIn((PDF,'objects/aa/source/version'),graph.references)
+        self.assertNotIn((INPUT,'objects/aa/source/version'),graph.references)
 
     def test_sorted_tree_lookup_matches_linear_reference_for_all_bucket_cases(self):
         import random
@@ -964,7 +965,7 @@ class ReaderGcGraphTests(unittest.TestCase):
         path = "objects/shared/document.pdf"
         store.put(ASSETS, "reader-index/manifest.json", {"files": {"book": {"path": path}}})
         store.put(ASSETS, path, b"pdf1")
-        store.put(PDF, path, b"pdf2")
+        store.put(INPUT, path, b"pdf2")
         report = gc.ReferenceGraph(store).build()
         self.assertEqual(report["ambiguous_paths"], [path])
         self.assertTrue(all(not data["candidates"] for data in report["buckets"].values()))
@@ -983,13 +984,13 @@ class ReaderGcGraphTests(unittest.TestCase):
             "generations": {"generation": {"generation": "generation", "status": "current", "references": []}},
         })
         report = gc.ReferenceGraph(store).build()
-        self.assertEqual(report["buckets"][PDF]["candidates"], [path])
+        self.assertIn(path, report["buckets"][PDF]["candidates"])
         store.put(ASSETS, "reader-index/processing/uploaded.json", {
             "kind": "reader-processing-roots", "status": "uploaded", "resources": [
                 {"bucket": PDF, "root": root}],
         })
         report = gc.ReferenceGraph(store).build()
-        self.assertEqual(report["buckets"][PDF]["candidates"], [])
+        self.assertNotIn(path, report["buckets"][PDF]["candidates"])
 
     def test_canonical_processing_reference_keeps_released_metadata_only(self):
         for index_bucket in (ASSETS, PDF):

@@ -9,7 +9,8 @@ from scripts.reader_gc_stream import graph_json
 from tests.test_reader_gc_graph import MemoryStore
 
 
-ASSETS, PDF = graph.READER_BUCKETS
+(ASSETS,) = graph.READER_BUCKETS
+PDF = ASSETS
 INPUT = graph.PDF_OCR_INPUT_BUCKET
 CCRD = lifecycle.BUCKET
 

@@ -31,7 +31,7 @@ class ValidationContracts(unittest.TestCase):
     def test_ready_entry_first_refusal(self):
         item = {'status': 'ready', 'path': 'staging/../document.pdf',
                 'chapter_manifest': OBJ + '/wrong.json', 'fallback_path': '../bad',
-                'chapter_bucket': P, 'reader_mode': 'nope', 'bytes': 0, 'sha256': 'wrong'}
+                'chapter_bucket': 'foreign/chapter-bucket', 'reader_mode': 'nope', 'bytes': 0, 'sha256': 'wrong'}
         manifest = {'version': 1, 'files': {'book': item}}
         for expected, field, valid in (
                 ('invalid reader staging path', 'path', OBJ + '/document.pdf'),

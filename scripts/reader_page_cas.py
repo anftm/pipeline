@@ -16,7 +16,7 @@ except ImportError:
 
 
 ROOTS = {
-    (shared.PDF_PAGES_BUCKET, 'reader-index/derived_pdf_manifest.json'),
+    (shared.READER_ASSETS_BUCKET, 'reader-index/derived_pdf_manifest.json'),
     (shared.READER_ASSETS_BUCKET, 'reader-index/reader_assets.json.gz'),
     (shared.READER_ASSETS_BUCKET, 'reader-index/reader_catalog.json'),
     (shared.READER_ASSETS_BUCKET, 'reader-index/v3/current.json'),

@@ -462,7 +462,7 @@ class ReaderGcCollectTests(unittest.TestCase):
         store.put(PDF, 'objects/old/content', b'old')
         scanned = graph.ReferenceGraph(store).build()
         self.assertTrue(scanned['graph_complete'], scanned['blockers'])
-        self.assertEqual(scanned['buckets'][PDF]['candidates'], ['objects/old/content'])
+        self.assertIn('objects/old/content', scanned['buckets'][PDF]['candidates'])
         sidecar = {'v': 1, 'f': {}}
         current_catalog, _ = reader_lifecycle.catalog_generation(sidecar)
         current_catalog['retired_generations'] = trimmed['retired_generations']
@@ -771,9 +771,10 @@ class ReaderGcCollectTests(unittest.TestCase):
                         result = collector.collect(store, Mock(), reference, report, {},
                             apply=apply, reader_only=reader_only, workers=2, batch_size=1)
                     self.assertEqual({t['bucket'] for t in result['targets']}, set(graph.READER_BUCKETS))
-                    self.assertEqual(result['planned_objects'], 2)
+                    self.assertEqual(result['planned_objects'], len(graph.READER_BUCKETS))
                     self.assertEqual(result['excluded_other_bucket_candidates'], 2)
-                    self.assertEqual(result['confirmed_deleted_objects'], 2 if apply else 0)
+                    self.assertEqual(result['confirmed_deleted_objects'],
+                                     len(graph.READER_BUCKETS) if apply else 0)
                     self.assertEqual({c.args[0] for c in delete.call_args_list},
                                      set(graph.READER_BUCKETS) if apply else set())
                     for bucket, before in external_before.items():

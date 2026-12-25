@@ -22,7 +22,7 @@ except ImportError:
     from reader_bucket_store import HubBucketStore, retry_read
     from reader_producer_scope import load_config
 
-ASSETS, PDF = lifecycle.READER_ASSETS_BUCKET, lifecycle.PDF_PAGES_BUCKET
+ASSETS, PDF = lifecycle.READER_ASSETS_BUCKET, lifecycle.READER_ASSETS_BUCKET
 SIDECAR = "reader-index/reader_assets.json.gz"
 IMAGE_MANIFEST = re.compile(r"pages/image/(jpg|jpeg|png|bmp|webp|tif|tiff)/([0-9a-f]{64})/page-manifest\.json")
 

@@ -33,7 +33,7 @@ class CajOptimizationPublicationTests(unittest.TestCase):
         self.path = "俄苏史/俄国内战与革命/论文.caj"
         self.key = "VoiceOfML/SovMaterials\0" + self.path
         old_path = "objects/" + "a" * 2 + "/" + "a" * 64 + "/" + "b" * 16 + "/document.pdf"
-        self.previous = publication.metadata(optimize.shared.PDF_PAGES_BUCKET, old_path, self.old_pdf)
+        self.previous = publication.metadata(optimize.shared.READER_ASSETS_BUCKET, old_path, self.old_pdf)
         self.spec = {"source_key": self.key, "source_revision": "b" * 40,
             "source_sha256": "c" * 64, "previous_pdf": self.previous,
             "optimized_sha256": optimize.digest(self.fixed_pdf), "optimized_bytes": len(self.fixed_pdf),
@@ -45,8 +45,8 @@ class CajOptimizationPublicationTests(unittest.TestCase):
             "manifest_path": old_path.rsplit("/", 1)[0] + "/derived-manifest.json"}
         derived = {"version": 1, "kind": "pdf-derived-source-index", "files": [self.entry]}
         sidecar = {"v": 1, "f": {self.key: optimize.mapping(old_path)}}
-        self.store.objects[(optimize.shared.PDF_PAGES_BUCKET, old_path)] = self.old_pdf
-        self.store.objects[(optimize.shared.PDF_PAGES_BUCKET, optimize.DERIVED)] = publication.encode(derived)
+        self.store.objects[(optimize.shared.READER_ASSETS_BUCKET, old_path)] = self.old_pdf
+        self.store.objects[(optimize.shared.READER_ASSETS_BUCKET, optimize.DERIVED)] = publication.encode(derived)
         self.store.objects[(publication.ASSETS, optimize.SIDECAR)] = gzip.compress(publication.encode(sidecar), mtime=0)
         publication.unify(self.store, apply=True)
         self.store.writes.clear()
@@ -73,7 +73,7 @@ class CajOptimizationPublicationTests(unittest.TestCase):
         projected = publication.pinned_base(self.store, catalog, {})
         self.assertEqual(projected["f"][self.key], optimize.mapping(result["books"][0]["pdf"]["path"]))
         self.assertIn((self.previous["bucket"], self.previous["path"]), self.store.objects)
-        derived = json.loads(self.store.read_bytes(optimize.shared.PDF_PAGES_BUCKET, optimize.DERIVED))
+        derived = json.loads(self.store.read_bytes(optimize.shared.READER_ASSETS_BUCKET, optimize.DERIVED))
         updated = next(entry for entry in derived["files"] if entry["key"] == self.key)
         self.assertEqual(updated["profile"], reader_assets.CONVERTIBLE_EXTENSIONS["caj"][0])
         self.assertEqual(updated["previous_pdf"]["path"], self.previous["path"])
@@ -94,7 +94,7 @@ class CajOptimizationPublicationTests(unittest.TestCase):
         catalog.pop("generation")
         catalog["parent_generation"] = pointer["generation"]
         source = "f" * 64
-        ref = publication.metadata(optimize.shared.PDF_PAGES_BUCKET,
+        ref = publication.metadata(optimize.shared.READER_ASSETS_BUCKET,
             "objects/ff/" + source + "/" + "a" * 16 + "/reading-manifest.json", b"manifest")
         catalog["files"][self.key] = {"resource": ref, "source_sha256": source, "reading_generation": "e" * 64}
         publication.commit_catalog(self.store, catalog, pointer, apply=True)

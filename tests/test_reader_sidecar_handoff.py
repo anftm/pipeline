@@ -14,7 +14,7 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
     def test_active_redirects_audit_before_any_sidecar_handoff(self):
         from scripts import publish_reader_v3 as publication, reader_page_refresh as refresh
         with tempfile.TemporaryDirectory() as directory:
-            args = Mock(apply=True, assets_bucket=sidecar.ASSETS_BUCKET, pdf_bucket='vomebook/pdf-pages-v2',
+            args = Mock(apply=True, assets_bucket=sidecar.ASSETS_BUCKET, pdf_bucket='vomebook/reader-assets-v2',
                         derived_manifest='derived', render_manifest='render', ocr_manifest='ocr',
                         output=Path(directory) / 'candidate.gz')
             with patch.object(sidecar, 'arguments', return_value=args), patch.dict(os.environ, {'HF_TOKEN': 'fixture'}), \
@@ -126,7 +126,7 @@ class ReaderSidecarHandoffTests(unittest.TestCase):
                 return {"files": []}
             return {"files": []}
         with patch.object(sidecar, "read_json", side_effect=read):
-            result = sidecar.build(None, "vomebook/reader-assets-v2", "vomebook/pdf-pages-v2", "derived", "render", "ocr")
+            result = sidecar.build(None, "vomebook/reader-assets-v2", "vomebook/reader-assets-v2", "derived", "render", "ocr")
         self.assertEqual(result["f"][entry["key"]]["m"], "a")
 
     def test_chm_sidecar_supports_new_chapter_only_and_retains_legacy_fallback(self):

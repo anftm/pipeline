@@ -70,7 +70,7 @@ def index_resource(ref):
 
 def validate_reading_ref(ref):
     v3.resource(ref)
-    if (ref["bucket"] != shared.PDF_PAGES_BUCKET or ref["role"] != "runtime"
+    if (ref["bucket"] != shared.READER_ASSETS_BUCKET or ref["role"] != "runtime"
             or not re.fullmatch(r"objects/[0-9a-f]{2}/[0-9a-f]{64}/[0-9a-f]{16}/reading-manifest\.json", ref["path"])):
         raise ValueError("candidate does not name a public reading manifest")
     return ref
@@ -110,7 +110,7 @@ def _validate_catalog_entry(key, entry):
     validate_reading_ref(entry["resource"])
     text.sha(entry["source_sha256"])
     text.sha(entry["reading_generation"])
-    if (entry["resource"]["bucket"] != shared.PDF_PAGES_BUCKET
+    if (entry["resource"]["bucket"] != shared.READER_ASSETS_BUCKET
             or not entry["resource"]["path"].startswith(
                 f"objects/{entry['source_sha256'][:2]}/{entry['source_sha256']}/")
             or not entry["resource"]["path"].endswith("/reading-manifest.json")):
@@ -249,11 +249,11 @@ def read_dataset_primary(ref):
 
 def _public_candidate_path(ref):
     bucket, path = ref["bucket"], ref["path"]
-    if bucket == shared.PDF_PAGES_BUCKET:
-        return PUBLIC_OBJECT.fullmatch(path) or re.fullmatch(
-            r"derived/[A-Za-z0-9._-]+/[a-z0-9]{32}/document\.pdf", path)
-    return bucket == shared.READER_ASSETS_BUCKET and re.fullmatch(
-        r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/document\.pdf", path)
+    if bucket != shared.READER_ASSETS_BUCKET:
+        return False
+    return bool(PUBLIC_OBJECT.fullmatch(path) or re.fullmatch(
+        r"derived/[A-Za-z0-9._-]+/[a-z0-9]{32}/document\.pdf", path) or re.fullmatch(
+        r"documents/pdf/[a-z0-9_-]+/[0-9a-f]{64}/document\.pdf", path))
 
 
 def _check_candidate_bytes(ref, raw):
@@ -342,7 +342,7 @@ class CandidateReader:
         return raw
 
     def _read_bundle(self, ref, key):
-        if not self.bundle or ref["bucket"] != shared.PDF_PAGES_BUCKET:
+        if not self.bundle or ref["bucket"] != shared.READER_ASSETS_BUCKET:
             return None
         target = (self.bundle / ref["path"]).resolve()
         if not target.is_relative_to(self.bundle):
@@ -638,7 +638,7 @@ def observe_consumer(store, surface, client, *, absent_source=None):
     if catalog.get("base_sidecar"):
         _check_pinned_projection(store, catalog, sidecar)
     for key, entry in catalog["files"].items():
-        expected = {"s": 2, "m": "p", "p": entry["resource"]["path"], "b": shared.PDF_PAGES_BUCKET}
+        expected = {"s": 2, "m": "p", "p": entry["resource"]["path"], "b": shared.READER_ASSETS_BUCKET}
         if sidecar["f"].get(key) != expected:
             raise ValueError("deployed consumer resolves a different reading manifest")
     acknowledge(store, surface, receipt)
@@ -879,7 +879,7 @@ def project_sidecar(sidecar, catalog):
     result = copy.deepcopy(sidecar)
     for key, entry in catalog["files"].items():
         result["f"][key] = {"s": 2, "m": "p", "p": entry["resource"]["path"],
-                            "b": shared.PDF_PAGES_BUCKET}
+                            "b": shared.READER_ASSETS_BUCKET}
     raw = encode(catalog)
     result["v3"] = {"generation": catalog["generation"], "catalog_sha256": hashlib.sha256(raw).hexdigest(),
                     "files": len(catalog["files"])}

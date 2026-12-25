@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report pdf-pages-v2 candidates from an existing read-only full reference graph.
+"""Report legacy derived PDF candidates from an existing read-only reference graph.
 
 Incomplete graphs, missing cross-bucket inventory and unstable roots yield no
 candidates. This module does not delete, write state, or authorize deletion.
@@ -19,7 +19,7 @@ except ImportError:
     import shared
 
 
-BUCKET = shared.PDF_PAGES_BUCKET
+BUCKET = shared.READER_ASSETS_BUCKET
 
 
 def _graph_inventory(report):

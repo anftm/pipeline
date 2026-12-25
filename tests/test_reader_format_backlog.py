@@ -91,13 +91,14 @@ class MediaThresholdBacklogTests(unittest.TestCase):
         derived = {'version': 1, 'kind': 'pdf-derived-source-index', 'files': [{
             'key': key, 'repo': source['repo'], 'source_path': source['path'],
             'source_extension': 'caj', 'source_revision': OLD, 'source_sha256': SHA_A,
-            'bucket': subject.shared.PDF_PAGES_BUCKET,
+            'bucket': subject.READER_BUCKET,
             'new_path': 'objects/aa/' + SHA_A + '/doc/document.pdf'}]}
-        route_value = {'s': 2, 'm': 'p', 'b': subject.shared.PDF_PAGES_BUCKET,
+        route_value = {'s': 2, 'm': 'p', 'b': subject.READER_BUCKET,
                        'p': derived['files'][0]['new_path']}
         checked, checked_extensions = {}, set()
         with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
-                          derived if bucket == subject.shared.PDF_PAGES_BUCKET else {}):
+                          derived if (bucket == subject.READER_BUCKET
+                                      and path == subject.LEGACY_PDF_MANIFEST) else {}):
             subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
                                        checked, checked_extensions)
         self.assertIn('caj', checked_extensions)
@@ -111,7 +112,8 @@ class MediaThresholdBacklogTests(unittest.TestCase):
         bad = copy.deepcopy(derived)
         bad['files'][0]['new_path'] = '../escape.pdf'
         with patch.object(subject.matrix, 'read_json', side_effect=lambda fs, bucket, path:
-                          bad if bucket == subject.shared.PDF_PAGES_BUCKET else {}):
+                          bad if (bucket == subject.READER_BUCKET
+                                  and path == subject.LEGACY_PDF_MANIFEST) else {}):
             with self.assertRaisesRegex(ValueError, 'legacy derived PDF entry metadata'):
                 subject._inspect_documents(object(), Mock(), {key: source}, {key: route_value},
                                            {}, set())

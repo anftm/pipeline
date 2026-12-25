@@ -25,7 +25,8 @@ except ImportError:
 
 
 ASSETS_BUCKET = "vomebook/reader-assets-v2"
-PDF_BUCKET = "vomebook/pdf-pages-v2"
+# Legacy derived PDFs now live in the canonical Reader bucket.
+PDF_BUCKET = ASSETS_BUCKET
 SIDECAR_PATH = "reader-index/reader_assets.json.gz"
 EBOOK_EXTENSIONS = ("epub", "mobi", "azw3", "fb2", "chm")
 

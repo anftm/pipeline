@@ -6,9 +6,9 @@ import json
 import re
 
 try:
-    from .shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from .shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
 except ImportError:
-    from shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
 
 BUCKET = 'vomebook/ccrd-index'
 TOKENIZER = 'cjk-bigram-boundary-fts5-v6-snippet-anchors'
@@ -36,7 +36,7 @@ def safe_path(value: str) -> str:
     return value
 
 
-BUCKETS = (READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET, BUCKET)
+BUCKETS = (READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET, BUCKET)
 MANAGED_PREFIXES = ('text/objects/', 'text/exports/', 'text/snapshots/', 'text/packs/',
                     'indexes/ocr/', 'releases/ocr-', 'staging/ocr/')
 CONTROL_KINDS = {'ccrd-ocr-current', 'ccrd-ocr-intent', 'ccrd-ocr-consumer', 'ccrd-ocr-retention', 'ccrd-ocr-id-registry', 'ccrd-ocr-automation', 'ccrd-newspaper-rollout'}

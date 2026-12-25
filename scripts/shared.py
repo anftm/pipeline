@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TypeVar
 
 CHUNK_BYTES = 1024 * 1024
-PDF_PAGES_BUCKET = "vomebook/pdf-pages-v2"
 PDF_OCR_INPUT_BUCKET = "melsm/pdf-archive-v2"
 READER_ASSETS_BUCKET = "vomebook/reader-assets-v2"
 
@@ -188,7 +187,7 @@ def batch_bucket_files_with_retry(bucket: str, additions: list[tuple[str | Path 
 
 def pdf_pages_sidecar_entry(path: str, result: dict | None = None, current: dict | None = None) -> dict:
     """Compact search-sidecar entry for a published PDF page stream."""
-    entry = {"s": 2, "m": "p", "p": path, "b": PDF_PAGES_BUCKET}
+    entry = {"s": 2, "m": "p", "p": path, "b": READER_ASSETS_BUCKET}
     if (result or {}).get("source_format") == "djvu":
         # A native DjVu stream has no browser-renderable primary; never keep a
         # derived PDF companion from an earlier generation as the hybrid source.
@@ -200,7 +199,7 @@ def pdf_pages_sidecar_entry(path: str, result: dict | None = None, current: dict
             document, bucket = current["p"], current.get("b", "")
         else:
             document, bucket = current.get("pd", ""), current.get("pdb", "")
-    if document.endswith("/document.pdf") and bucket in {PDF_PAGES_BUCKET, READER_ASSETS_BUCKET}:
+    if document.endswith("/document.pdf") and bucket == READER_ASSETS_BUCKET:
         entry.update(pd=document, pdb=bucket)
     return entry
 
@@ -216,7 +215,7 @@ def apply_pdf_pages_sidecar_entry(entry: dict, path: str, result: dict) -> dict:
 
 def _preserved_document_route(entry: dict, result: dict) -> tuple[str, str]:
     document = result.get('reader_assets_path') or entry.get('pd')
-    bucket = result.get('reader_assets_bucket') or entry.get('pdb') or PDF_PAGES_BUCKET
+    bucket = result.get('reader_assets_bucket') or entry.get('pdb') or READER_ASSETS_BUCKET
     return document, bucket
 
 
@@ -227,13 +226,13 @@ def _apply_preserved_document(entry: dict, document: str, bucket: str) -> dict |
     entry.pop('pd', None)
     entry.pop('pdb', None)
     if entry.get("o"):
-        entry["ob"] = PDF_PAGES_BUCKET
+        entry["ob"] = READER_ASSETS_BUCKET
     return entry
 
 
 def _preserved_fallback_entry(entry: dict) -> dict:
     if entry.get("o"):
-        return {"s": 3, "m": "p", "o": entry["o"], "b": PDF_PAGES_BUCKET,
+        return {"s": 3, "m": "p", "o": entry["o"], "b": READER_ASSETS_BUCKET,
                 **({"om": entry["om"]} if entry.get("om") else {})}
     return {"s": 4}
 
@@ -273,11 +272,11 @@ def _mark_djvu_ready_route(entry: dict, result: dict) -> None:
 
 def _apply_ready_ocr_route(entry: dict) -> None:
     if entry.get("p") and str(entry["p"]).endswith("/page-manifest.json"):
-        entry["b"] = PDF_PAGES_BUCKET
+        entry["b"] = READER_ASSETS_BUCKET
     elif entry.get("p"):
-        entry["ob"] = PDF_PAGES_BUCKET
+        entry["ob"] = READER_ASSETS_BUCKET
     else:
-        entry.update({"s": 3, "m": "p", "b": PDF_PAGES_BUCKET})
+        entry.update({"s": 3, "m": "p", "b": READER_ASSETS_BUCKET})
 
 
 def merge_pdf_ocr_sidecar_entry(current: dict | None, result: dict) -> dict | None:

@@ -92,7 +92,7 @@ def seal_reader(members, review, pair):
     reading_path = f'objects/cc/{source}/0123456789abcdef/reading-manifest.json'
     catalog = {'version': 3, 'kind': 'reader-reading-catalog', 'parent_generation': None,
                'suppressed_sources': [SUPPRESSED], 'files': {PDF: {
-                   'resource': reader.metadata(reader.shared.PDF_PAGES_BUCKET, reading_path, b'fixture manifest'),
+                   'resource': reader.metadata(reader.shared.READER_ASSETS_BUCKET, reading_path, b'fixture manifest'),
                    'source_sha256': source, 'reading_generation': 'e' * 64,
                }}}
     book = f'chapters/ebook/chm/{source}/0123456789abcdef/chapter-manifest.json'

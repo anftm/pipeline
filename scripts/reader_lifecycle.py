@@ -10,10 +10,10 @@ import json
 import re
 import threading
 try:
-    from .shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from .shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
     from .shared import ordered_reads
 except ImportError:
-    from shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
     from shared import ordered_reads
 
 LIFECYCLE_VERSION = 1
@@ -27,10 +27,9 @@ TERMINAL_SUCCESS = {"done", "skipped"}
 def valid_processing_root(bucket, root):
     if not isinstance(root, str):
         return False
-    if bucket == PDF_PAGES_BUCKET:
-        return root.startswith(("objects/", "derived/"))
     if bucket == READER_ASSETS_BUCKET:
-        return root.startswith(("objects/", "pages/image/", "chapters/", "documents/", "media/", "native/"))
+        return root.startswith(("objects/", "derived/", "pages/image/", "chapters/",
+                                "documents/", "media/", "native/"))
     if bucket == PDF_OCR_INPUT_BUCKET:
         return root.startswith("objects/")
     return False
@@ -47,7 +46,7 @@ def empty_manifest() -> dict:
 def processing_record(resources: list[dict], operation: str, run: dict) -> dict:
     """Durable roots until the publisher explicitly hands off their ownership."""
     if not resources or any(not isinstance(item, dict)
-                            or item.get("bucket") not in {READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET}
+                            or item.get("bucket") not in {READER_ASSETS_BUCKET, READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET}
                             or not isinstance(item.get("root"), str)
                             or not valid_processing_root(item["bucket"], item["root"])
                             or any(part in {"", ".", ".."} for part in item["root"].split("/"))
@@ -292,7 +291,7 @@ def sidecar_references(sidecar: dict) -> list[dict]:
             path = entry.get(field)
             if isinstance(path, str):
                 bucket = entry.get(bucket_field) or page_bucket
-                if bucket not in {READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET}:
+                if bucket not in {READER_ASSETS_BUCKET, READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET}:
                     raise ValueError(f"sidecar resource lacks current-bucket identity: {field}")
                 references.append({"bucket": bucket, "path": path})
     return references

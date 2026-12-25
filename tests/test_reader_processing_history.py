@@ -8,7 +8,8 @@ from scripts import reader_processing_history as history, reader_gc_graph as gra
 from scripts import reader_gc_collect as collector, reader_lifecycle as lifecycle
 from tests.test_reader_gc_collect import Store
 
-ASSETS, PDF = graph.READER_BUCKETS
+(ASSETS,) = graph.READER_BUCKETS
+PDF = ASSETS
 INPUT = graph.PDF_OCR_INPUT_BUCKET
 
 

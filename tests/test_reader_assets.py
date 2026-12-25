@@ -3346,7 +3346,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(build_reader_assets_index.build_index(manifest, ocr_manifest=ocr)["f"]["scan"], {
             "s": 2, "m": "p", "p": "objects/aa/source/document.pdf",
             "o": ocr["files"]["scan"]["ocr_manifest"], "om": "scan",
-             "ob": "vomebook/pdf-pages-v2",
+             "ob": "vomebook/reader-assets-v2",
         })
 
     def test_sidecar_excludes_legacy_streams_and_linearized_pdfs(self):

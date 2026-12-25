@@ -266,7 +266,7 @@ class RouteControlTests(unittest.TestCase):
         pointer, catalog = publication.current(self.store)
         other_key = 'VoiceOfML/Test\0other.pdf'
         source = 'f' * 64
-        ref = publication.metadata('vomebook/pdf-pages-v2',
+        ref = publication.metadata('vomebook/reader-assets-v2',
             f"objects/ff/{source}/{'c' * 16}/reading-manifest.json", b'manifest')
         next_catalog = {**catalog, 'parent_generation': pointer['generation'],
                         'files': {other_key: {'source_sha256': source, 'reading_generation': 'd' * 64,

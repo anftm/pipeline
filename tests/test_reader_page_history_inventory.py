@@ -181,7 +181,7 @@ class HistoryInventoryTests(unittest.TestCase):
         self.assertEqual(result['histories'][0]['classification'], 'blocked')
 
     def test_unknown_ref_and_wrong_bucket_are_blockers(self):
-        bad = {'bucket': audit.BUCKET, 'path': OLD, 'sha256': 'a' * 64, 'bytes': 12}
+        bad = {'bucket': 'melsm/pdf-archive-v2', 'path': OLD, 'sha256': 'a' * 64, 'bytes': 12}
         self.retirement(resources=[bad])
         result = self.scan()
         blocker = next(b for b in result['blockers'] if b['code'] == 'unsupported_reference')
@@ -223,7 +223,7 @@ class HistoryInventoryTests(unittest.TestCase):
         self.assertEqual(result['blockers'], [])
         self.assertEqual(result['histories'][0]['classification'], 'needs_rewrite')
         base = copy.deepcopy(self.base)
-        base['f'][KEY]['b'] = audit.ASSETS
+        base['f'][KEY]['b'] = 'melsm/pdf-archive-v2'
         self.history(base=base)
         result = self.scan()
         self.assertTrue(any(b['code'] == 'unsupported_selected_reference' and b['path'] == OLD
@@ -440,7 +440,7 @@ class HistoryInventoryTests(unittest.TestCase):
     def test_exact_selected_paths_and_blocker_order(self):
         root = OLD.rsplit('/', 1)[0]
         old_key = OLD.replace('/', '~1')
-        base = {'v': 1, 'f': {'目录/书~页': {'b': audit.ASSETS, 'p': OLD, 'pd': OLD, 'pdb': audit.BUCKET}},
+        base = {'v': 1, 'f': {'目录/书~页': {'b': 'melsm/pdf-archive-v2', 'p': OLD, 'pd': OLD, 'pdb': audit.BUCKET}},
                 'metadata': {OLD: [root, root + '-sibling/document.pdf']}}
         catalog, ref = self.history(base=base, derived_pdf_redirects={OLD: SECOND}, metadata=OLD)
         result = self.scan()
@@ -470,7 +470,7 @@ class HistoryInventoryTests(unittest.TestCase):
 
     def test_legacy_rejections_preserve_full_valid_entry_and_order(self):
         refs = [None, {'bucket': None, 'path': OLD}, {'bucket': audit.BUCKET},
-                {'bucket': audit.ASSETS, 'path': OLD}, {'bucket': audit.BUCKET, 'path': OLD, 'extra': [OLD]}]
+                {'bucket': 'melsm/pdf-archive-v2', 'path': OLD}, {'bucket': audit.BUCKET, 'path': OLD, 'extra': [OLD]}]
         entry = {'status': 'superseded', 'references': refs, 'checksum': 'c' * 64}
         self.put(migration.CATALOG, {'version': 1, 'kind': 'reader-catalog', 'metadata': OLD,
             'generations': {'2/keep~': entry, '1': {'references': {}}, '0': []}})

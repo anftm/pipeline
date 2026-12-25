@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only inventory and exact legacy-PDF migration plan for pdf-pages-v2.
+"""Read-only inventory and exact legacy-PDF migration plan for the canonical Reader bucket.
 
 No output from this command is deletion authority. In particular, inventories
 are not atomic and runtime references may exist outside this bucket.
@@ -29,7 +29,7 @@ except ImportError:
     from reader_bucket_store import HubBucketStore
 
 
-BUCKET = shared.PDF_PAGES_BUCKET
+BUCKET = shared.READER_ASSETS_BUCKET
 ASSETS = shared.READER_ASSETS_BUCKET
 INDEX = 'reader-index/derived_pdf_manifest.json'
 SIDECAR = 'reader-index/reader_assets.json.gz'

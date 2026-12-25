@@ -21,13 +21,13 @@ from pathlib import Path
 
 try:
     from .reader_bucket_store import HubBucketStore, S3BucketStore
-    from .shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from .shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
     from . import reader_lifecycle, ccrd_lifecycle, ccrd_bootstrap_retention, ccrd_raw_staging_pin
     from .reader_gc_stream import catalog_json
     from .reader_image_avif import avif_pages
 except ImportError:
     from reader_bucket_store import HubBucketStore, S3BucketStore
-    from shared import READER_ASSETS_BUCKET, PDF_PAGES_BUCKET, PDF_OCR_INPUT_BUCKET
+    from shared import READER_ASSETS_BUCKET, PDF_OCR_INPUT_BUCKET
     import reader_lifecycle
     import ccrd_lifecycle
     import ccrd_bootstrap_retention
@@ -38,7 +38,7 @@ except ImportError:
 
 # Ownership and reference observation are different scopes. Legacy archive and
 # CCRD may retain Reader objects, but Reader GC never owns their deletion.
-READER_BUCKETS = (READER_ASSETS_BUCKET, PDF_PAGES_BUCKET)
+READER_BUCKETS = (READER_ASSETS_BUCKET,)
 EXTERNAL_REFERENCE_BUCKETS = (PDF_OCR_INPUT_BUCKET, ccrd_lifecycle.BUCKET)
 BUCKETS = (*READER_BUCKETS, *EXTERNAL_REFERENCE_BUCKETS)
 CATALOG_REF = (READER_ASSETS_BUCKET, "reader-index/reader_catalog.json")
@@ -592,7 +592,7 @@ class ReferenceGraph:
             if "/ocr-input/" in value:
                 bucket = PDF_OCR_INPUT_BUCKET
             elif value.lower().endswith(".jxl"):
-                bucket = PDF_PAGES_BUCKET
+                bucket = READER_ASSETS_BUCKET
             matches = [bucket]
         for candidate in matches:
             self.mark(candidate, value, tree=tree)
@@ -671,8 +671,8 @@ class ReferenceGraph:
             self.blockers.add(f'invalid derived PDF redirects: {bucket}:{origin}')
             return False
         for old, new in mappings.items():
-            self.path(old, PDF_PAGES_BUCKET, origin, True, 'path')
-            self.path(new, PDF_PAGES_BUCKET, origin, True, 'path')
+            self.path(old, READER_ASSETS_BUCKET, origin, True, 'path')
+            self.path(new, READER_ASSETS_BUCKET, origin, True, 'path')
         return True
 
     def _project_automation(self, value, bucket, explicit):
@@ -762,10 +762,10 @@ class ReferenceGraph:
             if key == 'i':
                 return PDF_OCR_INPUT_BUCKET
             if key == 'j':
-                if (item not in self.files.get(PDF_PAGES_BUCKET, set())
+                if (item not in self.files.get(READER_ASSETS_BUCKET, set())
                         and item in self.files.get(PDF_OCR_INPUT_BUCKET, set())):
                     return PDF_OCR_INPUT_BUCKET
-                return PDF_PAGES_BUCKET
+                return READER_ASSETS_BUCKET
         return target
 
     def _project_fields(self, value, bucket, origin, explicit):

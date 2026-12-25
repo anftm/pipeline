@@ -15,7 +15,7 @@ except ImportError:
 FIELD = 'derived_pdf_redirects'
 OLD = re.compile(r'derived/[A-Za-z0-9._-]+/[a-f0-9]{32}/document\.pdf\Z')
 NEW = re.compile(r'objects/([a-f0-9]{2})/([a-f0-9]{64})/([a-f0-9]{16})/document\.pdf\Z')
-BUCKET = shared.PDF_PAGES_BUCKET
+BUCKET = shared.READER_ASSETS_BUCKET
 PATH_FIELDS = (('p', 'b'), ('pd', 'pdb'), ('o', 'ob'), ('c', 'cb'), ('f', 'fb'))
 
 

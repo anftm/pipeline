@@ -33,7 +33,7 @@ RETENTION_DAYS = 1
 MAX_DETACH_INDEXES = 128
 MAX_RETIRE_RECORDS = 512
 PROCESSING_RECORD = re.compile(r"reader-index/processing/[a-z0-9][a-z0-9_-]*\.json\Z")
-BUCKETS = {lifecycle.READER_ASSETS_BUCKET, lifecycle.PDF_PAGES_BUCKET, lifecycle.PDF_OCR_INPUT_BUCKET}
+BUCKETS = {lifecycle.READER_ASSETS_BUCKET, lifecycle.READER_ASSETS_BUCKET, lifecycle.PDF_OCR_INPUT_BUCKET}
 CONTROL_ROOTS = (
     CATALOG,
     "reader-index/reader_lifecycle.json",
