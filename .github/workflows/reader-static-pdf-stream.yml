@@ -33,7 +33,7 @@ on:
         type: choice
         options: [all, ppt, pptx, pps, wps, ps, caj, kdh, nh]
       limit:
-        description: Maximum sources per extension; manual apply requires 1-10, automatic batch allows 1-50, plan allows 0 for all
+        description: Maximum sources per extension; manual apply requires 1-10, automatic batch allows 1-500, plan allows 0 for all
         required: true
         default: "1"
         type: string
@@ -147,9 +147,9 @@ jobs:
             echo 'failed_only requires retry_failures=true' >&2; exit 1
           fi
           bulk_ok=false
-          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 500 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
           if [[ "$APPLY" == 'true' && ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
-            echo 'apply requires 1-10 sources per extension (automatic batch allows 1-50)' >&2; exit 1
+            echo 'apply requires 1-10 sources per extension (automatic batch allows 1-500)' >&2; exit 1
           fi
           args=(--kind static-pdf --extension "$EXTENSION" --output output/static-pdf-matrix.json
                 --report output/static-pdf-report.json)
@@ -224,9 +224,9 @@ jobs:
             echo 'failed_only requires retry_failures=true' >&2; exit 1
           fi
           bulk_ok=false
-          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 50 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
+          if [[ "$LIMIT" =~ ^[1-9][0-9]{0,2}$ && "$LIMIT" -le 500 && -n "${AUTOMATION_ID:-}" && "${DEFER_UNIFY:-false}" == 'true' ]]; then bulk_ok=true; fi
           if [[ ! "$LIMIT" =~ ^([1-9]|10)$ && "$bulk_ok" != true ]]; then
-            echo 'apply requires 1-10 sources per extension (automatic batch allows 1-50)' >&2; exit 1
+            echo 'apply requires 1-10 sources per extension (automatic batch allows 1-500)' >&2; exit 1
           fi
           args=(--extension "$EXTENSION" --limit "$LIMIT" --apply --strict)
           if [[ "$RETRY_FAILURES" == "true" ]]; then args+=(--retry-failures); fi

@@ -40,6 +40,7 @@ try:
     from . import reader_lifecycle
     from .reader_assets import (
         bucket_conversion_contract, decode_search_payload, relative_path, source_password, source_url,
+        unsupported_ebook_failure,
     )
     from .shared import batch_bucket_files_with_retry
     from .reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -58,6 +59,7 @@ except ImportError:
     import reader_lifecycle
     from reader_assets import (
         bucket_conversion_contract, decode_search_payload, relative_path, source_password, source_url,
+        unsupported_ebook_failure,
     )
     from shared import batch_bucket_files_with_retry
     from reader_stream_index import (matching_relocation, matching_retired_keys,
@@ -282,6 +284,8 @@ def chapter_profile(extension: str, profile_upgrade: bool = False) -> str:
         if target is None:
             raise ValueError('unsupported ebook profile upgrade: ' + extension)
         return target
+    if extension == 'epub':
+        return V10_EPUB_PROFILE
     return EPUB_PROFILE
 
 
@@ -768,11 +772,11 @@ def build_one(item: dict, work: Path, token: str | None, bucket: str, *,
         if profile_upgrade:
             raise ProfileValidationError(str(error)) from error
         raise
-    if extension == 'chm' or profile != chapter_profile(extension):
+    if extension == 'chm' or extension == 'epub' or profile != chapter_profile(extension):
         # Bind the conversion profile to the immutable chapter manifest, even
         # if all rendered chapter bytes happen to be unchanged.
         manifest = _bind_conversion_profile(bundle, manifest, profile)
-    if profile_upgrade:
+    if profile_upgrade or (extension == 'epub' and profile == V10_EPUB_PROFILE):
         try:
             _validate_profile_bundle(bundle, manifest, profile)
         except ProfileValidationError:
@@ -930,6 +934,8 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                     digest = profile_keys.get(failure['key'], item.get('source_sha256'))
                     if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest):
                         failure['source_sha256'] = digest
+                if unsupported_ebook_failure(failure):
+                    failure['failure_kind'] = 'unsupported-source'
                 return item, None, None, failure
 
         for start in range(0, len(selected), 10):
@@ -940,8 +946,11 @@ def _publish_selected(args, selected, previous, extension, expected_profile, pro
                     if failure:
                         failures.append(failure)
                         failed += 1
-                        if not (getattr(args, 'profile_upgrade', False)
-                                and failure['error'].startswith('ProfileValidationError:')):
+                        if (failure.get('failure_kind') == 'unsupported-source'
+                                or (getattr(args, 'profile_upgrade', False)
+                                    and failure['error'].startswith('ProfileValidationError:'))):
+                            pass
+                        else:
                             hard_failed += 1
                         print(f"failed: {item['repo']}/{item['path']}: {failure['error']}", flush=True)
                     else:
@@ -1023,11 +1032,11 @@ def main() -> int:
             raise ValueError('guarded CHM apply selected no work; refusing follow-up publication')
         print("no pending chapter sources")
         return 0
-    failed, hard_failed = _publish_selected(args, selected, previous, extension, expected_profile,
-                                             profile_keys, token, f"{root_prefix}/{index_name}",
-                                             lookup=lookup, retired_keys=retired_keys,
-                                             relocations=relocations)
-    return 1 if args.strict and (hard_failed if profile_upgrade and args.apply else failed) else 0
+    failed, hard_failed = _publish_selected(
+        args, selected, previous, extension, expected_profile,
+        profile_keys, token, f"{root_prefix}/{index_name}",
+        lookup=lookup, retired_keys=retired_keys, relocations=relocations)
+    return 1 if args.strict and hard_failed else 0
 
 
 if __name__ == "__main__":

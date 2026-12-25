@@ -179,6 +179,27 @@ class ReaderFormatBacklogTests(unittest.TestCase):
             self.assertEqual(rows[failed['key']]['state'], 'unsupported_source')
             self.assertFalse(rows[failed['key']]['recorded_failure'])
 
+    def test_unsupported_ebook_container_failure_is_terminal_and_not_backlog(self):
+        key = 'repo\0book.epub'
+        source = {'key': key, 'repo': 'repo', 'path': 'book.epub', 'extension': 'epub',
+                  'revision': NEW, 'bytes': 123}
+        failure = {'key': key, 'source_revision': NEW, 'source_extension': 'epub',
+                   'error': "KeyError: 'META-INF/container.xml'"}
+        index = {'version': 1, 'kind': 'ebook-chapter-stream-index', 'files': [], 'failures': [failure]}
+        rows = subject.classify_indexed({key: source}, {}, index, [], Metadata({}),
+            extensions={'epub'}, kind=index['kind'], route_modes={'e'})
+        self.assertEqual(rows[key]['state'], 'unsupported_source')
+        self.assertTrue(rows[key]['unsupported_source'])
+        self.assertFalse(rows[key]['recorded_failure'])
+        self.assertFalse(subject.reader_assets.unsupported_ebook_failure(
+            {**failure, 'error': 'ValueError: unexpected converter bug'}))
+        report = next(r for r in subject.summarize({key: source}, {}, rows, threshold=1,
+                                                   checked_extensions={'epub'})
+                      if r['extension'] == 'epub')
+        self.assertEqual((report['unsupported_source'], report['recorded_failure_current'],
+                          report['definite_backlog'], report['not_mapped']), (1, 0, 0, 0))
+        self.assertTrue(report['all_source_identities_checked'])
+
     def test_missing_route_with_canonical_source_is_an_inconsistency_not_first_conversion(self):
         source = item('book', 'chm')
         key = source['key']

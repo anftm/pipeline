@@ -308,6 +308,8 @@ def _failure_current(item, entry, failure_rows, *, kind, include_ebook_profile_u
             continue
         if item['extension'] in {'caj', 'kdh', 'nh'} and reader_assets.unsupported_caj_failure(failure):
             continue
+        if reader_assets.unsupported_ebook_failure(failure):
+            continue
         if kind == WEB_INDEX_KIND and item['extension'] in FAMILIES['web'][0] and _web_profile_failure(failure):
             continue
         if (ebook_target and failure.get('profile') == ebook_target
@@ -322,9 +324,10 @@ def _failure_current(item, entry, failure_rows, *, kind, include_ebook_profile_u
 def _classify_route(item, route, entry, failure_rows, route_modes, *, kind, include_ebook_profile_upgrades,
                     native_direct_keys=None):
     key = item['key']
-    unsupported_source = (item['extension'] in {'caj', 'kdh', 'nh'} and any(
+    unsupported_source = (item['extension'] in {'caj', 'kdh', 'nh', 'epub', 'mobi', 'azw3', 'fb2'} and any(
         failure.get('source_revision') == item['revision']
-        and reader_assets.unsupported_caj_failure(failure)
+        and (reader_assets.unsupported_caj_failure(failure)
+             or reader_assets.unsupported_ebook_failure(failure))
         for failure in failure_rows.get(key, [])))
     failure_current = _failure_current(item, entry, failure_rows, kind=kind,
                                        include_ebook_profile_upgrades=include_ebook_profile_upgrades)

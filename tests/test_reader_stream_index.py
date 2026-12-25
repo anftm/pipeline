@@ -694,12 +694,12 @@ class FormatProducerRegressionTests(unittest.TestCase):
         import subprocess
         root = Path(__file__).resolve().parents[1] / '.github/workflows'
         cases = (
-            ('text', 'reader-text-stream.yml', 'plan', 'text-stream', 500, 10, 'markdown'),
-            ('office-chapters', 'reader-office-chapters.yml', 'plan', 'build', 50, 5, 'docx'),
-            ('web', 'reader-web-stream.yml', 'plan', 'web-stream', 50, 10, 'html'),
+            ('text', 'reader-text-stream.yml', 'plan', 'text-stream', 4000, 10, 'markdown'),
+            ('office-chapters', 'reader-office-chapters.yml', 'plan', 'build', 400, 5, 'docx'),
+            ('web', 'reader-web-stream.yml', 'plan', 'web-stream', 200, 10, 'html'),
             ('spreadsheet', 'reader-spreadsheet-stream.yml', 'plan', 'spreadsheet-stream', 50, 10, 'xlsx'),
-            ('static-pdf', 'reader-static-pdf-stream.yml', 'plan', 'stream', 50, 10, 'pptx'),
-            ('ebook', 'reader-ebook-stream.yml', 'plan', 'ebook-stream', 20, 3, 'epub'),
+            ('static-pdf', 'reader-static-pdf-stream.yml', 'plan', 'stream', 500, 10, 'pptx'),
+            ('ebook', 'reader-ebook-stream.yml', 'plan', 'ebook-stream', 150, 3, 'epub'),
         )
         for family, filename, plan_job, build_job, auto_max, manual_max, extension in cases:
             workflow = yaml.safe_load((root / filename).read_text())

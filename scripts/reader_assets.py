@@ -499,6 +499,32 @@ def unsupported_caj_failure(entry: dict) -> bool:
     return unsupported_caj_error(entry.get('error'))
 
 
+UNSUPPORTED_EBOOK_MARKERS = (
+    "KeyError: 'META-INF/container.xml'",
+    'EPUB package is missing',
+    'invalid EPUB package path',
+    'ambiguous EPUB package path case',
+    'BadZipFile',
+    'File is not a zip file',
+    'ET.ParseError',
+    'ProfileValidationError',
+)
+
+
+def unsupported_ebook_error(error: str) -> bool:
+    return isinstance(error, str) and (
+        error.startswith('KeyError:') or any(marker in error for marker in UNSUPPORTED_EBOOK_MARKERS))
+
+
+def unsupported_ebook_failure(entry: dict) -> bool:
+    extension = entry.get('source_extension', entry.get('extension')) if isinstance(entry, dict) else None
+    if extension not in {'epub', 'mobi', 'azw3', 'fb2'}:
+        return False
+    if entry.get('failure_kind') == 'unsupported-source':
+        return True
+    return unsupported_ebook_error(entry.get('error'))
+
+
 def source_url(repo: str, revision: str, path: str) -> str:
     return f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{urllib.parse.quote(path, safe='/')}"
 

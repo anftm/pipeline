@@ -335,18 +335,18 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(subject.producer_limit('jpg'), 200)
         self.assertEqual(subject.producer_limit('gif'), 200)
         self.assertEqual(subject.producer_limit('mp3'), 200)
-        self.assertEqual(subject.producer_limit('mp4'), 10)
+        self.assertEqual(subject.producer_limit('mp4'), 50)
         # Low-volume families amortize the fixed plan/unify cost in larger batches.
-        self.assertEqual(subject.producer_limit('md'), 500)
-        self.assertEqual(subject.producer_limit('txt'), 500)
-        self.assertEqual(subject.producer_limit('docx'), 50)
-        self.assertEqual(subject.producer_limit('chm'), 50)
-        self.assertEqual(subject.producer_limit('html'), 50)
+        self.assertEqual(subject.producer_limit('md'), 4000)
+        self.assertEqual(subject.producer_limit('txt'), 4000)
+        self.assertEqual(subject.producer_limit('docx'), 400)
+        self.assertEqual(subject.producer_limit('chm'), 100)
+        self.assertEqual(subject.producer_limit('html'), 200)
         self.assertEqual(subject.producer_limit('xlsx'), 50)
-        self.assertEqual(subject.producer_limit('pptx'), 50)
+        self.assertEqual(subject.producer_limit('pptx'), 500)
         self.assertEqual(subject.producer_limit('xls'), 50)
-        self.assertEqual(subject.producer_limit('epub'), 20)
-        self.assertEqual(subject.producer_limit('mobi'), 20)
+        self.assertEqual(subject.producer_limit('epub'), 150)
+        self.assertEqual(subject.producer_limit('mobi'), 150)
 
     def test_boost_canary_verifies_one_batch_without_continuation(self):
         def inventory(mp3, **changes):

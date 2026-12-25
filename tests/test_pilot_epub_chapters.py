@@ -114,7 +114,8 @@ class ChmChapterPilotTests(unittest.TestCase):
         for extension in ('mobi', 'azw3'):
             self.assertEqual(pilot_epub_chapters.chapter_profile(extension, True), KINDLE_PROFILE)
         self.assertEqual(pilot_epub_chapters.chapter_profile('fb2', True), FB2_PROFILE)
-        self.assertEqual(pilot_epub_chapters.chapter_profile('epub'), LEGACY_EBOOK_PROFILE)
+        self.assertEqual(pilot_epub_chapters.chapter_profile('epub'), EPUB_PROFILE)
+        self.assertEqual(pilot_epub_chapters.chapter_profile('mobi'), LEGACY_EBOOK_PROFILE)
 
     def test_profile_validation_imports_when_worker_runs_from_scripts_dir(self):
         import subprocess, sys
