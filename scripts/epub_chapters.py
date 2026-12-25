@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 
-MAX_CHAPTER_RESOURCES = 2000
+MAX_CHAPTER_RESOURCES = 10000
 MAX_CHAPTER_RESOURCE_BYTES = 512 * 1024 * 1024
 MAX_CACHED_STYLESHEETS = 128
 MAX_CACHED_STYLESHEET_BYTES = 1024 * 1024

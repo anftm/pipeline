@@ -293,9 +293,11 @@ class ReaderAssetContractTests(unittest.TestCase):
                 archive.writestr("chapter.xhtml", '<html><body><p>这是一个足够长的章节正文，用来验证超大资源集合不会生成独立章节包。</p><img src="image.png"/></body></html>')
                 archive.writestr("image.png", b"image")
 
-            with patch.object(epub_chapters, "MAX_CHAPTER_RESOURCE_BYTES", 1), self.assertRaisesRegex(
-                    ValueError, "chapter resource budget"):
-                epub_chapters.build_bundle(epub, Path(root) / "bundle")
+            for label, attribute, value in (("bytes", "MAX_CHAPTER_RESOURCE_BYTES", 1),
+                                            ("count", "MAX_CHAPTER_RESOURCES", 0)):
+                with self.subTest(label=label), patch.object(epub_chapters, attribute, value), \
+                        self.assertRaisesRegex(ValueError, "chapter resource budget"):
+                    epub_chapters.build_bundle(epub, Path(root) / "bundle")
 
     def test_all_native_ebooks_use_chapter_streams(self):
         for extension in ("epub", "mobi", "azw3", "fb2"):
