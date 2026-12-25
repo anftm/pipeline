@@ -292,7 +292,7 @@ def reconcile_html(store, apply):
 
 
 def reconcile_text(store, apply):
-    snapshot = _read_exact(store, TEXT_PATH, EXPECTED_TEXT_PARENT_SHA256, "text-document-stream-index")
+    snapshot = _read_exact(store, TEXT_PATH, EXPECTED_TEXT_PARENT_SHA256, "text-stream-index")
     value = snapshot.value
     failures = value.get("failures", [])
     if failures != EXPECTED_TEXT_FAILURES:
