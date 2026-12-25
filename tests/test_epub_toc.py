@@ -593,6 +593,21 @@ class EbookChapterRepairTests(unittest.TestCase):
         anchors = reader_kindle_native._document_anchors(served)
         self.assertEqual(anchors['c'], 1)
 
+    def test_malformed_html_chapter_keeps_body_anchor_in_valid_document(self):
+        ncx = ('<ncx><navMap><navPoint><navLabel><text>Chapter</text></navLabel>'
+               '<content src="book.xhtml#chapter-1"/></navPoint></navMap></ncx>')
+        chapter = ('<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">'
+                   '<head><title>Chapter</title></head>'
+                   '<body id="chapter-1"><p>first<br>second</p>'
+                   '<p>保留的正文<script>bad()</script></p></body></html>')
+        manifest, bundle = self.bundle(chapter, ncx)
+        self.assertEqual(manifest['toc'][0]['fragment'], 'chapter-1')
+        served = (bundle / manifest['chapters'][0]['path']).read_text(encoding='utf-8')
+        anchors = reader_kindle_native._document_anchors(served)
+        self.assertEqual(anchors['chapter-1'], 1)
+        self.assertIn('保留的正文', served)
+        self.assertNotIn('<script', served)
+
     def test_anchored_single_file_navigation_is_not_replaced_as_cover_only(self):
         records = [
             {'index': 1, 'source_path': 'part0001.xhtml', 'title': '封面',

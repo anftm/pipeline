@@ -1019,8 +1019,7 @@ def normalize_html_numeric_references(document: str) -> str:
                   lambda match: match.group(0) + ";", document)
 
 
-def sanitize_html(document: str, *, allow_relative: bool = False, normalize_utf8: bool = False) -> str:
-    document = normalize_html_numeric_references(document)
+def _extract_html_styles(document: str) -> tuple[str, list[tuple[str, str]]]:
     styles = []
 
     def extract_style(match):
@@ -1032,7 +1031,16 @@ def sanitize_html(document: str, *, allow_relative: bool = False, normalize_utf8
         r"<style\b[^>]*>(.*?)</style\s*>", extract_style, document,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    return document, styles
 
+
+def _restore_html_styles(document: str, styles: list[tuple[str, str]]) -> str:
+    for token, style in styles:
+        document = document.replace(token, style)
+    return document
+
+
+def _html_attribute_filter(allow_relative: bool):
     def allowed_attribute(tag: str, name: str, value: str) -> bool:
         if name not in GLOBAL_HTML_ATTRIBUTES | TAG_HTML_ATTRIBUTES.get(tag, set()):
             return False
@@ -1040,22 +1048,58 @@ def sanitize_html(document: str, *, allow_relative: bool = False, normalize_utf8
             return True
         return safe_embedded_url(name, value, allow_relative=allow_relative)
 
-    cleaner = bleach.Cleaner(
+    return allowed_attribute
+
+
+def _html_cleaner(allow_relative: bool) -> bleach.Cleaner:
+    return bleach.Cleaner(
         tags=HTML_TAGS,
-        attributes=allowed_attribute,
+        attributes=_html_attribute_filter(allow_relative),
         protocols={"data", "http", "https"},
         css_sanitizer=CSS_SANITIZER,
         strip=True,
         strip_comments=True,
     )
-    cleaned = cleaner.clean(document)
+
+
+def sanitize_html(document: str, *, allow_relative: bool = False, normalize_utf8: bool = False) -> str:
+    document = normalize_html_numeric_references(document)
+    document, styles = _extract_html_styles(document)
+    cleaned = _html_cleaner(allow_relative).clean(document)
     if normalize_utf8:
         # Bleach returns a fragment without a head and has already removed
         # legacy http-equiv attributes. Replace its remaining charset tags.
         cleaned = '<meta charset="utf-8">' + re.sub(r'<meta\b[^>]* charset="[^"]*"[^>]*>', "", cleaned)
-    for token, style in styles:
-        cleaned = cleaned.replace(token, style)
-    return cleaned
+    return _restore_html_styles(cleaned, styles)
+
+
+def sanitize_html_document(document: str, *, allow_relative: bool = False) -> str:
+    """Sanitize a complete HTML document into one XML-serializable root.
+
+    Legacy EPUB chapters sometimes fail XML parsing because of void HTML tags
+    or stray wrappers. The fragment sanitizer drops html/head/body wrappers,
+    losing body ids and other document anchors; this document-mode variant
+    keeps those anchors and leaves one html/body root for chapter validation.
+    """
+    document = normalize_html_numeric_references(document)
+    document, styles = _extract_html_styles(document)
+    cleaner = _html_cleaner(allow_relative)
+    root = cleaner.parser.parse(document)
+    filtered = bleach.sanitizer.BleachSanitizerFilter(
+        source=cleaner.walker(root),
+        allowed_tags=cleaner.tags,
+        attributes=cleaner.attributes,
+        allowed_protocols=cleaner.protocols,
+        css_sanitizer=cleaner.css_sanitizer,
+        strip_disallowed_tags=True,
+        strip_html_comments=True,
+    )
+    rendered = _restore_html_styles(cleaner.serializer.render(filtered), styles)
+    if not re.match(r"\s*<html\b[^>]*\bxmlns=", rendered, re.IGNORECASE):
+        rendered = re.sub(r"^(\s*)<html\b", r'\1<html xmlns="http://www.w3.org/1999/xhtml"',
+                          rendered, count=1, flags=re.IGNORECASE)
+    tree = _html_cleaner(allow_relative).parser.parse(rendered)
+    return ET.tostring(tree, encoding="unicode")
 
 
 # Standalone web candidate. Do not feed these allowances or defaults into CHM,

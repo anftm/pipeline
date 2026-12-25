@@ -22,13 +22,13 @@ SEARCH_TEXT_PROFILE = "dom-text-v1"
 
 try:
     from .convert_reader_assets import (
-        normalize_chapter_anchors, sanitize_css, sanitize_html, sanitize_xml_document,
+        normalize_chapter_anchors, sanitize_css, sanitize_html_document, sanitize_xml_document,
     )
     from .ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from .reader_assets import canonical_json, validate_chapter_manifest
 except ImportError:
     from convert_reader_assets import (
-        normalize_chapter_anchors, sanitize_css, sanitize_html, sanitize_xml_document,
+        normalize_chapter_anchors, sanitize_css, sanitize_html_document, sanitize_xml_document,
     )
     from ebook_toc_evidence import repair_inline_navigation_targets, repair_volume_targets
     from reader_assets import canonical_json, validate_chapter_manifest
@@ -727,8 +727,9 @@ def _sanitize_chapter(archive, source_path):
     except RuntimeError as exc:
         if str(exc) != "EPUB XML content is malformed":
             raise
-        # Some EPUBs label HTML as XHTML but contain recoverable HTML.
-        return sanitize_html(document, allow_relative=True)
+        # Some EPUBs label HTML as XHTML but contain recoverable HTML. Keep
+        # the html/body document root so body ids and TOC anchors survive.
+        clean = sanitize_xml_document(sanitize_html_document(document, allow_relative=True))
     return normalize_chapter_anchors(clean)
 
 
