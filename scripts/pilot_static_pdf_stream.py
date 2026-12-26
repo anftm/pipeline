@@ -27,6 +27,7 @@ try:
                                       unchanged_sources)
     from .shared import hash_file as stream_file_hash
     from . import office_symbol_fonts
+    from .reader_bucket import read_bytes as read_bucket_bytes
 except ImportError:
     from convert_reader_assets import UnsupportedCajSource, convert_caj_family, validate_pdf_content
     from pilot_office_stream import converted_output, run_libreoffice
@@ -38,6 +39,7 @@ except ImportError:
                                      unchanged_sources)
     from shared import hash_file as stream_file_hash
     import office_symbol_fonts
+    from reader_bucket import read_bytes as read_bucket_bytes
 
 
 BUCKET = "vomebook/reader-assets-v2"
@@ -182,6 +184,81 @@ def records(path: Path, revisions: dict, extension: str) -> list[dict]:
     return sorted(result, key=lambda item: (item["extension"], item["repo"], item["path"]))
 
 
+_BUILD_CACHE = {}
+
+
+def _reuse_existing_conversion(item: dict, category: str, source_hash: str, work: Path,
+                               token: str | None) -> tuple[dict, dict[str, str]] | None:
+    """Reuse a complete immutable conversion left at the source-addressed root.
+
+    A cancelled checkpoint can leave the PDF and manifest uploaded without the
+    index entry. Conversion output may embed timestamps, so converting again
+    would differ byte-for-byte even though the source is identical. Reuse the
+    already published bytes after verifying the manifest and PDF identity.
+    """
+    root = f"documents/pdf/{category}/{source_hash}"
+    object_path = f"{root}/document.pdf"
+    manifest_path = f"{root}/document-manifest.json"
+    try:
+        raw_manifest = read_bucket_bytes(manifest_path, token, BUCKET)
+    except FileNotFoundError:
+        return None
+    try:
+        metadata = json.loads(raw_manifest.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid existing static PDF manifest: {manifest_path}") from error
+    expected_profile = office_symbol_fonts.PROFILE if item["extension"] == "pptx" else None
+    if (not isinstance(metadata, dict) or metadata.get("kind") != "static-pdf-document-stream"
+            or metadata.get("version") != 1 or metadata.get("path") != "document.pdf"
+            or metadata.get("source_extension") != item["extension"]
+            or metadata.get("source_sha256") != source_hash
+            or type(metadata.get("bytes")) is not int or metadata["bytes"] <= 0
+            or not isinstance(metadata.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"])
+            or (expected_profile is not None
+                and metadata.get("conversion_profile") != expected_profile)):
+        raise ValueError(f"existing static PDF manifest does not match source: {manifest_path}")
+    try:
+        output_bytes = read_bucket_bytes(object_path, token, BUCKET)
+    except FileNotFoundError as error:
+        raise ValueError(f"existing static PDF manifest is missing its PDF: {manifest_path}") from error
+    output_hash = hashlib.sha256(output_bytes).hexdigest()
+    if len(output_bytes) != metadata["bytes"] or output_hash != metadata["sha256"]:
+        raise ValueError(f"existing static PDF does not match its manifest: {object_path}")
+    manifest_local = work / "document-manifest.json"
+    object_local = work / "document.pdf"
+    manifest_local.write_bytes(raw_manifest)
+    object_local.write_bytes(output_bytes)
+    uploads = {object_path: str(object_local), manifest_path: str(manifest_local)}
+    provenance = metadata.get("symbol_conversion")
+    if provenance is not None:
+        if (not isinstance(provenance, dict)
+                or provenance.get("bucket") != BUCKET
+                or provenance.get("path") != f"{root}/symbol-conversion.json"
+                or type(provenance.get("bytes")) is not int or provenance["bytes"] <= 0
+                or not isinstance(provenance.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", provenance["sha256"])):
+            raise ValueError(f"invalid existing static PDF provenance: {manifest_path}")
+        try:
+            raw_provenance = read_bucket_bytes(provenance["path"], token, BUCKET)
+        except FileNotFoundError as error:
+            raise ValueError(f"existing static PDF provenance is missing: {manifest_path}") from error
+        if (len(raw_provenance) != provenance["bytes"]
+                or hashlib.sha256(raw_provenance).hexdigest() != provenance["sha256"]):
+            raise ValueError(f"existing static PDF provenance differs from manifest: {manifest_path}")
+        provenance_local = work / "symbol-conversion.json"
+        provenance_local.write_bytes(raw_provenance)
+        uploads[provenance["path"]] = str(provenance_local)
+    entry = {"key": f"{item['repo']}\0{item['path']}", "repo": item["repo"],
+             "path": item["path"], "extension": item["extension"],
+             "source_revision": item["revision"], "source_sha256": source_hash,
+             "mode": "pdf", "bucket": BUCKET, "object": object_path,
+             "manifest": manifest_path, "bytes": len(output_bytes), "sha256": output_hash}
+    if expected_profile is not None:
+        entry["conversion_profile"] = expected_profile
+    return entry, uploads
+
+
 def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[dict, dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     source = work / f"source.{item['extension']}"
@@ -191,6 +268,20 @@ def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[
         relocated = relocate(item, source_hash)
         if relocated is not None:
             return relocated, {}
+    category = 'pptx-symbols-v2' if item['extension'] == 'pptx' else item['extension']
+    cache_key = (category, source_hash)
+    if cache_key in _BUILD_CACHE:
+        template, files = _BUILD_CACHE[cache_key]
+        entry = dict(template)
+        entry.update({"key": f"{item['repo']}\0{item['path']}", "repo": item["repo"],
+                      "path": item["path"], "extension": item["extension"],
+                      "source_revision": item["revision"]})
+        return entry, dict(files)
+    reused = _reuse_existing_conversion(item, category, source_hash, work, token)
+    if reused is not None:
+        entry, files = reused
+        _BUILD_CACHE[cache_key] = (dict(entry), dict(files))
+        return entry, files
     conversion = None
     office_source = source
     if item['extension'] == 'pptx':
@@ -216,7 +307,6 @@ def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[
     output_bytes = output.read_bytes()
     output_hash = hashlib.sha256(output_bytes).hexdigest()
     # A changed conversion must not replace immutable PDFs under their old URL.
-    category = 'pptx-symbols-v2' if item['extension'] == 'pptx' else item['extension']
     root = f"documents/pdf/{category}/{source_hash}"
     object_path = f"{root}/document.pdf"
     manifest_path = f"{root}/document-manifest.json"
@@ -242,7 +332,9 @@ def build(item: dict, work: Path, token: str | None, *, relocate=None) -> tuple[
               "manifest": manifest_path, "bytes": len(output_bytes), "sha256": output_hash}
     if item['extension'] == 'pptx':
         entry['conversion_profile'] = office_symbol_fonts.PROFILE
-    return entry, {object_path: str(output), manifest_path: str(manifest), **extra_uploads}
+    uploads = {object_path: str(output), manifest_path: str(manifest), **extra_uploads}
+    _BUILD_CACHE[cache_key] = (dict(entry), dict(uploads))
+    return entry, uploads
 
 
 def planned_indexes(selected, bucket, token):
@@ -305,6 +397,7 @@ def _pdf_relocation_accept(extension, category):
 def build_pending(selected, pending_keys, args, root, token, entries, failures, by_category, category_uploads,
                   *, planned=None, retired_keys=(), relocations=None):
     attempted = 0
+    _BUILD_CACHE.clear()
     retirements = set(retired_keys or ())
     hints = relocations or {}
     relocation_enabled = bool(retirements or hints)

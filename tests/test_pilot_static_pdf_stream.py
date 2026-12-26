@@ -189,6 +189,71 @@ class StaticPdfCheckpointTests(unittest.TestCase):
                     self.assertEqual(stream.main(),0)
                     checkpoint.assert_not_called()
 
+    def test_build_reuses_existing_complete_conversion_without_reconverting(self):
+        item = {'repo': 'repo', 'path': 'book.caj', 'extension': 'caj', 'revision': 'rev'}
+        source_bytes = b'caj-source'
+        digest = hashlib.sha256(source_bytes).hexdigest()
+        pdf_bytes = b'%PDF-existing'
+        root = f'documents/pdf/caj/{digest}'
+        manifest = json.dumps({
+            'kind': 'static-pdf-document-stream', 'version': 1, 'source_extension': 'caj',
+            'source_sha256': digest, 'path': 'document.pdf', 'bytes': len(pdf_bytes),
+            'sha256': hashlib.sha256(pdf_bytes).hexdigest(),
+        }, ensure_ascii=False, sort_keys=True, indent=2).encode() + b'\n'
+        def read(path, token, bucket):
+            if path == root + '/document-manifest.json':
+                return manifest
+            if path == root + '/document.pdf':
+                return pdf_bytes
+            raise FileNotFoundError(path)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / 'work'
+            stream._BUILD_CACHE.clear()
+            with patch.object(stream, 'download',
+                              side_effect=lambda url, target, token: target.write_bytes(source_bytes)), \
+                    patch.object(stream, 'source_url', return_value='https://example.invalid/book.caj'), \
+                    patch.object(stream, 'convert_caj_family') as convert, \
+                    patch.object(stream, 'read_bucket_bytes', side_effect=read):
+                entry, uploads = stream.build(item, work, None)
+            convert.assert_not_called()
+            self.assertEqual(entry['source_sha256'], digest)
+            self.assertEqual(entry['object'], root + '/document.pdf')
+            self.assertEqual(entry['manifest'], root + '/document-manifest.json')
+            self.assertEqual(entry['sha256'], hashlib.sha256(pdf_bytes).hexdigest())
+            self.assertEqual(Path(uploads[entry['object']]).read_bytes(), pdf_bytes)
+            self.assertEqual(Path(uploads[entry['manifest']]).read_bytes(), manifest)
+        stream._BUILD_CACHE.clear()
+
+    def test_build_reuses_identical_source_conversion_within_batch(self):
+        items = [{'repo': 'repo', 'path': name, 'extension': 'caj', 'revision': 'rev'}
+                 for name in ('a.caj', 'b.caj')]
+        conversions = []
+        def convert(source, output, work):
+            conversions.append(output)
+            output.write_bytes(b'%PDF-variant-' + str(len(conversions)).encode())
+        def missing(path, token, bucket):
+            raise FileNotFoundError(path)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stream._BUILD_CACHE.clear()
+            try:
+                with patch.object(stream, 'download',
+                                  side_effect=lambda url, target, token: target.write_bytes(b'same-caj')), \
+                        patch.object(stream, 'source_url', return_value='https://example.invalid/book.caj'), \
+                        patch.object(stream, 'convert_caj_family', side_effect=convert), \
+                        patch.object(stream, 'validate_pdf_content'), \
+                        patch.object(stream, 'read_bucket_bytes', side_effect=missing):
+                    first, first_files = stream.build(items[0], root / 'one', None)
+                    second, second_files = stream.build(items[1], root / 'two', None)
+                self.assertEqual(len(conversions), 1)
+                self.assertEqual(first['sha256'], second['sha256'])
+                self.assertEqual(first['object'], second['object'])
+                self.assertEqual(first_files, second_files)
+                self.assertEqual(second['key'], 'repo\0b.caj')
+                self.assertEqual(second['path'], 'b.caj')
+            finally:
+                stream._BUILD_CACHE.clear()
+
     def test_reenabled_workflow_is_manual_bounded_and_matches_real_formats(self):
         workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
                                    '.github/workflows/reader-static-pdf-stream.yml').read_text())
